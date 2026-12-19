@@ -47,6 +47,7 @@ fn info(key: &str, kind: EntityKind) -> EntityInfo {
         },
         class: Some(key.to_owned()),
         unit: Some("%".into()),
+        commands: Vec::new(),
     }
 }
 

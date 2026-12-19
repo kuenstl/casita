@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::ActionKind;
+
 /// Milliseconds since the Unix epoch (UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -224,6 +226,9 @@ pub struct EntityInfo {
     /// Unit of a numeric sensor, e.g. `°C`, `%`, `W`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// Commands the entity accepts; empty for anything read-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<ActionKind>,
 }
 
 /// An entity as held by the state store and served by the API.
@@ -351,6 +356,7 @@ mod tests {
                 },
                 class: Some("humidity".into()),
                 unit: Some("%".into()),
+                commands: Vec::new(),
             },
             state: Some(EntityState::Sensor {
                 value: SensorValue::Number(55.0),

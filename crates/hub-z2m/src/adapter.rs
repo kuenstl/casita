@@ -497,6 +497,7 @@ mod tests {
             },
             class: None,
             unit: None,
+            commands: Vec::new(),
         };
         harness.store.upsert(foreign.clone());
         harness

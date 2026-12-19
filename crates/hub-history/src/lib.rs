@@ -339,6 +339,7 @@ mod tests {
             },
             class: Some("humidity".into()),
             unit: Some("%".into()),
+            commands: Vec::new(),
         }
     }
 
