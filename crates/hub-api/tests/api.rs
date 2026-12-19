@@ -768,8 +768,26 @@ async fn dashboard_files_are_served_with_a_strict_policy() {
         let csp = header("content-security-policy");
         assert!(csp.contains("default-src 'self'") && csp.contains("script-src 'self'"));
         assert!(!csp.contains("unsafe"), "{csp}");
+        let etag = header("etag");
         let body = to_bytes(response.into_body(), 1 << 22).await.unwrap();
         assert!(!body.is_empty(), "{path} is empty");
+
+        // A browser that already has the file is not sent it again.
+        let again = |tag: &str| {
+            let request = Request::builder()
+                .uri(path)
+                .header("if-none-match", tag)
+                .body(Body::empty())
+                .unwrap();
+            router(app.state.clone()).oneshot(request)
+        };
+        let response = again(&etag).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(response.headers()["etag"].to_str().unwrap(), etag);
+        let nothing = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        assert!(nothing.is_empty(), "{path}");
+        let response = again("\"something-else\"").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
         if path == "/" {
             let html = String::from_utf8(body.to_vec()).unwrap();
             // Nothing inline and nothing from another origin.
