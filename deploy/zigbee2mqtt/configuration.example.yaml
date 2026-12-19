@@ -1,0 +1,25 @@
+# Copied to deploy/zigbee2mqtt/data/configuration.yaml by deploy/setup.sh.
+# Zigbee2MQTT rewrites that file itself (network key, paired devices), so the
+# copy is not kept in git. MQTT user and password come from compose.yaml.
+version: 5
+mqtt:
+  base_topic: zigbee2mqtt
+  server: mqtt://mosquitto:1883
+serial:
+  port: /dev/ttyACM0
+  # Sonoff ZBDongle-P: zstack. Sonoff ZBDongle-E: ember.
+  adapter: zstack
+advanced:
+  # Generated on first start; keep the data directory to keep your network.
+  network_key: GENERATE
+  pan_id: GENERATE
+  ext_pan_id: GENERATE
+availability:
+  enabled: true
+frontend:
+  enabled: true
+  port: 8080
+homeassistant:
+  # Lets Home Assistant keep seeing the Zigbee devices through its MQTT
+  # integration while casita runs in parallel.
+  enabled: true

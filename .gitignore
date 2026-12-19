@@ -4,3 +4,5 @@
 *.db
 *.db-shm
 *.db-wal
+/deploy/mosquitto/passwd
+/deploy/zigbee2mqtt/data/

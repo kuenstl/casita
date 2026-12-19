@@ -1,0 +1,52 @@
+# casita + Mosquitto + Zigbee2MQTT on one host (e.g. a Raspberry Pi).
+# First-time setup is described in README.md ("Docker").
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports:
+      # Reachable from the host (casita, Home Assistant) and the LAN.
+      - "1883:1883"
+    volumes:
+      - ./deploy/mosquitto:/mosquitto/config
+      - mosquitto-data:/mosquitto/data
+
+  zigbee2mqtt:
+    image: ghcr.io/koenkk/zigbee2mqtt:2
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    ports:
+      # Zigbee2MQTT frontend; 8080 on the host belongs to casita.
+      - "8081:8080"
+    environment:
+      TZ: ${TZ:-Europe/Vienna}
+      ZIGBEE2MQTT_CONFIG_MQTT_USER: zigbee2mqtt
+      ZIGBEE2MQTT_CONFIG_MQTT_PASSWORD: ${Z2M_MQTT_PASSWORD:?run deploy/setup.sh first}
+    volumes:
+      - ./deploy/zigbee2mqtt/data:/app/data
+      - /run/udev:/run/udev:ro
+    devices:
+      # Left side: your dongle on the host, see `ls /dev/serial/by-id/`.
+      - ${ZIGBEE_DEVICE:?set ZIGBEE_DEVICE in .env}:/dev/ttyACM0
+
+  casita:
+    build: .
+    image: casita
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    # Host networking so mDNS discovery of Shelly devices works. The API is
+    # then on port 8080 of the host and the broker at 127.0.0.1:1883.
+    network_mode: host
+    environment:
+      CASITA_MQTT_PASSWORD: ${CASITA_MQTT_PASSWORD:?run deploy/setup.sh first}
+      CASITA_SHELLY_PASSWORD: ${CASITA_SHELLY_PASSWORD:-}
+    volumes:
+      - ./deploy/casita.toml:/config/casita.toml:ro
+      - casita-data:/data
+
+volumes:
+  mosquitto-data:
+  casita-data:

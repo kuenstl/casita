@@ -106,3 +106,16 @@ Short notes on design choices, newest last.
 36. **A simulator example instead of mocks in the binary.**
     `cargo run -p hub-bin --example simulator` runs the test broker and a fake
     Shelly so the whole hub can be tried without hardware.
+37. **Runtime image is distroless (glibc only), running as non-root.** The
+    binary links SQLite statically, so nothing else is needed. Because there
+    is no shell or curl in the image, the binary has a `--healthcheck` mode
+    for Docker's health check.
+38. **casita uses host networking in compose; Mosquitto and Zigbee2MQTT do
+    not.** mDNS discovery needs the host's network. The broker is published
+    on port 1883 so casita and Home Assistant reach it on localhost.
+39. **Broker requires passwords from day one.** `deploy/setup.sh` generates
+    them into `.env` and Mosquitto's password file; neither is in git.
+    Zigbee2MQTT gets its credentials through `ZIGBEE2MQTT_CONFIG_*`
+    variables, so its config file holds no secret.
+40. **Zigbee2MQTT's config is seeded from an example, not mounted from git.**
+    It writes its network key and device list back into that file.

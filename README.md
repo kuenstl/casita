@@ -4,10 +4,10 @@ A small, single-binary home automation hub in Rust. It mirrors Shelly
 (Gen2 and later) and Zigbee2MQTT devices into one state store, keeps a history
 in SQLite and exposes an HTTP + WebSocket API.
 
-**Status: Phase 1 in progress.** See [PLAN.md](PLAN.md) for the steps and
-[DECISIONS.md](DECISIONS.md) for why things are the way they are. Working so
-far: Zigbee2MQTT and Shelly mirroring, SQLite history and the HTTP/WebSocket
-API. Still to come: the Docker setup.
+**Status: Phase 1 complete (read-only mirror).** The hub discovers Zigbee2MQTT
+and Shelly devices, mirrors their state, keeps history and serves an API. It
+cannot control anything yet. See [PLAN.md](PLAN.md) for what comes next and
+[DECISIONS.md](DECISIONS.md) for why things are the way they are.
 
 ## Build and run
 
@@ -34,6 +34,44 @@ Secrets are read from the environment, never from the file:
 
 `read_only = true` (the default, also when the key is missing) makes it
 impossible to send a command to any device.
+
+## Docker
+
+`compose.yaml` runs casita, Mosquitto and Zigbee2MQTT on one host, for
+example the Raspberry Pi that also runs Home Assistant.
+
+```sh
+./deploy/setup.sh            # generates passwords, .env and config files
+ls /dev/serial/by-id/        # find the Zigbee dongle, put it in .env as ZIGBEE_DEVICE
+$EDITOR deploy/zigbee2mqtt/data/configuration.yaml   # serial.adapter: zstack (ZBDongle-P) or ember (ZBDongle-E)
+docker compose up -d --build
+curl localhost:8080/health
+```
+
+| Service | Where | Notes |
+| --- | --- | --- |
+| casita | `http://<host>:8080` | host networking, for mDNS |
+| Zigbee2MQTT frontend | `http://<host>:8081` | pair devices here |
+| Mosquitto | `<host>:1883` | users `casita`, `zigbee2mqtt`, `homeassistant` |
+
+Building the image on a Pi takes a while the first time. casita's database
+is in the `casita-data` volume; its config is `deploy/casita.toml`.
+
+### Moving Zigbee from ZHA to Zigbee2MQTT
+
+A Zigbee dongle can only be used by one program. To run casita next to Home
+Assistant, the dongle has to move from ZHA to Zigbee2MQTT, and Home Assistant
+then reads the same devices over MQTT:
+
+1. In Home Assistant, remove the ZHA integration (this frees the dongle).
+2. Run the steps above. Zigbee2MQTT creates a new Zigbee network.
+3. Open the Zigbee2MQTT frontend, enable "Permit join" and pair each device
+   again (for the Sonoff sensors: hold the button for about 5 seconds until
+   the LED blinks).
+4. In Home Assistant, add the MQTT integration with broker `127.0.0.1`,
+   port 1883, user `homeassistant` and `HA_MQTT_PASSWORD` from `.env`. The
+   devices appear on their own. Entity ids will differ from the ZHA ones, so
+   dashboards and automations that used them need updating.
 
 ## Zigbee2MQTT
 

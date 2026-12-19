@@ -28,6 +28,7 @@ Usage: casita [--config <path>] [--record <dir>]
 Options:
   -c, --config <path>  Config file (default: $CASITA_CONFIG or ./casita.toml)
       --record <dir>   Append every raw device message to <dir>/<adapter>.jsonl
+      --healthcheck    Ask the running hub's /health and exit 0 if it answers
   -h, --help           Show this help
   -V, --version        Show version";
 
@@ -36,6 +37,9 @@ enum Cli {
         config: PathBuf,
         record: Option<PathBuf>,
     },
+    Healthcheck {
+        config: PathBuf,
+    },
     Help,
     Version,
 }
@@ -43,6 +47,7 @@ enum Cli {
 fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>) -> Result<Cli> {
     let mut config = env_config.map(PathBuf::from);
     let mut record = None;
+    let mut healthcheck = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
@@ -51,6 +56,7 @@ fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>
                 let path = args.next().context("--config needs a path")?;
                 config = Some(path.into());
             }
+            "--healthcheck" => healthcheck = true,
             "--record" => {
                 let dir = args.next().context("--record needs a directory")?;
                 record = Some(dir.into());
@@ -66,9 +72,11 @@ fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>
             }
         }
     }
-    Ok(Cli::Run {
-        config: config.unwrap_or_else(|| "casita.toml".into()),
-        record,
+    let config = config.unwrap_or_else(|| "casita.toml".into());
+    Ok(if healthcheck {
+        Cli::Healthcheck { config }
+    } else {
+        Cli::Run { config, record }
     })
 }
 
@@ -85,6 +93,30 @@ fn init_tracing(level: LogLevel) {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// Container health check: one plain HTTP request to our own API.
+fn healthcheck(config: &Config) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let mut address = config.api.listen;
+    if address.ip().is_unspecified() {
+        address = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()));
+    }
+    let limit = Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&address, limit)
+        .with_context(|| format!("connect to {address}"))?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.set_write_timeout(Some(limit))?;
+    stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response.lines().next().unwrap_or_default();
+    if !status.contains(" 200 ") {
+        bail!("unexpected answer from {address}: {status:?}");
+    }
+    Ok(())
 }
 
 /// Resolves on SIGINT (Ctrl-C) or SIGTERM (`docker stop`).
@@ -254,6 +286,18 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Cli::Healthcheck { config } = &cli {
+        let result = Config::load(config)
+            .map_err(anyhow::Error::from)
+            .and_then(|config| healthcheck(&config));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("unhealthy: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (path, record) = match cli {
         Cli::Help => {
             println!("{USAGE}");
@@ -264,6 +308,7 @@ async fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Cli::Run { config, record } => (config, record),
+        Cli::Healthcheck { .. } => unreachable!("handled above"),
     };
     let config = match Config::load(&path) {
         Ok(config) => config,
@@ -367,5 +412,13 @@ mod tests {
         assert_eq!(record(&[]), None);
         assert_eq!(record(&["--record", "/r"]), Some(PathBuf::from("/r")));
         assert_eq!(record(&["--record=/s"]), Some(PathBuf::from("/s")));
+    }
+
+    #[test]
+    fn healthcheck_mode_keeps_the_config_path() {
+        match parse_args(args(&["--healthcheck", "-c", "/a.toml"]), None).unwrap() {
+            Cli::Healthcheck { config } => assert_eq!(config, PathBuf::from("/a.toml")),
+            _ => panic!("expected healthcheck"),
+        }
     }
 }
