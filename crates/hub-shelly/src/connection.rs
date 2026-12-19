@@ -253,6 +253,14 @@ impl Mirror {
         }
     }
 
+    fn refresh_commands(&mut self, store: &StateStore) {
+        for spec in &mut self.entities {
+            if spec.refresh_commands(&self.status) {
+                store.upsert(spec.info.clone());
+            }
+        }
+    }
+
     /// Sends one command to the device. An `Err` inside the `Ok` is the
     /// device's or our own refusal and leaves the session intact.
     async fn command(
@@ -285,10 +293,12 @@ impl Mirror {
         match (method, params) {
             ("NotifyStatus", Value::Object(delta)) => {
                 merge(&mut self.status, &delta);
+                self.refresh_commands(store);
                 self.publish(store);
             }
             ("NotifyFullStatus", Value::Object(status)) => {
                 self.status = status;
+                self.refresh_commands(store);
                 self.publish(store);
             }
             ("NotifyEvent", params) => {

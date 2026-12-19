@@ -178,8 +178,8 @@ Deviations from the plan as written below:
   back).
 - API status codes gained 503 `no_adapter`.
 - A request with a missing or wrong token is not written to the audit log.
-- A cover calibrated while the hub runs gets `set_position` only after a
-  hub restart.
+- Added after review: `hysteresis` on threshold triggers, and a threshold
+  already passed at startup fires (the plan said it would not).
 
 ## Scope as agreed
 

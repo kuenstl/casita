@@ -680,5 +680,20 @@ async fn an_uncalibrated_cover_cannot_be_positioned() {
     );
     hub.send(COVER, Action::Close).await.unwrap();
     assert!(!device.calls().iter().any(|c| c == "Cover.GoToPosition"));
+
+    // Calibrated while the hub runs: positioning works without a restart.
+    device.update_status(json!({"cover:0": {"pos_control": true, "current_pos": 0}}));
+    until("set_position is offered", || {
+        hub.entity(COVER)
+            .is_some_and(|e| e.info.commands.contains(&ActionKind::SetPosition))
+    })
+    .await;
+    hub.send(COVER, Action::SetPosition { position: 40 })
+        .await
+        .unwrap();
+    until("the cover is at 40", || {
+        hub.cover() == Some((CoverMotion::Stopped, Some(40)))
+    })
+    .await;
     hub.stop().await;
 }

@@ -168,9 +168,12 @@ Short notes on design choices, newest last.
     is checked against the entity's kind, not its current command list,
     because entities restored from history have no command list until
     their adapter is back.
-52. **State triggers fire on the edge**, never for a state that was already
-    true at startup, and `for` starts over after the entity was unavailable.
-    Better a late fan than a relay switched on stale data.
+52. **State triggers fire on the edge.** At startup a threshold that is
+    already passed counts as a fresh edge (a humid bathroom should get its
+    fan), while a plain state such as "on" does not: the hub did not see it
+    happen, and repeating its actions on every restart would surprise.
+    `for` starts over after the entity was unavailable. Optional
+    `hysteresis` keeps a value wobbling around the limit from firing again.
 53. **Time triggers use the wall clock in a named zone (`jiff`).** The
     engine wakes at least every 30 s to notice clock changes; an occurrence
     found more than 5 minutes late is skipped. Skipped local times run an

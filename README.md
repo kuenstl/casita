@@ -106,8 +106,10 @@ configured on the devices. Entities look like
   `Shelly.GetConfig` and `Shelly.GetStatus`. Commands add `Switch.Set`,
   `Switch.Toggle`, `Cover.Open`, `Cover.Close`, `Cover.Stop` and
   `Cover.GoToPosition`; nothing else can be sent.
-- A cover takes `set_position` only after it has been calibrated in the
-  Shelly app. Restart the hub after calibrating.
+- A cover takes `set_position` once the device reports it as calibrated
+  (`pos_control`); calibrating while the hub runs is picked up without a
+  restart. Positions are percent open, as the device reports them
+  (`current_pos`: 0 closed, 100 open).
 - Shelly lights are mirrored but cannot be commanded yet.
 
 Not supported yet: Gen1 devices and battery devices that sleep.
@@ -208,8 +210,13 @@ timezone = "Europe/Vienna"   # default: the system's time zone
 
 [[automation]]
 name = "Bathroom fan on"
-trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", above = 70, for = "5m" }
+trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", above = 70, hysteresis = 5, for = "5m" }
 action = [{ entity = "shelly.shelly1pmg4-aabbccddeeff.switch_0", do = "turn_on" }]
+
+[[automation]]
+name = "Bathroom fan off"
+trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", below = 60, hysteresis = 5 }
+action = [{ entity = "shelly.shelly1pmg4-aabbccddeeff.switch_0", do = "turn_off" }]
 
 [[automation]]
 name = "Blinds down in the evening"
@@ -228,10 +235,19 @@ action = [
 - State: `entity` plus at least one of `to` (`"on"`, `"off"`, a cover state
   `"open"`, `"closed"`, `"opening"`, `"closing"`, `"stopped"`, or a sensor's
   text), `above`, `below`. Optional `from` (only when coming from that
-  state) and `for` (must hold that long: `"30s"`, `"5m"`, `"2h"`).
-  It fires when the test *starts* to hold, not on every report. A state
-  that is already true when the hub starts does not fire. If the entity
-  becomes unavailable during `for`, the wait starts over when it is back.
+  state), `for` (must hold that long: `"30s"`, `"5m"`, `"2h"`) and
+  `hysteresis`.
+  It fires when the test *starts* to hold, not on every report.
+  - `hysteresis = 5` with `above = 70`: once above 70, the value counts as
+    above until it falls to 65 or lower, so a reading wobbling around the
+    limit fires once instead of again and again. With `below` it works the
+    other way round.
+  - At startup, a threshold (`above` / `below`, without `from`) that is
+    already passed counts: if it is humid when the hub starts, the fan rule
+    fires (after its `for`). A plain state such as `to = "on"` that is
+    already there at startup does not fire; the hub did not see it happen.
+  - If the entity becomes unavailable during `for`, the wait starts over
+    when it is back.
 - Time: `at = "HH:MM"` local time, optional `days`. A time missed because
   the hub was down or asleep is not made up for. On the night the clocks go
   forward a skipped time runs an hour later; on the night they go back a
@@ -254,8 +270,8 @@ Safety:
 - **Loop guard.** A rule that fires more than 20 times in a minute is
   switched off until restart and says so in the log and in
   `GET /automations`.
-- Thresholds have no hysteresis. For an on/off pair use two different
-  limits (on above 70, off below 60), or `for`.
+- For an on/off pair, give each rule a `hysteresis` or use two different
+  limits (on above 70, off below 60), so they do not chase each other.
 
 ## Going live
 

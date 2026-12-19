@@ -243,14 +243,73 @@ async fn threshold_must_hold_for_the_whole_period() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_state_already_true_at_startup_does_not_fire() {
+async fn a_threshold_already_passed_at_startup_counts() {
     let mut house = House::new(false);
     house.humidity(80.0);
     house.start(FAN).await;
-    pass(20 * MINUTE).await;
+    // It still has to hold for the five minutes, counted from the start.
+    pass(4 * MINUTE).await;
+    assert!(house.sent().is_empty());
+    pass(2 * MINUTE).await;
+    assert_eq!(house.sent(), [(PLUG.to_owned(), Action::TurnOn)]);
     house.humidity(81.0);
     pass(20 * MINUTE).await;
+    assert_eq!(house.sent().len(), 1, "once per rise");
+    house.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_state_already_there_at_startup_is_not_an_event() {
+    let mut house = House::new(false);
+    house.plug(true);
+    house
+        .start(
+            r#"
+            [[automation]]
+            name = "Blind follows plug"
+            trigger = { entity = "fake.plug.switch_0", to = "on" }
+            action = [{ entity = "fake.blind.cover_0", do = "close" }]
+            "#,
+        )
+        .await;
+    pass(20 * MINUTE).await;
     assert!(house.sent().is_empty());
+    house.plug(false);
+    house.plug(true);
+    pass(MINUTE).await;
+    assert_eq!(house.sent().len(), 1);
+    house.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hysteresis_keeps_a_wobbling_value_from_firing_again() {
+    let mut house = House::new(false);
+    house
+        .start(
+            r#"
+            [[automation]]
+            name = "Fan on"
+            trigger = { entity = "z2m.0x01.humidity", above = 70, hysteresis = 5 }
+            action = [{ entity = "fake.plug.switch_0", do = "turn_on" }]
+
+            [[automation]]
+            name = "No hysteresis"
+            trigger = { entity = "z2m.0x01.humidity", above = 70 }
+            action = [{ entity = "fake.blind.cover_0", do = "close" }]
+            "#,
+        )
+        .await;
+    for value in [71.0, 69.0, 71.0, 66.0, 72.0] {
+        house.humidity(value);
+        pass(MINUTE).await;
+    }
+    assert_eq!(house.fired(0), 1, "68..70 is still 'above' once it was");
+    assert_eq!(house.fired(1), 3);
+    // Only a real drop (to 65 or less) ends it.
+    house.humidity(65.0);
+    house.humidity(71.0);
+    pass(MINUTE).await;
+    assert_eq!(house.fired(0), 2);
     house.stop().await;
 }
 

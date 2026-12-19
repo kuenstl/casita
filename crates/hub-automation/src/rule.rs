@@ -121,6 +121,17 @@ fn number(state: &EntityState) -> Option<f64> {
 
 impl Test {
     pub fn holds(&self, state: &EntityState) -> bool {
+        self.holds_within(state, 0.0)
+    }
+
+    /// Whether the test compares numbers (`above` / `below`).
+    pub fn is_threshold(&self) -> bool {
+        self.above.is_some() || self.below.is_some()
+    }
+
+    /// Like [`Test::holds`], but with the thresholds moved outwards by
+    /// `margin`: used to decide whether a test that held still does.
+    pub fn holds_within(&self, state: &EntityState, margin: f64) -> bool {
         if let Some(expected) = &self.equals
             && word(state).as_ref() != Some(expected)
         {
@@ -132,7 +143,8 @@ impl Test {
         let Some(value) = number(state) else {
             return false;
         };
-        self.above.is_none_or(|limit| value > limit) && self.below.is_none_or(|limit| value < limit)
+        self.above.is_none_or(|limit| value > limit - margin)
+            && self.below.is_none_or(|limit| value < limit + margin)
     }
 }
 
@@ -145,6 +157,9 @@ pub enum Trigger {
         from: Option<String>,
         test: Test,
         hold: Duration,
+        /// Once a threshold test holds, the value has to move this far
+        /// back past the limit before it counts as over.
+        hysteresis: f64,
     },
     /// Fires at a local time of day.
     Time { at: TimeOfDay, days: Days },
@@ -234,6 +249,7 @@ struct RawTrigger {
     below: Option<f64>,
     #[serde(rename = "for")]
     hold: Option<String>,
+    hysteresis: Option<f64>,
     at: Option<String>,
     days: Option<Vec<String>>,
 }
@@ -322,6 +338,7 @@ fn trigger(raw: RawTrigger) -> Result<Trigger, String> {
                 || raw.above.is_some()
                 || raw.below.is_some()
                 || raw.hold.is_some()
+                || raw.hysteresis.is_some()
             {
                 return Err("a time trigger takes only at and days".into());
             }
@@ -337,7 +354,15 @@ fn trigger(raw: RawTrigger) -> Result<Trigger, String> {
             if raw.to.is_none() && raw.above.is_none() && raw.below.is_none() {
                 return Err("a state trigger needs to, above or below".into());
             }
+            let hysteresis = raw.hysteresis.unwrap_or(0.0);
+            if !hysteresis.is_finite() || hysteresis < 0.0 {
+                return Err("hysteresis must be zero or a positive number".into());
+            }
+            if hysteresis > 0.0 && raw.above.is_none() && raw.below.is_none() {
+                return Err("hysteresis needs above or below".into());
+            }
             Ok(Trigger::State {
+                hysteresis,
                 entity: entity(&id)?,
                 from: raw.from.map(Word::into_word),
                 test: test(raw.to, raw.above, raw.below)?,
@@ -481,6 +506,7 @@ mod tests {
                     below: None
                 },
                 hold: Duration::from_secs(300),
+                hysteresis: 0.0,
             }
         );
         assert_eq!(rule.steps[0].command.action, Action::TurnOn);
@@ -581,6 +607,16 @@ mod tests {
                 "use one",
             ),
             (r#"{ }"#, ok_action, "either entity"),
+            (
+                r#"{ entity = "a.b.c", to = "on", hysteresis = 2 }"#,
+                ok_action,
+                "needs above",
+            ),
+            (
+                r#"{ entity = "a.b.c", above = 1, hysteresis = -2 }"#,
+                ok_action,
+                "positive",
+            ),
             (r#"{ at = "07:00", when = 1 }"#, ok_action, "unknown field"),
             (
                 ok_trigger,
@@ -662,6 +698,10 @@ mod tests {
         assert!(!test(None, Some(10.0), Some(20.0)).holds(&number(20.0)));
         assert!(test(Some("on"), None, None).holds(&EntityState::Switch { on: true }));
         assert!(!test(Some("on"), None, None).holds(&EntityState::BinarySensor { on: false }));
+        // With a margin the limits move outwards.
+        assert!(test(None, Some(70.0), None).holds_within(&number(66.0), 5.0));
+        assert!(!test(None, Some(70.0), None).holds_within(&number(65.0), 5.0));
+        assert!(test(None, None, Some(60.0)).holds_within(&number(63.0), 5.0));
         // A threshold on something without a number never holds.
         assert!(!test(None, Some(1.0), None).holds(&EntityState::Switch { on: true }));
         let cover = EntityState::Cover {

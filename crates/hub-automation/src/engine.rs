@@ -243,6 +243,7 @@ impl Engine {
                 from,
                 test,
                 hold,
+                hysteresis,
             } = &active.rule.trigger
             else {
                 continue;
@@ -257,7 +258,13 @@ impl Engine {
                 watch.pending = None;
                 continue;
             };
-            let holds = test.holds(state);
+            // Once it holds, it keeps holding until the value has moved
+            // back past the limit by the hysteresis.
+            let holds = if watch.holds == Some(true) {
+                test.holds_within(state, *hysteresis)
+            } else {
+                test.holds(state)
+            };
             let previous_word = std::mem::replace(&mut watch.last_word, word(state));
             let before = watch.holds.replace(holds);
             if !holds {
@@ -265,20 +272,34 @@ impl Engine {
                 watch.done = false;
                 continue;
             }
-            match before {
-                // First report after start: already true, so no edge.
-                None => watch.done = true,
+            let start = |watch: &mut Watch| {
+                if hold.is_zero() {
+                    watch.done = true;
+                    true
+                } else {
+                    watch.pending = Some(Instant::now() + *hold);
+                    false
+                }
+            };
+            let fire_now = match before {
+                // First report since the hub started. A level that is
+                // already past its threshold is acted on (the fan should
+                // run if it is humid now); a plain state such as "on" is
+                // an event the hub did not witness, so it is not.
+                None if test.is_threshold() && from.is_none() => start(watch),
+                None => {
+                    watch.done = true;
+                    false
+                }
                 Some(false) => {
                     let from_matches = from
                         .as_ref()
                         .is_none_or(|from| previous_word.as_ref() == Some(from));
-                    if !from_matches {
-                        watch.done = true;
-                    } else if hold.is_zero() {
-                        watch.done = true;
-                        self.fire(index);
+                    if from_matches {
+                        start(watch)
                     } else {
-                        watch.pending = Some(Instant::now() + *hold);
+                        watch.done = true;
+                        false
                     }
                 }
                 // Still true. If the wait was interrupted by the entity
@@ -287,7 +308,11 @@ impl Engine {
                     if !watch.done && watch.pending.is_none() {
                         watch.pending = Some(Instant::now() + *hold);
                     }
+                    false
                 }
+            };
+            if fire_now {
+                self.fire(index);
             }
         }
     }

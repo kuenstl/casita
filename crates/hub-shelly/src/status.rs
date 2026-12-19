@@ -177,6 +177,20 @@ fn commandable(read: &Read, status: &Map<String, Value>) -> (Option<Target>, Vec
     }
 }
 
+impl EntitySpec {
+    /// Brings the command list in line with the current status (a cover
+    /// gains `set_position` when it gets calibrated). Returns whether it
+    /// changed.
+    pub fn refresh_commands(&mut self, status: &Map<String, Value>) -> bool {
+        let (_, commands) = commandable(&self.read, status);
+        let changed = self.info.commands != commands;
+        if changed {
+            self.info.commands = commands;
+        }
+        changed
+    }
+}
+
 /// Builds the entity list from a device's config and full status. Only
 /// components and measurements actually present in the status are exposed.
 pub fn build_entities(
