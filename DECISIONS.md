@@ -22,3 +22,17 @@ Short notes on design choices, newest last.
    dropping the trigger also counts as shutdown, so tasks cannot outlive main.
 7. **Exit codes.** 2 for usage or config errors, 1 for runtime failure, 0 for
    a clean stop, so a container restart policy can tell them apart.
+8. **Entity ids are `<adapter>.<device>.<key>` from hardware ids.** Names
+   can change freely without orphaning history.
+9. **State is a typed enum per kind; units and class live in entity info.**
+   Brightness and cover position are always percent; adapters convert.
+10. **Timestamps are Unix milliseconds (`i64`).** Trivial for SQLite and for
+    JavaScript, and it avoids a date/time dependency until schedules need one.
+11. **One event shape: the whole entity after the change, plus why.** WebSocket
+    clients and the history writer need no merge logic. Reports that change
+    nothing only refresh `last_seen` and produce no event and no history row.
+12. **Events are sent under the store's write lock.** Subscribers see changes
+    in the order they were applied, and snapshot + subscribe has no gap.
+13. **`read_only` is enforced by a type.** Write paths need a `WriteToken`
+    that only `CommandGate::authorize` can create, and it refuses when
+    read-only. Phase 1 contains no code that asks for one.

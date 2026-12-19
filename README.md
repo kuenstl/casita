@@ -6,7 +6,7 @@ in SQLite and exposes an HTTP + WebSocket API.
 
 **Status: Phase 1 in progress.** See [PLAN.md](PLAN.md) for the steps and
 [DECISIONS.md](DECISIONS.md) for why things are the way they are. So far the
-binary loads its config, sets up logging and shuts down cleanly; adapters,
+core (config, entities, state store, event bus) is in place; adapters,
 history and the API follow.
 
 ## Build and run
