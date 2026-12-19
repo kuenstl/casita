@@ -71,6 +71,16 @@ pub trait MqttSubscriber: Send + Sync {
     fn connected(&self) -> watch::Receiver<bool>;
 }
 
+/// How hard the broker connection tries to get a published message through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// QoS 0: sent once, lost if the connection drops. For receivers that
+    /// must not see a command twice or late.
+    AtMostOnce,
+    /// QoS 1: repeated until the broker confirms it.
+    AtLeastOnce,
+}
+
 /// Write side of the broker connection. Unusable without a [`WriteToken`].
 pub trait MqttPublisher: Send + Sync {
     fn publish(
@@ -78,6 +88,7 @@ pub trait MqttPublisher: Send + Sync {
         token: &WriteToken,
         topic: &str,
         payload: &[u8],
+        delivery: Delivery,
         retain: bool,
     ) -> Result<(), MqttError>;
 }

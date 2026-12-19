@@ -12,7 +12,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{debug, info, warn};
 
-use crate::{Backoff, Message, MqttError, MqttEvent, MqttPublisher, MqttSubscriber, Subscription};
+use crate::{
+    Backoff, Delivery, Message, MqttError, MqttEvent, MqttPublisher, MqttSubscriber, Subscription,
+};
 
 /// Zigbee2MQTT's device list is one large retained message.
 const MAX_PACKET_SIZE: usize = 8 * 1024 * 1024;
@@ -181,11 +183,16 @@ impl MqttPublisher for MqttClient {
         _token: &WriteToken,
         topic: &str,
         payload: &[u8],
+        delivery: Delivery,
         retain: bool,
     ) -> Result<(), MqttError> {
+        let qos = match delivery {
+            Delivery::AtMostOnce => QoS::AtMostOnce,
+            Delivery::AtLeastOnce => QoS::AtLeastOnce,
+        };
         self.inner
             .client
-            .try_publish(topic, QoS::AtLeastOnce, retain, payload)
+            .try_publish(topic, qos, retain, payload)
             .map_err(|err| MqttError::Queue(err.to_string()))
     }
 }

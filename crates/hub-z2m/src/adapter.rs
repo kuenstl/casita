@@ -8,7 +8,7 @@ use hub_core::entity::{EntityId, Timestamp};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
-use hub_mqtt::{Message, MqttEvent, MqttPublisher, MqttSubscriber, Subscription};
+use hub_mqtt::{Delivery, Message, MqttEvent, MqttPublisher, MqttSubscriber, Subscription};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -112,7 +112,7 @@ impl Z2mAdapter {
         let (topic, payload) = self.set_message(command)?;
         info!(entity = %command.entity, action = %command.action, %topic, "z2m command");
         publisher
-            .publish(token, &topic, &payload, false)
+            .publish(token, &topic, &payload, Delivery::AtLeastOnce, false)
             .map_err(|err| err.to_string())
     }
 
