@@ -1,0 +1,455 @@
+//! The Shelly adapter against a fake device speaking WebSocket RPC.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use hub_core::backoff::Backoff;
+use hub_core::entity::{Entity, EntityId, EntityState, SensorValue};
+use hub_core::shutdown::{self, ShutdownTrigger};
+use hub_core::store::StateStore;
+use hub_shelly::fake_device::FakeShelly;
+use hub_shelly::{Discovered, ShellyAdapter, ShellyOptions};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const SWITCH: &str = "shelly.shellyplus1pm-aabbccddeeff.switch_0";
+const POWER: &str = "shelly.shellyplus1pm-aabbccddeeff.switch_0_power";
+
+fn fixture(name: &str) -> Value {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+async fn plus1pm(port: u16, password: Option<&str>) -> FakeShelly {
+    FakeShelly::start_with(
+        port,
+        fixture("plus1pm/device_info.json"),
+        fixture("plus1pm/config.json"),
+        fixture("plus1pm/status.json"),
+        password,
+    )
+    .await
+}
+
+fn options(devices: &[String], password: Option<&str>) -> ShellyOptions {
+    let mut options = ShellyOptions {
+        static_devices: devices.to_vec(),
+        password: password.map(str::to_owned),
+        backoff: Backoff::new(Duration::from_millis(50), Duration::from_millis(200)),
+        auth_retry: Duration::from_millis(100),
+        ..ShellyOptions::default()
+    };
+    options.timing.connect_timeout = Duration::from_secs(1);
+    options.timing.call_timeout = Duration::from_secs(1);
+    options.timing.ping_interval = Duration::from_millis(200);
+    options.timing.liveness_timeout = Duration::from_millis(700);
+    options
+}
+
+struct Hub {
+    store: StateStore,
+    trigger: ShutdownTrigger,
+    task: JoinHandle<()>,
+}
+
+impl Hub {
+    fn start(options: ShellyOptions, discovered: Option<mpsc::Receiver<Discovered>>) -> Self {
+        let store = StateStore::default();
+        let (trigger, shutdown) = shutdown::channel();
+        let adapter = ShellyAdapter::new(store.clone(), options, None, shutdown);
+        let task = tokio::spawn(adapter.run(discovered));
+        Self {
+            store,
+            trigger,
+            task,
+        }
+    }
+
+    fn entity(&self, id: &str) -> Option<Arc<Entity>> {
+        self.store.get(&EntityId::parse(id).unwrap())
+    }
+
+    fn switch(&self) -> Option<(bool, bool)> {
+        let entity = self.entity(SWITCH)?;
+        match entity.state {
+            Some(EntityState::Switch { on }) => Some((on, entity.available)),
+            _ => None,
+        }
+    }
+
+    fn power(&self) -> Option<f64> {
+        match &self.entity(POWER)?.state {
+            Some(EntityState::Sensor {
+                value: SensorValue::Number(n),
+            }) => Some(*n),
+            _ => None,
+        }
+    }
+
+    async fn stop(self) {
+        self.trigger.trigger();
+        timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("adapter stops on shutdown")
+            .unwrap();
+    }
+}
+
+async fn until(what: &str, check: impl Fn() -> bool) {
+    let poll = async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), poll)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+}
+
+fn assert_only_read_calls(device: &FakeShelly) {
+    let calls = device.calls();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert!(
+            call.starts_with("Shelly.Get"),
+            "hub sent a non-read method: {call}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mirrors_initial_status_and_notifications() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    assert_eq!(hub.store.list().len(), 7);
+    assert_eq!(hub.power(), Some(0.0));
+    let switch = hub.entity(SWITCH).unwrap();
+    assert_eq!(switch.info.name, "Test Name Switch Test Name 0");
+    assert_eq!(switch.info.device.model.as_deref(), Some("SNSW-001P16EU"));
+
+    // Someone presses the wall switch.
+    device.update_status(json!({"switch:0": {"id": 0, "output": true, "source": "button"}}));
+    until("the switch turns on", || hub.switch() == Some((true, true))).await;
+    device.update_status(json!({"switch:0": {"id": 0, "apower": 41.5, "current": 0.18}}));
+    until("power is updated", || hub.power() == Some(41.5)).await;
+    assert_eq!(
+        hub.switch(),
+        Some((true, true)),
+        "a partial delta keeps other fields"
+    );
+
+    assert_only_read_calls(&device);
+    hub.stop().await;
+    until("the hub disconnected", || device.client_count() == 0).await;
+}
+
+#[tokio::test]
+async fn recovers_from_a_device_reboot() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    let port = device.stop().await;
+    until("entities are unavailable", || {
+        hub.switch() == Some((false, false))
+    })
+    .await;
+    assert!(hub.store.list().iter().all(|e| !e.available));
+
+    // Down for a while, then back with a different state.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let device = plus1pm(port, None).await;
+    device.set_status_silently(json!({"switch:0": {"output": true}}));
+    until("the new state is picked up", || {
+        hub.switch() == Some((true, true))
+    })
+    .await;
+    assert!(hub.store.list().iter().all(|e| e.available));
+    assert_only_read_calls(&device);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn detects_a_device_that_went_silent() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    // The socket stays open but the device answers nothing, not even pings.
+    device.set_unresponsive(true);
+    until("the silence is noticed", || {
+        hub.switch() == Some((false, false))
+    })
+    .await;
+
+    device.set_status_silently(json!({"switch:0": {"output": true}}));
+    device.set_unresponsive(false);
+    until("the hub reconnected and resynced", || {
+        hub.switch() == Some((true, true))
+    })
+    .await;
+    assert!(device.accepted_count() >= 2);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn idle_connection_stays_up() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    // Several liveness periods without any status change.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        device.accepted_count(),
+        1,
+        "pings must keep an idle link alive"
+    );
+    assert_eq!(hub.switch(), Some((false, true)));
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn a_value_that_disappears_makes_the_entity_unavailable() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    // Devices announce a vanished status key with a null value.
+    device.update_status(json!({"switch:0": {"output": null}}));
+    until("the switch is unavailable", || {
+        hub.switch() == Some((false, false))
+    })
+    .await;
+    device.update_status(json!({"switch:0": {"output": true}}));
+    until("the switch is back", || hub.switch() == Some((true, true))).await;
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn digest_auth_with_the_right_password() {
+    let device = plus1pm(0, Some("secret")).await;
+    let hub = Hub::start(options(&[device.address()], Some("secret")), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    device.update_status(json!({"switch:0": {"output": true}}));
+    until("notifications arrive", || {
+        hub.switch() == Some((true, true))
+    })
+    .await;
+    // Info is open; the first protected call is challenged once, then
+    // every later call carries valid credentials.
+    assert_eq!(
+        device.calls(),
+        [
+            "Shelly.GetDeviceInfo",
+            "Shelly.GetConfig",
+            "Shelly.GetConfig",
+            "Shelly.GetStatus"
+        ]
+    );
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn digest_auth_survives_an_expired_nonce() {
+    let device = plus1pm(0, Some("secret")).await;
+    let hub = Hub::start(options(&[device.address()], Some("secret")), None);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+
+    // The next protected call (the resync after a config change) meets a
+    // stale nonce and must carry on with the new one on the same socket.
+    device.expire_nonces();
+    let mut config = fixture("plus1pm/config.json");
+    config["switch:0"]["name"] = json!("Boiler");
+    device.change_config(config);
+    until("the entity is renamed", || {
+        hub.entity(SWITCH)
+            .is_some_and(|e| e.info.name == "Test Name Boiler")
+    })
+    .await;
+    assert_eq!(device.accepted_count(), 1, "no reconnect was needed");
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn digest_auth_with_firmware_before_2_0() {
+    let device = plus1pm(0, Some("secret")).await;
+    device.set_legacy_auth(true);
+    let hub = Hub::start(options(&[device.address()], Some("secret")), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    assert_eq!(device.accepted_count(), 1);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn refused_credentials_are_retried_slowly() {
+    let device = plus1pm(0, Some("secret")).await;
+    let mut slow = options(&[device.address()], Some("guess"));
+    slow.auth_retry = Duration::from_secs(600);
+    let hub = Hub::start(slow, None);
+    until("the first attempt was made", || {
+        device.accepted_count() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        device.accepted_count(),
+        1,
+        "a wrong password must not hammer the device's brute-force counter"
+    );
+    assert!(hub.store.list().is_empty());
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn wrong_or_missing_password_never_mirrors() {
+    let device = plus1pm(0, Some("secret")).await;
+    let wrong = Hub::start(options(&[device.address()], Some("guess")), None);
+    let missing = Hub::start(options(&[device.address()], None), None);
+
+    until("both hubs retried", || device.accepted_count() >= 6).await;
+    for hub in [&wrong, &missing] {
+        assert!(hub.store.list().is_empty());
+    }
+    assert_only_read_calls(&device);
+    wrong.stop().await;
+    missing.stop().await;
+}
+
+#[tokio::test]
+async fn config_change_renames_entities() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+
+    let mut config = fixture("plus1pm/config.json");
+    config["switch:0"]["name"] = json!("Boiler");
+    device.change_config(config);
+    until("the entity is renamed", || {
+        hub.entity(SWITCH)
+            .is_some_and(|e| e.info.name == "Test Name Boiler")
+    })
+    .await;
+    assert_eq!(
+        hub.switch(),
+        Some((false, true)),
+        "state and availability survive"
+    );
+    assert_eq!(
+        device.accepted_count(),
+        1,
+        "resync happens on the same connection"
+    );
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn discovered_devices_connect_and_follow_address_changes() {
+    let (found, discovered) = mpsc::channel(8);
+    let hub = Hub::start(options(&[], None), Some(discovered));
+    let device = plus1pm(0, None).await;
+    let announce = |address: String| Discovered {
+        name: "shellyplus1pm-aabbccddeeff".into(),
+        address,
+    };
+
+    found.send(announce(device.address())).await.unwrap();
+    until("the discovered device is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    // Announcing the same address again must not open a second connection.
+    found.send(announce(device.address())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(device.accepted_count(), 1);
+
+    // The device comes back on another address (new DHCP lease).
+    device.stop().await;
+    until("the device is unavailable", || {
+        hub.switch() == Some((false, false))
+    })
+    .await;
+    let moved = plus1pm(0, None).await;
+    moved.set_status_silently(json!({"switch:0": {"output": true}}));
+    found.send(announce(moved.address())).await.unwrap();
+    until("the hub follows the new address", || {
+        hub.switch() == Some((true, true))
+    })
+    .await;
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn a_device_reachable_twice_is_connected_once() {
+    let device = plus1pm(0, None).await;
+    let (found, discovered) = mpsc::channel(8);
+    let hub = Hub::start(options(&[device.address()], None), Some(discovered));
+    until("the configured device is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    found
+        .send(Discovered {
+            name: "shellyplus1pm-aabbccddeeff".into(),
+            address: device.address(),
+        })
+        .await
+        .unwrap();
+    until("the duplicate connected and identified", || {
+        device.accepted_count() == 2
+    })
+    .await;
+    until("the duplicate backed off", || device.client_count() == 1).await;
+    assert_eq!(
+        hub.switch(),
+        Some((false, true)),
+        "the first connection is undisturbed"
+    );
+    assert_eq!(hub.store.list().len(), 7);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn unreachable_address_keeps_retrying_quietly() {
+    // A port nothing listens on.
+    let port = plus1pm(0, None).await.stop().await;
+    let hub = Hub::start(options(&[format!("127.0.0.1:{port}")], None), None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(hub.store.list().is_empty());
+
+    let device = plus1pm(port, None).await;
+    until("the device is found once it exists", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    drop(device);
+    hub.stop().await;
+}

@@ -1,0 +1,31 @@
+[package]
+name = "hub-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "casita"
+path = "src/main.rs"
+
+[dependencies]
+hub-api.workspace = true
+hub-core.workspace = true
+hub-history.workspace = true
+hub-mqtt.workspace = true
+hub-shelly.workspace = true
+hub-z2m.workspace = true
+
+anyhow.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+hub-mqtt = { workspace = true, features = ["test-util"] }
+hub-shelly = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

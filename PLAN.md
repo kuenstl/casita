@@ -34,13 +34,12 @@ Consequences:
   republished on join/leave, carries `definition.exposes`), `bridge/event`,
   `<friendly_name>` JSON state, `<friendly_name>/availability`
   (`{"state":…}`, retained, only when availability is enabled in Z2M).
-- Shelly: **`shelly-api-docs.shelly.cloud` is blocked by this session's network
-  allowlist.** I used Home Assistant's `aioshelly` source as a reference instead
-  (ws `/rpc`, frames with `src`/`dst`, 401 challenge in `error.message`,
-  SHA-256 digest with `HA2 = sha256("dummy_method:dummy_uri")`, `nc`, stale-nonce
-  retry). If you add that host to the environment's allowed hosts I will verify
-  against the official docs before writing step 4; otherwise I proceed from
-  aioshelly and we confirm against your real devices.
+- Shelly: `shelly-api-docs.shelly.cloud` was blocked while step 4 was written,
+  so the adapter was first built from Home Assistant's `aioshelly` source. The
+  host was allowed afterwards and the adapter was checked against the official
+  Gen2+ docs (RPC protocol, RPC channels, notifications, authentication and
+  the Shelly, Switch, Light, Cover and Input components); see DECISIONS.md 22
+  and 41-43 for what changed.
 
 ## Workspace
 
@@ -116,20 +115,34 @@ and tokio-tungstenite). Mock broker: a ~200-line in-test MQTT 3.1.1 broker
 built on `rumqttc::mqttbytes`, so no extra crate, and it can simulate restarts
 and silent stalls for the watchdog tests.
 
-## Steps (one small commit series each; fmt + clippy -D warnings + tests before each is called done)
+## Steps and status
 
-0. `PLAN.md` (this plan), `DECISIONS.md`, README skeleton.
-1. Workspace scaffold, config loading + validation, tracing, graceful shutdown (SIGINT/SIGTERM).
-2. hub-core: entities, state store, event bus, command gate + read_only tests.
-3. hub-mqtt (trait, rumqttc impl, watchdog, backoff, mock broker tests), then
-   hub-z2m with fixture tests and broker-restart integration test.
-4. hub-shelly: frame/auth/status parsing with fixtures; fake Shelly WS server
-   tests (auth challenge, stale nonce, notify deltas, reboot → recovery); mDNS discovery.
-5. History store + retention + startup restore.
-6. hub-api endpoints + WS stream.
-7. Dockerfile, compose, Mosquitto/Z2M configs, README setup incl. ZHA→Z2M migration.
+All Phase 1 steps are implemented; each passed fmt, clippy (warnings denied)
+and tests before it was committed.
 
-Pushed to `claude/beautiful-johnson-7d75xm` with a PR after step 1, updated per step.
+- [x] 0. `PLAN.md`, `DECISIONS.md`, README.
+- [x] 1. Workspace scaffold, config loading + validation, tracing, graceful shutdown.
+- [x] 2. hub-core: entities, state store, event bus, command gate.
+- [x] 3. hub-mqtt (client, watchdog, backoff, mock broker) and hub-z2m.
+- [x] 4. hub-shelly: RPC frames, digest auth, status mapping, sessions, mDNS, fake device.
+- [x] 5. hub-history: SQLite history, retention, restore at startup.
+- [x] 6. hub-api: HTTP routes and WebSocket stream.
+- [x] 7. Dockerfile, compose, Mosquitto/Zigbee2MQTT configs, setup script.
+
+Changes from the plan as first written:
+
+- History got its own crate, `hub-history`, to keep sqlx out of core.
+- Dropped as unnecessary: `time`, `getrandom`, `tower-http`. Added: `bytes`
+  (test broker only) and `tower` (API tests only).
+- The Shelly adapter was written from aioshelly, then checked against the
+  official docs once they were reachable. Its fixtures are aioshelly's real
+  Gen2/Gen3/Gen4 payloads.
+- Added a GitHub Actions workflow (fmt, clippy, tests).
+- Zigbee2MQTT fixtures are still hand-written from the docs.
+- Added a simulator example and a `--healthcheck` mode.
+
+Not verified, because it needs your network: real Shelly devices, mDNS on
+the LAN, the Zigbee dongle, and running on the Pi itself.
 
 ## Fixtures
 

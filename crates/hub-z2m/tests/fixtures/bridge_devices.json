@@ -1,0 +1,776 @@
+[
+ {
+  "ieee_address": "0x00124b0029e8a1c0",
+  "type": "Coordinator",
+  "network_address": 41408,
+  "supported": false,
+  "disabled": false,
+  "friendly_name": "Coordinator",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": null,
+  "power_source": null,
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true
+ },
+ {
+  "ieee_address": "0x00124b002f8a11d2",
+  "type": "EndDevice",
+  "network_address": 4562,
+  "supported": true,
+  "disabled": false,
+  "friendly_name": "bathroom",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "SNZB-02D",
+   "vendor": "SONOFF",
+   "description": "Temperature and humidity sensor with screen",
+   "options": [],
+   "exposes": [
+    {
+     "type": "numeric",
+     "name": "battery",
+     "label": "Battery",
+     "property": "battery",
+     "access": 5,
+     "unit": "%",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 100
+    },
+    {
+     "type": "numeric",
+     "name": "temperature",
+     "label": "Temperature",
+     "property": "temperature",
+     "access": 1,
+     "unit": "°C"
+    },
+    {
+     "type": "numeric",
+     "name": "humidity",
+     "label": "Humidity",
+     "property": "humidity",
+     "access": 1,
+     "unit": "%"
+    },
+    {
+     "type": "numeric",
+     "name": "comfort_temperature_min",
+     "label": "Comfort temperature min",
+     "property": "comfort_temperature_min",
+     "access": 7,
+     "unit": "°C",
+     "category": "config",
+     "value_min": -10,
+     "value_max": 60
+    },
+    {
+     "type": "numeric",
+     "name": "comfort_temperature_max",
+     "label": "Comfort temperature max",
+     "property": "comfort_temperature_max",
+     "access": 7,
+     "unit": "°C",
+     "category": "config",
+     "value_min": -10,
+     "value_max": 60
+    },
+    {
+     "type": "numeric",
+     "name": "comfort_humidity_min",
+     "label": "Comfort humidity min",
+     "property": "comfort_humidity_min",
+     "access": 7,
+     "unit": "%",
+     "category": "config",
+     "value_min": 5,
+     "value_max": 95
+    },
+    {
+     "type": "numeric",
+     "name": "comfort_humidity_max",
+     "label": "Comfort humidity max",
+     "property": "comfort_humidity_max",
+     "access": 7,
+     "unit": "%",
+     "category": "config",
+     "value_min": 5,
+     "value_max": 95
+    },
+    {
+     "type": "enum",
+     "name": "temperature_units",
+     "label": "Temperature units",
+     "property": "temperature_units",
+     "values": [
+      "celsius",
+      "fahrenheit"
+     ],
+     "access": 7,
+     "category": "config"
+    },
+    {
+     "type": "numeric",
+     "name": "temperature_calibration",
+     "label": "Temperature calibration",
+     "property": "temperature_calibration",
+     "access": 7,
+     "unit": "°C",
+     "category": "config",
+     "value_min": -50,
+     "value_max": 50,
+     "value_step": 0.1
+    },
+    {
+     "type": "numeric",
+     "name": "humidity_calibration",
+     "label": "Humidity calibration",
+     "property": "humidity_calibration",
+     "access": 7,
+     "unit": "%",
+     "category": "config",
+     "value_min": -50,
+     "value_max": 50,
+     "value_step": 0.1
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Battery",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true,
+  "model_id": "SNZB-02D"
+ },
+ {
+  "ieee_address": "0x00124b002f8a22e3",
+  "type": "EndDevice",
+  "network_address": 8931,
+  "supported": true,
+  "disabled": false,
+  "friendly_name": "bedroom/sensor",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "SNZB-02P",
+   "vendor": "SONOFF",
+   "description": "Temperature and humidity sensor",
+   "options": [],
+   "exposes": [
+    {
+     "type": "numeric",
+     "name": "battery",
+     "label": "Battery",
+     "property": "battery",
+     "access": 5,
+     "unit": "%",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 100
+    },
+    {
+     "type": "numeric",
+     "name": "temperature",
+     "label": "Temperature",
+     "property": "temperature",
+     "access": 1,
+     "unit": "°C"
+    },
+    {
+     "type": "numeric",
+     "name": "humidity",
+     "label": "Humidity",
+     "property": "humidity",
+     "access": 1,
+     "unit": "%"
+    },
+    {
+     "type": "numeric",
+     "name": "temperature_calibration",
+     "label": "Temperature calibration",
+     "property": "temperature_calibration",
+     "access": 7,
+     "unit": "°C",
+     "category": "config"
+    },
+    {
+     "type": "numeric",
+     "name": "humidity_calibration",
+     "label": "Humidity calibration",
+     "property": "humidity_calibration",
+     "access": 7,
+     "unit": "%",
+     "category": "config"
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Battery",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true,
+  "model_id": "SNZB-02P"
+ },
+ {
+  "ieee_address": "0x00158d00018255df",
+  "type": "Router",
+  "network_address": 21983,
+  "supported": true,
+  "disabled": false,
+  "friendly_name": "kitchen plug",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "ZNCZ02LM",
+   "vendor": "Xiaomi",
+   "description": "Mi smart plug",
+   "options": [],
+   "exposes": [
+    {
+     "type": "switch",
+     "features": [
+      {
+       "type": "binary",
+       "name": "state",
+       "label": "State",
+       "property": "state",
+       "value_on": "ON",
+       "value_off": "OFF",
+       "access": 7,
+       "value_toggle": "TOGGLE"
+      }
+     ]
+    },
+    {
+     "type": "numeric",
+     "name": "power",
+     "label": "Power",
+     "property": "power",
+     "access": 5,
+     "unit": "W"
+    },
+    {
+     "type": "numeric",
+     "name": "energy",
+     "label": "Energy",
+     "property": "energy",
+     "access": 1,
+     "unit": "kWh"
+    },
+    {
+     "type": "enum",
+     "name": "power_on_behavior",
+     "label": "Power-on behavior",
+     "property": "power_on_behavior",
+     "values": [
+      "off",
+      "on",
+      "toggle",
+      "previous"
+     ],
+     "access": 7,
+     "category": "config"
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Mains (single phase)",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true
+ },
+ {
+  "ieee_address": "0x90fd9ffffe6494fc",
+  "type": "Router",
+  "network_address": 38140,
+  "supported": true,
+  "disabled": false,
+  "friendly_name": "hall bulb",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "LED1545G12",
+   "vendor": "IKEA",
+   "description": "TRADFRI bulb E26/E27, white spectrum, globe, opal, 980 lm",
+   "options": [],
+   "exposes": [
+    {
+     "type": "light",
+     "features": [
+      {
+       "type": "binary",
+       "name": "state",
+       "label": "State",
+       "property": "state",
+       "value_on": "ON",
+       "value_off": "OFF",
+       "access": 7,
+       "value_toggle": "TOGGLE"
+      },
+      {
+       "type": "numeric",
+       "name": "brightness",
+       "label": "Brightness",
+       "property": "brightness",
+       "access": 7,
+       "value_min": 0,
+       "value_max": 254
+      },
+      {
+       "type": "numeric",
+       "name": "color_temp",
+       "label": "Color temp",
+       "property": "color_temp",
+       "access": 7,
+       "unit": "mired",
+       "value_min": 250,
+       "value_max": 454
+      }
+     ]
+    },
+    {
+     "type": "enum",
+     "name": "effect",
+     "label": "Effect",
+     "property": "effect",
+     "values": [
+      "blink",
+      "breathe",
+      "okay"
+     ],
+     "access": 2
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Mains (single phase)",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true
+ },
+ {
+  "ieee_address": "0x00158d0002b5d3a1",
+  "type": "EndDevice",
+  "network_address": 54177,
+  "supported": true,
+  "disabled": false,
+  "friendly_name": "front door",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "MCCGQ11LM",
+   "vendor": "Aqara",
+   "description": "Door and window sensor",
+   "options": [],
+   "exposes": [
+    {
+     "type": "binary",
+     "name": "contact",
+     "label": "Contact",
+     "property": "contact",
+     "value_on": false,
+     "value_off": true,
+     "access": 1
+    },
+    {
+     "type": "binary",
+     "name": "battery_low",
+     "label": "Battery low",
+     "property": "battery_low",
+     "value_on": true,
+     "value_off": false,
+     "access": 1,
+     "category": "diagnostic"
+    },
+    {
+     "type": "numeric",
+     "name": "battery",
+     "label": "Battery",
+     "property": "battery",
+     "access": 5,
+     "unit": "%",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 100
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Battery",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true
+ },
+ {
+  "ieee_address": "0xa4c138f06a1b2c3d",
+  "type": "Router",
+  "network_address": 11325,
+  "supported": true,
+  "disabled": false,
+  "friendly_name": "living blind",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "TS130F",
+   "vendor": "Tuya",
+   "description": "Curtain/blind switch",
+   "options": [],
+   "exposes": [
+    {
+     "type": "cover",
+     "features": [
+      {
+       "type": "enum",
+       "name": "state",
+       "label": "State",
+       "property": "state",
+       "values": [
+        "OPEN",
+        "CLOSE",
+        "STOP"
+       ],
+       "access": 3
+      },
+      {
+       "type": "numeric",
+       "name": "position",
+       "label": "Position",
+       "property": "position",
+       "access": 7,
+       "unit": "%",
+       "value_min": 0,
+       "value_max": 100
+      }
+     ]
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Mains (single phase)",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true
+ },
+ {
+  "ieee_address": "0x54ef4410001a2b3c",
+  "type": "Router",
+  "network_address": 11068,
+  "supported": true,
+  "disabled": false,
+  "friendly_name": "wall switch",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "QBKG12LM",
+   "vendor": "Aqara",
+   "description": "Smart wall switch (with neutral, double rocker)",
+   "options": [],
+   "exposes": [
+    {
+     "type": "switch",
+     "endpoint": "l1",
+     "features": [
+      {
+       "type": "binary",
+       "name": "state",
+       "label": "State",
+       "property": "state_l1",
+       "value_on": "ON",
+       "value_off": "OFF",
+       "access": 7,
+       "endpoint": "l1"
+      }
+     ]
+    },
+    {
+     "type": "switch",
+     "endpoint": "l2",
+     "features": [
+      {
+       "type": "binary",
+       "name": "state",
+       "label": "State",
+       "property": "state_l2",
+       "value_on": "ON",
+       "value_off": "OFF",
+       "access": 7,
+       "endpoint": "l2"
+      }
+     ]
+    },
+    {
+     "type": "enum",
+     "name": "action",
+     "label": "Action",
+     "property": "action",
+     "values": [
+      "single_l1",
+      "single_l2"
+     ],
+     "access": 1
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Mains (single phase)",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true
+ },
+ {
+  "ieee_address": "0x00169a00022256da",
+  "type": "Router",
+  "network_address": 22234,
+  "supported": false,
+  "disabled": false,
+  "friendly_name": "mystery",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": null,
+  "power_source": "Battery",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true,
+  "model_id": null
+ },
+ {
+  "ieee_address": "0x00158d0001aabbcc",
+  "type": "EndDevice",
+  "network_address": 48076,
+  "supported": true,
+  "disabled": true,
+  "friendly_name": "old sensor",
+  "endpoints": {
+   "1": {
+    "bindings": [],
+    "configured_reportings": [],
+    "clusters": {
+     "input": [
+      "genBasic"
+     ],
+     "output": []
+    },
+    "scenes": []
+   }
+  },
+  "definition": {
+   "source": "native",
+   "model": "WSDCGQ01LM",
+   "vendor": "Xiaomi",
+   "description": "Mi temperature and humidity sensor",
+   "options": [],
+   "exposes": [
+    {
+     "type": "numeric",
+     "name": "temperature",
+     "label": "Temperature",
+     "property": "temperature",
+     "access": 1,
+     "unit": "°C"
+    },
+    {
+     "type": "numeric",
+     "name": "linkquality",
+     "label": "Linkquality",
+     "property": "linkquality",
+     "access": 1,
+     "unit": "lqi",
+     "category": "diagnostic",
+     "value_min": 0,
+     "value_max": 255,
+     "description": "Link quality (signal strength)"
+    }
+   ]
+  },
+  "power_source": "Battery",
+  "interview_state": "SUCCESSFUL",
+  "interviewing": false,
+  "interview_completed": true
+ }
+]

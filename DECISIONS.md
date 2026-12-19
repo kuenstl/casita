@@ -1,0 +1,141 @@
+# Decisions
+
+Short notes on design choices, newest last.
+
+1. **Workspace layout.** `hub-core` (config, entities, state, bus),
+   `hub-mqtt` (MQTT wrapper), `hub-z2m`, `hub-shelly`, `hub-api`, `hub-bin`.
+   `hub-mqtt` is separate so rumqttc stays out of core and can be shared by
+   the Zigbee2MQTT adapter now and Gen1 Shelly later. Crates are added when
+   their step starts, not up front.
+2. **`read_only` defaults to true.** A missing or misspelled key can never
+   make the hub able to control devices; misspellings fail anyway because
+   unknown config keys are rejected.
+3. **Secrets only from environment variables.** The config structs skip the
+   password fields during parsing, so a password in the TOML file is an error
+   rather than silently accepted. Secrets are wrapped in a type whose debug
+   output is redacted.
+4. **One Shelly password for all devices.** Shelly's RPC user is always
+   `admin`; a per-device password can be added later if needed.
+5. **No CLI or env-filter crates.** Three flags are parsed by hand, and the
+   log level is a single config value. Saves clap and regex in the binary.
+6. **Shutdown is a `watch<bool>`.** Every task gets a cloneable `Shutdown`;
+   dropping the trigger also counts as shutdown, so tasks cannot outlive main.
+7. **Exit codes.** 2 for usage or config errors, 1 for runtime failure, 0 for
+   a clean stop, so a container restart policy can tell them apart.
+8. **Entity ids are `<adapter>.<device>.<key>` from hardware ids.** Names
+   can change freely without orphaning history.
+9. **State is a typed enum per kind; units and class live in entity info.**
+   Brightness and cover position are always percent; adapters convert.
+10. **Timestamps are Unix milliseconds (`i64`).** Trivial for SQLite and for
+    JavaScript, and it avoids a date/time dependency until schedules need one.
+11. **One event shape: the whole entity after the change, plus why.** WebSocket
+    clients and the history writer need no merge logic. Reports that change
+    nothing only refresh `last_seen` and produce no event and no history row.
+12. **Events are sent under the store's write lock.** Subscribers see changes
+    in the order they were applied, and snapshot + subscribe has no gap.
+13. **`read_only` is enforced by a type.** Write paths need a `WriteToken`
+    that only `CommandGate::authorize` can create, and it refuses when
+    read-only. Phase 1 contains no code that asks for one.
+14. **rumqttc `~0.25.1` without TLS features.** The broker is on the same
+    host or LAN; leaving TLS out removes rustls from the binary. Add the
+    feature back if the broker ever moves off-box.
+15. **MQTT traits are synchronous and split in two.** `MqttSubscriber` is all
+    an adapter gets; `MqttPublisher::publish` needs a `WriteToken`. Sync
+    methods avoid an async-trait dependency.
+16. **Clean MQTT sessions, QoS 0 subscriptions.** After every reconnect the
+    client resubscribes and the broker replays retained messages, which is the
+    resync mechanism. Subscriptions receive `Connected`/`Disconnected` so
+    adapters can mark things unavailable.
+17. **Own liveness watchdog on top of rumqttc's keepalive.** If no packet
+    arrives for 1.5x keepalive the socket is dropped and reconnected. Reconnect
+    uses 1 s to 60 s exponential backoff with jitter, reset only after a
+    connection has lasted 10 s, so a flapping broker is not hammered.
+18. **Test broker built on rumqttc's packet codec.** About 250 lines behind a
+    `test-util` feature instead of a broker dependency; it can be stopped,
+    restarted on the same port and made to go silent.
+19. **Zigbee2MQTT entities come from `definition.exposes`.** Readable,
+    non-config properties become entities; writable numbers/enums are treated
+    as device settings and skipped. Climate, lock and fan are not mirrored yet.
+20. **Zigbee availability = broker up, bridge online, device not reported
+    offline, and a value is known.** Without Zigbee2MQTT's availability
+    feature a device counts as reachable while the bridge is. Values are kept
+    while unavailable.
+21. **`--record <dir>` captures raw inbound messages** as JSON lines so real
+    payloads can replace the hand-written fixtures.
+22. **Shelly protocol reference: the official Gen2+ API docs**, with
+    aioshelly (the library Home Assistant uses) as a second opinion where the
+    docs are silent. The adapter was first written from aioshelly alone
+    because the docs host was unreachable, then checked against the docs.
+    Tests use aioshelly's real device payloads (Gen2, Gen3, Gen4).
+23. **The Shelly client can only send three methods**, all `Shelly.Get*`,
+    listed in one enum. Tests assert the fake device never sees anything else.
+24. **One task per Shelly device, reconnecting forever.** WebSocket ping
+    every 15 s; 40 s without any inbound frame means the device is gone.
+    Entities become unavailable on disconnect and get a full status on
+    reconnect, so missed notifications cannot leave stale state behind.
+25. **Status is kept as the device's JSON and deltas are merged into it.**
+    Entities are derived from it, and only for values the device actually
+    reports (a 1 Mini has no power sensor; a button-mode input has no state).
+26. **`config_changed` triggers a re-sync on the same connection**, so
+    renaming a channel in the Shelly app shows up without a blip.
+27. **mDNS names key the device tasks; a new announcement updates the
+    address.** A device that is both configured and discovered is connected
+    once: sessions claim the device id after `GetDeviceInfo`.
+28. **Digest auth uses no RNG crate.** The client nonce only needs to be
+    unique, so it comes from the standard library's randomly seeded hasher.
+29. **Deferred: Gen1 over MQTT and the inbound WebSocket for sleeping
+    devices.** None are in the house today. Status mapping is independent of
+    the transport, so an inbound endpoint can reuse it.
+30. **History lives in its own crate (`hub-history`).** Keeps sqlx out of
+    core and the adapters. Queries are built at runtime; no compile-time
+    database is needed to build the project.
+31. **Two tables.** `history` has one row per change of state or
+    availability, keyed by `(entity_id, ts)`. `entities` holds the latest
+    info and state per entity, so the hub can show last known values after a
+    restart even when retention has emptied the history.
+32. **Restored entities are unavailable until their adapter confirms them.**
+    The dashboard can show a last value without claiming it is current.
+33. **History is written in batches at most 1 s late**, WAL with
+    `synchronous = NORMAL`. A power cut can lose the last second, never the
+    file. Retention is purged at start and hourly. The writer stops after the
+    adapters, so the shutdown itself is recorded.
+34. **API is GET-only by construction.** There is no route that takes a
+    body. `/ws` sends a snapshot, then whole entities as they change; a client
+    that falls behind gets a new snapshot instead of a gap. Client messages
+    are ignored.
+35. **No tower-http.** Request tracing was not worth a dependency yet.
+36. **A simulator example instead of mocks in the binary.**
+    `cargo run -p hub-bin --example simulator` runs the test broker and a fake
+    Shelly so the whole hub can be tried without hardware.
+37. **Runtime image is distroless (glibc only), running as non-root.** The
+    binary links SQLite statically, so nothing else is needed. Because there
+    is no shell or curl in the image, the binary has a `--healthcheck` mode
+    for Docker's health check.
+38. **casita uses host networking in compose; Mosquitto and Zigbee2MQTT do
+    not.** mDNS discovery needs the host's network. The broker is published
+    on port 1883 so casita and Home Assistant reach it on localhost.
+39. **Broker requires passwords from day one.** `deploy/setup.sh` generates
+    them into `.env` and Mosquitto's password file; neither is in git.
+    Zigbee2MQTT gets its credentials through `ZIGBEE2MQTT_CONFIG_*`
+    variables, so its config file holds no secret.
+40. **Zigbee2MQTT's config is seeded from an example, not mounted from git.**
+    It writes its network key and device list back into that file.
+41. **Digest auth follows the documented format per firmware generation.**
+    A challenge without `nc` means firmware 2.0.0+: the nonce is an opaque
+    string, `nc` is sent as eight hex digits (`"00000001"`, counted up per
+    request, and hashed in that form) and `cnonce` is a number. A challenge
+    with `nc` means older firmware: the numeric nonce and the count are sent
+    back as plain numbers, the form aioshelly uses in the field. The docs
+    describe a `"00000001"` string there too but their own legacy example
+    omits `nc`, so the proven form was kept. Not yet tried on a real device.
+42. **A `stale` challenge is answered again, a refused password is not.**
+    Nonces expire after an hour or 30,000 uses; the device then says
+    `stale` and the session continues with the new nonce. After a refused
+    or missing password, or a 429, the device is retried only every 10
+    minutes: firmware 2.0.0+ counts failed logins and slows down all
+    clients, Home Assistant included, once there are too many.
+43. **A status value that disappears makes its entity unavailable.** Devices
+    announce a vanished key with `null` in `NotifyStatus`; keeping the last
+    reading as if it were current would be wrong.
+44. **CI uses only GitHub's own actions.** The runner's preinstalled rustup
+    installs the toolchain; no third-party action has access to the repo.

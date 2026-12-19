@@ -1,1 +1,185 @@
 # casita
+
+A small, single-binary home automation hub in Rust. It mirrors Shelly
+(Gen2 and later) and Zigbee2MQTT devices into one state store, keeps a history
+in SQLite and exposes an HTTP + WebSocket API.
+
+**Status: Phase 1 complete (read-only mirror).** The hub discovers Zigbee2MQTT
+and Shelly devices, mirrors their state, keeps history and serves an API. It
+cannot control anything yet. See [PLAN.md](PLAN.md) for what comes next and
+[DECISIONS.md](DECISIONS.md) for why things are the way they are.
+
+## Build and run
+
+```sh
+cargo build --release
+cp casita.example.toml casita.toml   # then edit
+./target/release/casita --config casita.toml
+```
+
+The config path can also come from `CASITA_CONFIG`; the default is
+`./casita.toml`. Stop with Ctrl-C or SIGTERM.
+
+## Configuration
+
+Everything is in one TOML file; [casita.example.toml](casita.example.toml)
+lists every option. Unknown keys are rejected so typos fail at startup.
+
+Secrets are read from the environment, never from the file:
+
+| Variable | Used for |
+| --- | --- |
+| `CASITA_MQTT_PASSWORD` | Password for `mqtt.username` |
+| `CASITA_SHELLY_PASSWORD` | Password of the Shelly devices (user is always `admin`) |
+
+`read_only = true` (the default, also when the key is missing) makes it
+impossible to send a command to any device.
+
+## Docker
+
+`compose.yaml` runs casita, Mosquitto and Zigbee2MQTT on one host, for
+example the Raspberry Pi that also runs Home Assistant.
+
+```sh
+./deploy/setup.sh            # generates passwords, .env and config files
+ls /dev/serial/by-id/        # find the Zigbee dongle, put it in .env as ZIGBEE_DEVICE
+$EDITOR deploy/zigbee2mqtt/data/configuration.yaml   # serial.adapter: zstack (ZBDongle-P) or ember (ZBDongle-E)
+docker compose up -d --build
+curl localhost:8080/health
+```
+
+| Service | Where | Notes |
+| --- | --- | --- |
+| casita | `http://<host>:8080` | host networking, for mDNS |
+| Zigbee2MQTT frontend | `http://<host>:8081` | pair devices here |
+| Mosquitto | `<host>:1883` | users `casita`, `zigbee2mqtt`, `homeassistant` |
+
+Building the image on a Pi takes a while the first time. casita's database
+is in the `casita-data` volume; its config is `deploy/casita.toml`.
+
+### Moving Zigbee from ZHA to Zigbee2MQTT
+
+A Zigbee dongle can only be used by one program. To run casita next to Home
+Assistant, the dongle has to move from ZHA to Zigbee2MQTT, and Home Assistant
+then reads the same devices over MQTT:
+
+1. In Home Assistant, remove the ZHA integration (this frees the dongle).
+2. Run the steps above. Zigbee2MQTT creates a new Zigbee network.
+3. Open the Zigbee2MQTT frontend, enable "Permit join" and pair each device
+   again (for the Sonoff sensors: hold the button for about 5 seconds until
+   the LED blinks).
+4. In Home Assistant, add the MQTT integration with broker `127.0.0.1`,
+   port 1883, user `homeassistant` and `HA_MQTT_PASSWORD` from `.env`. The
+   devices appear on their own. Entity ids will differ from the ZHA ones, so
+   dashboards and automations that used them need updating.
+
+## Zigbee2MQTT
+
+The hub subscribes to `<base_topic>/#` and never publishes. Devices are
+discovered from `bridge/devices`; a device's readable properties become
+entities such as `z2m.0x00124b002f8a11d2.humidity`.
+
+Turn on Zigbee2MQTT's availability feature (`availability: {enabled: true}`
+in its `configuration.yaml`) so the hub learns when a single device drops off.
+Without it, devices count as reachable whenever the bridge is online.
+
+## Shelly
+
+Gen2, Gen3 and Gen4 devices are found via mDNS (`_shelly._tcp`) and followed
+over their WebSocket RPC endpoint (`ws://<ip>/rpc`). Nothing has to be
+configured on the devices. Entities look like
+`shelly.shelly1minig4-aabbccddeeff.switch_0`.
+
+- mDNS needs the hub on the same network segment as the devices; in Docker
+  that means host networking. If discovery cannot work, list devices under
+  `[[shelly.device]]` instead (both can be combined).
+- If the devices have a password, set `CASITA_SHELLY_PASSWORD`. A device
+  that refuses the password is retried only every 10 minutes, because newer
+  firmware throttles all clients after repeated failed logins. Restart the
+  hub after fixing the password.
+- The hub only ever calls `Shelly.GetDeviceInfo`, `Shelly.GetConfig` and
+  `Shelly.GetStatus`.
+
+Not supported yet: Gen1 devices and battery devices that sleep.
+
+## API
+
+Read-only; every route is a `GET`. Default address `0.0.0.0:8080`.
+
+| Route | Returns |
+| --- | --- |
+| `/health` | status, version, `read_only`, entity counts |
+| `/entities` | all entities, sorted by id |
+| `/entities/{id}` | one entity |
+| `/entities/{id}/history?from=&to=&limit=` | state changes, oldest first |
+| `/ws` | WebSocket: a snapshot, then every change |
+
+An entity:
+
+```json
+{
+  "id": "z2m.0x00124b002f8a11d2.humidity",
+  "kind": "sensor",
+  "name": "bathroom Humidity",
+  "device": {"name": "bathroom", "manufacturer": "SONOFF", "model": "SNZB-02D"},
+  "class": "humidity",
+  "unit": "%",
+  "state": {"kind": "sensor", "value": 56.3},
+  "available": true,
+  "last_changed": 1797667982415,
+  "last_seen": 1797667990120
+}
+```
+
+Timestamps are Unix milliseconds. `from` and `to` are inclusive; `limit`
+defaults to 1000 (max 10000) and keeps the newest points.
+
+WebSocket messages:
+
+```json
+{"type": "snapshot", "entities": [ ... ]}
+{"type": "changed", "change": "state", "entity": { ... }}
+{"type": "removed", "id": "z2m.0x00124b002f8a11d2.humidity"}
+```
+
+`change` is one of `added`, `info`, `state`, `availability`.
+
+The API has no authentication. Keep it on your LAN or behind Tailscale.
+
+## History
+
+State and availability changes go to a SQLite file (`history.path`) in WAL
+mode. Rows older than `history.retention_days` are deleted hourly. After a
+restart, entities come back with their last known value, marked unavailable
+until their device is heard from again.
+
+## Try it without devices
+
+```sh
+cargo run -p hub-bin --example simulator   # prints a config, keep it running
+cargo run -p hub-bin -- --config sim.toml  # with the printed config saved as sim.toml
+curl localhost:8080/entities
+```
+
+The simulator is an MQTT broker with a pretend Zigbee2MQTT bridge plus one
+fake Shelly Plus 1PM; values change every two seconds.
+
+## Recording real payloads
+
+```sh
+casita --config casita.toml --record ./recorded
+```
+
+appends every raw inbound device message to `./recorded/<adapter>.jsonl`.
+These captures are what the test fixtures should be built from.
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The same three checks run in GitHub Actions on every pull request and on
+`main` (`.github/workflows/ci.yml`).

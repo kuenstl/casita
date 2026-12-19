@@ -1,0 +1,30 @@
+[package]
+name = "hub-shelly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Fake Shelly device (WebSocket RPC server) for tests.
+test-util = []
+
+[dependencies]
+hub-core.workspace = true
+
+futures-util.workspace = true
+mdns-sd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hub-shelly = { path = ".", features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

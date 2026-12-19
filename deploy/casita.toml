@@ -1,0 +1,24 @@
+# Config used by the casita container (see compose.yaml).
+read_only = true
+
+[mqtt]
+host = "127.0.0.1"
+port = 1883
+username = "casita"
+
+[z2m]
+enabled = true
+base_topic = "zigbee2mqtt"
+
+[shelly]
+enabled = true
+mdns = true
+# [[shelly.device]]
+# host = "192.168.1.50"
+
+[history]
+path = "/data/casita.db"
+retention_days = 30
+
+[api]
+listen = "0.0.0.0:8080"

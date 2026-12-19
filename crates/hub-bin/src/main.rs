@@ -1,0 +1,424 @@
+//! casita: a small home automation hub.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use hub_api::AppState;
+use hub_core::command::CommandGate;
+use hub_core::config::{Config, LogLevel};
+use hub_core::record::Recorder;
+use hub_core::shutdown::{self, Shutdown};
+use hub_core::store::StateStore;
+use hub_history::History;
+use hub_mqtt::MqttClient;
+use hub_shelly::{ShellyAdapter, ShellyOptions};
+use hub_z2m::Z2mAdapter;
+use tokio::task::JoinSet;
+use tracing::{error, info, warn};
+
+/// How long tasks get to finish after a shutdown request.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+const USAGE: &str = "\
+Usage: casita [--config <path>] [--record <dir>]
+
+Options:
+  -c, --config <path>  Config file (default: $CASITA_CONFIG or ./casita.toml)
+      --record <dir>   Append every raw device message to <dir>/<adapter>.jsonl
+      --healthcheck    Ask the running hub's /health and exit 0 if it answers
+  -h, --help           Show this help
+  -V, --version        Show version";
+
+enum Cli {
+    Run {
+        config: PathBuf,
+        record: Option<PathBuf>,
+    },
+    Healthcheck {
+        config: PathBuf,
+    },
+    Help,
+    Version,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>) -> Result<Cli> {
+    let mut config = env_config.map(PathBuf::from);
+    let mut record = None;
+    let mut healthcheck = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "-V" | "--version" => return Ok(Cli::Version),
+            "-c" | "--config" => {
+                let path = args.next().context("--config needs a path")?;
+                config = Some(path.into());
+            }
+            "--healthcheck" => healthcheck = true,
+            "--record" => {
+                let dir = args.next().context("--record needs a directory")?;
+                record = Some(dir.into());
+            }
+            other => {
+                if let Some(path) = other.strip_prefix("--config=") {
+                    config = Some(path.into());
+                } else if let Some(dir) = other.strip_prefix("--record=") {
+                    record = Some(dir.into());
+                } else {
+                    bail!("unknown argument {other:?}");
+                }
+            }
+        }
+    }
+    let config = config.unwrap_or_else(|| "casita.toml".into());
+    Ok(if healthcheck {
+        Cli::Healthcheck { config }
+    } else {
+        Cli::Run { config, record }
+    })
+}
+
+fn init_tracing(level: LogLevel) {
+    let level = match level {
+        LogLevel::Trace => tracing::Level::TRACE,
+        LogLevel::Debug => tracing::Level::DEBUG,
+        LogLevel::Info => tracing::Level::INFO,
+        LogLevel::Warn => tracing::Level::WARN,
+        LogLevel::Error => tracing::Level::ERROR,
+    };
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+/// Container health check: one plain HTTP request to our own API.
+fn healthcheck(config: &Config) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let mut address = config.api.listen;
+    if address.ip().is_unspecified() {
+        address = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()));
+    }
+    let limit = Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&address, limit)
+        .with_context(|| format!("connect to {address}"))?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.set_write_timeout(Some(limit))?;
+    stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response.lines().next().unwrap_or_default();
+    if !status.contains(" 200 ") {
+        bail!("unexpected answer from {address}: {status:?}");
+    }
+    Ok(())
+}
+
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM (`docker stop`).
+async fn wait_for_signal() -> Result<&'static str> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+    let mut terminate = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+    Ok(tokio::select! {
+        _ = interrupt.recv() => "SIGINT",
+        _ = terminate.recv() => "SIGTERM",
+    })
+}
+
+async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown) -> Result<()> {
+    let gate = CommandGate::new(config.read_only);
+    if gate.is_read_only() {
+        info!("read_only is on: no command can be sent to any device");
+    } else {
+        warn!("read_only is off, but this build has no command support yet");
+    }
+    let store = StateStore::default();
+    let mut tasks: JoinSet<&'static str> = JoinSet::new();
+
+    // History first: restore last known states, then record everything the
+    // adapters do from their very first update.
+    let history = History::open(&config.history.path)
+        .await
+        .with_context(|| format!("open history database {}", config.history.path.display()))?;
+    let restored = history.restore_into(&store).await?;
+    info!(
+        path = %config.history.path.display(),
+        restored,
+        retention_days = config.history.retention_days,
+        "history ready"
+    );
+    // The writer stops last so it also records the adapters shutting down.
+    let (stop_history, history_shutdown) = shutdown::channel();
+    let retention = Duration::from_secs(u64::from(config.history.retention_days) * 86_400);
+    let history_writer = history.spawn_writer(&store, retention, history_shutdown);
+
+    // Bind before starting adapters so a busy port fails the start at once.
+    let listener = tokio::net::TcpListener::bind(config.api.listen)
+        .await
+        .with_context(|| format!("bind API address {}", config.api.listen))?;
+    info!(listen = %config.api.listen, "api listening");
+    let app = AppState {
+        store: store.clone(),
+        history: history.clone(),
+        read_only: gate.is_read_only(),
+        shutdown: shutdown.clone(),
+    };
+    tasks.spawn(async move {
+        if let Err(err) = hub_api::serve(listener, app).await {
+            error!("api server failed: {err}");
+        }
+        "api"
+    });
+
+    let mqtt = config.mqtt.as_ref().map(|mqtt| {
+        let (client, task) = MqttClient::spawn(mqtt.into(), shutdown.clone());
+        tasks.spawn(async move {
+            let _ = task.await;
+            "mqtt"
+        });
+        client
+    });
+
+    if config.z2m.enabled {
+        let mqtt = mqtt.clone().context("z2m needs an [mqtt] section")?;
+        let adapter = Z2mAdapter::new(store.clone(), &config.z2m.base_topic, recorder.clone());
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            adapter.run(&mqtt, shutdown).await;
+            "z2m"
+        });
+        info!(base_topic = %config.z2m.base_topic, "zigbee2mqtt adapter started");
+    }
+
+    if config.shelly.enabled {
+        let options = ShellyOptions {
+            static_devices: config
+                .shelly
+                .devices
+                .iter()
+                .map(|d| d.host.clone())
+                .collect(),
+            password: config
+                .shelly
+                .password
+                .as_ref()
+                .map(|p| p.expose().to_owned()),
+            ..ShellyOptions::default()
+        };
+        let discovered = if config.shelly.mdns {
+            match hub_shelly::discovery::spawn(shutdown.clone()) {
+                Ok(discovered) => Some(discovered),
+                Err(err) => {
+                    // Typical in a container without host networking.
+                    warn!(
+                        "mDNS discovery unavailable ({err}); using configured Shelly devices only"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        info!(
+            mdns = discovered.is_some(),
+            configured = options.static_devices.len(),
+            "shelly adapter started"
+        );
+        let adapter =
+            ShellyAdapter::new(store.clone(), options, recorder.clone(), shutdown.clone());
+        tasks.spawn(async move {
+            adapter.run(discovered).await;
+            "shelly"
+        });
+    }
+
+    // Every task runs until shutdown; one ending early is a bug worth a
+    // restart by the service manager rather than a half-working hub.
+    let early_exit = tokio::select! {
+        biased;
+        _ = shutdown.requested() => None,
+        Some(ended) = tasks.join_next(), if !tasks.is_empty() => Some(ended),
+    };
+    // A task that ended because shutdown had just been requested is fine.
+    let early_exit = early_exit.filter(|_| !shutdown.is_requested());
+    let failure = match early_exit {
+        Some(ended) => {
+            tasks.shutdown().await;
+            Some(match ended {
+                Ok(name) => anyhow::anyhow!("{name} task stopped unexpectedly"),
+                Err(err) => anyhow::anyhow!("a task failed: {err}"),
+            })
+        }
+        None => {
+            let drain = async { while tasks.join_next().await.is_some() {} };
+            if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
+                warn!("some tasks did not stop within {SHUTDOWN_GRACE:?}");
+            }
+            None
+        }
+    };
+
+    stop_history.trigger();
+    if tokio::time::timeout(SHUTDOWN_GRACE, history_writer)
+        .await
+        .is_err()
+    {
+        warn!("history writer did not stop within {SHUTDOWN_GRACE:?}");
+    }
+    history.close().await;
+    failure.map_or(Ok(()), Err)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = match parse_args(
+        std::env::args().skip(1),
+        std::env::var("CASITA_CONFIG").ok(),
+    ) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("error: {err}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Cli::Healthcheck { config } = &cli {
+        let result = Config::load(config)
+            .map_err(anyhow::Error::from)
+            .and_then(|config| healthcheck(&config));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("unhealthy: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let (path, record) = match cli {
+        Cli::Help => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Cli::Version => {
+            println!("casita {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Cli::Run { config, record } => (config, record),
+        Cli::Healthcheck { .. } => unreachable!("handled above"),
+    };
+    let config = match Config::load(&path) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing(config.log.level);
+    info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting casita");
+
+    let recorder = match record.as_deref().map(Recorder::new) {
+        Some(Ok(recorder)) => {
+            warn!(dir = %record.unwrap_or_default().display(), "recording raw device messages");
+            Some(Arc::new(recorder))
+        }
+        Some(Err(err)) => {
+            error!("cannot use --record directory: {err}");
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
+
+    let (trigger, shutdown) = shutdown::channel();
+    let mut hub = tokio::spawn(run(config, recorder, shutdown));
+
+    let result = tokio::select! {
+        signal = wait_for_signal() => match signal {
+            Ok(name) => {
+                info!(signal = name, "shutting down");
+                trigger.trigger();
+                (&mut hub).await
+            }
+            Err(err) => {
+                trigger.trigger();
+                Ok(Err(err))
+            }
+        },
+        // The hub only returns on its own if something went fatally wrong.
+        result = &mut hub => result,
+    };
+
+    match result {
+        Ok(Ok(())) => {
+            info!("stopped");
+            ExitCode::SUCCESS
+        }
+        Ok(Err(err)) => {
+            error!("fatal: {err:#}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            error!("hub task failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> impl Iterator<Item = String> {
+        list.iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn config_path_precedence() {
+        let path =
+            |list: &[&str], env: Option<&str>| match parse_args(args(list), env.map(String::from))
+                .unwrap()
+            {
+                Cli::Run { config, .. } => config,
+                _ => panic!("expected run"),
+            };
+        assert_eq!(path(&[], None), PathBuf::from("casita.toml"));
+        assert_eq!(path(&[], Some("/env.toml")), PathBuf::from("/env.toml"));
+        assert_eq!(
+            path(&["-c", "/a.toml"], Some("/env.toml")),
+            PathBuf::from("/a.toml")
+        );
+        assert_eq!(path(&["--config=/b.toml"], None), PathBuf::from("/b.toml"));
+    }
+
+    #[test]
+    fn bad_arguments_are_rejected() {
+        assert!(parse_args(args(&["--nope"]), None).is_err());
+        assert!(parse_args(args(&["--config"]), None).is_err());
+        assert!(parse_args(args(&["--record"]), None).is_err());
+    }
+
+    #[test]
+    fn record_dir_is_optional() {
+        let record = |list: &[&str]| match parse_args(args(list), None).unwrap() {
+            Cli::Run { record, .. } => record,
+            _ => panic!("expected run"),
+        };
+        assert_eq!(record(&[]), None);
+        assert_eq!(record(&["--record", "/r"]), Some(PathBuf::from("/r")));
+        assert_eq!(record(&["--record=/s"]), Some(PathBuf::from("/s")));
+    }
+
+    #[test]
+    fn healthcheck_mode_keeps_the_config_path() {
+        match parse_args(args(&["--healthcheck", "-c", "/a.toml"]), None).unwrap() {
+            Cli::Healthcheck { config } => assert_eq!(config, PathBuf::from("/a.toml")),
+            _ => panic!("expected healthcheck"),
+        }
+    }
+}

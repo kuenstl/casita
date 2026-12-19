@@ -1,0 +1,13 @@
+{
+ "app": "Plus1PM",
+ "auth_domain": null,
+ "auth_en": false,
+ "fw_id": "20231219-133934/1.1.0-g34b5d4f",
+ "gen": 2,
+ "id": "shellyplus1pm-aabbccddeeff",
+ "mac": "AABBCCDDEEFF",
+ "model": "SNSW-001P16EU",
+ "name": "Test Name",
+ "slot": 0,
+ "ver": "1.1.0"
+}

@@ -1,0 +1,9 @@
+//! Core of the casita hub: configuration, entity model, state store and event bus.
+
+pub mod backoff;
+pub mod command;
+pub mod config;
+pub mod entity;
+pub mod record;
+pub mod shutdown;
+pub mod store;
