@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::rooms::{DashboardConfig, RoomConfig, Rooms};
+
 pub const ENV_MQTT_PASSWORD: &str = "CASITA_MQTT_PASSWORD";
 pub const ENV_SHELLY_PASSWORD: &str = "CASITA_SHELLY_PASSWORD";
 pub const ENV_API_TOKEN: &str = "CASITA_API_TOKEN";
@@ -69,6 +71,11 @@ pub struct Config {
     /// `[[automation]]` tables, interpreted by the automation engine.
     #[serde(default, rename = "automation")]
     pub automations: Vec<toml::Table>,
+    /// `[[room]]` tables: how the dashboard groups entities.
+    #[serde(default, rename = "room")]
+    pub rooms: Vec<RoomConfig>,
+    #[serde(default)]
+    pub dashboard: DashboardConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -243,6 +250,11 @@ impl Config {
         Ok(config)
     }
 
+    /// The room layout for the dashboard.
+    pub fn rooms(&self) -> Result<Rooms, String> {
+        Rooms::new(&self.rooms, &self.dashboard)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
 
@@ -312,6 +324,8 @@ impl Config {
         {
             return invalid("timezone must not be empty".into());
         }
+
+        self.rooms().map_err(ConfigError::Invalid)?;
 
         if self.history.retention_days == 0 {
             return invalid("history.retention_days must be at least 1".into());
@@ -474,5 +488,18 @@ mod tests {
         assert_eq!(config.timezone.as_deref(), Some("Europe/Vienna"));
         assert_eq!(config.automations.len(), 2);
         assert!(invalid_message("timezone = \" \"").contains("timezone"));
+    }
+
+    #[test]
+    fn rooms_are_validated() {
+        let config = parse(
+            "[dashboard]\nhidden = [\"*.linkquality\"]\n\
+             [[room]]\nname = \"Bath\"\nmembers = [\"z2m.0x01\"]",
+        )
+        .unwrap();
+        assert_eq!(config.rooms.len(), 1);
+        config.rooms().unwrap();
+        assert!(invalid_message("[[room]]\nname = \"\"").contains("room name"));
+        assert!(invalid_message("[[room]]\nname = \"A\"\nmembers = [\"x\"]").contains("neither"));
     }
 }

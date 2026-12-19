@@ -6,5 +6,6 @@ pub mod command;
 pub mod config;
 pub mod entity;
 pub mod record;
+pub mod rooms;
 pub mod shutdown;
 pub mod store;

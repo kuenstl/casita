@@ -198,6 +198,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         history: history.clone(),
         commands: commands.clone(),
         automations: automations.clone(),
+        rooms: Arc::new(config.rooms().map_err(anyhow::Error::msg)?),
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),
         shutdown: shutdown.clone(),
     };

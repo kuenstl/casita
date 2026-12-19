@@ -12,6 +12,7 @@ use hub_core::command::{ActionKind, CommandGate, CommandRouter};
 use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
+use hub_core::rooms::{DashboardConfig, RoomConfig, Rooms};
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
 use hub_history::History;
@@ -85,6 +86,7 @@ async fn app(name: &str) -> TestApp {
             commands: CommandRouter::new(store.clone(), CommandGate::new(true)),
             api_token: None,
             automations: AutomationBoard::default(),
+            rooms: Default::default(),
             store,
             shutdown,
         },
@@ -567,5 +569,28 @@ async fn automations_are_listed() {
         json!({"dry_run": true, "automations": [
             {"name": "Fan on", "enabled": true, "last_fired": 5000, "fired": 3}
         ]})
+    );
+}
+
+#[tokio::test]
+async fn rooms_group_the_entities() {
+    let mut app = app("rooms").await;
+    let (status, body) = get(&app, "/rooms").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["rooms"][0]["name"], "Other");
+    assert_eq!(body["rooms"][0]["entities"].as_array().unwrap().len(), 2);
+
+    let rooms = [RoomConfig {
+        name: "Bath".into(),
+        members: vec!["z2m.0x01".into()],
+    }];
+    let dashboard = DashboardConfig {
+        hidden: vec!["*.temperature".into()],
+    };
+    app.state.rooms = Rooms::new(&rooms, &dashboard).unwrap().into();
+    let (_, body) = get(&app, "/rooms").await;
+    assert_eq!(
+        body,
+        json!({"rooms": [{"name": "Bath", "entities": [HUMIDITY]}]})
     );
 }
