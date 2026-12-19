@@ -26,8 +26,9 @@ pub struct DashboardConfig {
     pub hidden: Vec<String>,
 }
 
+/// Names a device, one entity, or one key on every device.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Pattern {
+pub enum Pattern {
     Device(String),
     Entity(String),
     /// `*.<key>`: this key on any device.
@@ -35,7 +36,8 @@ enum Pattern {
 }
 
 impl Pattern {
-    fn parse(raw: &str, allow_key: bool) -> Result<Self, String> {
+    /// `allow_key` permits the `*.<key>` form.
+    pub fn parse(raw: &str, allow_key: bool) -> Result<Self, String> {
         let valid = |part: &str| {
             !part.is_empty()
                 && part
@@ -57,7 +59,7 @@ impl Pattern {
         }
     }
 
-    fn matches(&self, id: &EntityId) -> bool {
+    pub fn matches(&self, id: &EntityId) -> bool {
         match self {
             Self::Entity(entity) => id.as_str() == entity,
             Self::Device(device) => id
