@@ -5,6 +5,7 @@ pub mod backoff;
 pub mod command;
 pub mod config;
 pub mod entity;
+pub mod notify;
 pub mod record;
 pub mod rooms;
 pub mod shutdown;
