@@ -6,9 +6,8 @@ in SQLite and exposes an HTTP + WebSocket API.
 
 **Status: Phase 1 in progress.** See [PLAN.md](PLAN.md) for the steps and
 [DECISIONS.md](DECISIONS.md) for why things are the way they are. Working so
-far: config, the core state store, the MQTT connection, the Zigbee2MQTT
-adapter and the Shelly adapter. Still to come: history, the API and the
-Docker setup.
+far: Zigbee2MQTT and Shelly mirroring, SQLite history and the HTTP/WebSocket
+API. Still to come: the Docker setup.
 
 ## Build and run
 
@@ -61,6 +60,68 @@ configured on the devices. Entities look like
   `Shelly.GetStatus`.
 
 Not supported yet: Gen1 devices and battery devices that sleep.
+
+## API
+
+Read-only; every route is a `GET`. Default address `0.0.0.0:8080`.
+
+| Route | Returns |
+| --- | --- |
+| `/health` | status, version, `read_only`, entity counts |
+| `/entities` | all entities, sorted by id |
+| `/entities/{id}` | one entity |
+| `/entities/{id}/history?from=&to=&limit=` | state changes, oldest first |
+| `/ws` | WebSocket: a snapshot, then every change |
+
+An entity:
+
+```json
+{
+  "id": "z2m.0x00124b002f8a11d2.humidity",
+  "kind": "sensor",
+  "name": "bathroom Humidity",
+  "device": {"name": "bathroom", "manufacturer": "SONOFF", "model": "SNZB-02D"},
+  "class": "humidity",
+  "unit": "%",
+  "state": {"kind": "sensor", "value": 56.3},
+  "available": true,
+  "last_changed": 1797667982415,
+  "last_seen": 1797667990120
+}
+```
+
+Timestamps are Unix milliseconds. `from` and `to` are inclusive; `limit`
+defaults to 1000 (max 10000) and keeps the newest points.
+
+WebSocket messages:
+
+```json
+{"type": "snapshot", "entities": [ ... ]}
+{"type": "changed", "change": "state", "entity": { ... }}
+{"type": "removed", "id": "z2m.0x00124b002f8a11d2.humidity"}
+```
+
+`change` is one of `added`, `info`, `state`, `availability`.
+
+The API has no authentication. Keep it on your LAN or behind Tailscale.
+
+## History
+
+State and availability changes go to a SQLite file (`history.path`) in WAL
+mode. Rows older than `history.retention_days` are deleted hourly. After a
+restart, entities come back with their last known value, marked unavailable
+until their device is heard from again.
+
+## Try it without devices
+
+```sh
+cargo run -p hub-bin --example simulator   # prints a config, keep it running
+cargo run -p hub-bin -- --config sim.toml  # with the printed config saved as sim.toml
+curl localhost:8080/entities
+```
+
+The simulator is an MQTT broker with a pretend Zigbee2MQTT bridge plus one
+fake Shelly Plus 1PM; values change every two seconds.
 
 ## Recording real payloads
 

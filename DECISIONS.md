@@ -85,3 +85,24 @@ Short notes on design choices, newest last.
 29. **Deferred: Gen1 over MQTT and the inbound WebSocket for sleeping
     devices.** None are in the house today. Status mapping is independent of
     the transport, so an inbound endpoint can reuse it.
+30. **History lives in its own crate (`hub-history`).** Keeps sqlx out of
+    core and the adapters. Queries are built at runtime; no compile-time
+    database is needed to build the project.
+31. **Two tables.** `history` has one row per change of state or
+    availability, keyed by `(entity_id, ts)`. `entities` holds the latest
+    info and state per entity, so the hub can show last known values after a
+    restart even when retention has emptied the history.
+32. **Restored entities are unavailable until their adapter confirms them.**
+    The dashboard can show a last value without claiming it is current.
+33. **History is written in batches at most 1 s late**, WAL with
+    `synchronous = NORMAL`. A power cut can lose the last second, never the
+    file. Retention is purged at start and hourly. The writer stops after the
+    adapters, so the shutdown itself is recorded.
+34. **API is GET-only by construction.** There is no route that takes a
+    body. `/ws` sends a snapshot, then whole entities as they change; a client
+    that falls behind gets a new snapshot instead of a gap. Client messages
+    are ignored.
+35. **No tower-http.** Request tracing was not worth a dependency yet.
+36. **A simulator example instead of mocks in the binary.**
+    `cargo run -p hub-bin --example simulator` runs the test broker and a fake
+    Shelly so the whole hub can be tried without hardware.

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use hub_api::AppState;
 use hub_core::command::CommandGate;
 use hub_core::config::{Config, LogLevel};
 use hub_core::record::Recorder;
@@ -123,6 +124,24 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     let (stop_history, history_shutdown) = shutdown::channel();
     let retention = Duration::from_secs(u64::from(config.history.retention_days) * 86_400);
     let history_writer = history.spawn_writer(&store, retention, history_shutdown);
+
+    // Bind before starting adapters so a busy port fails the start at once.
+    let listener = tokio::net::TcpListener::bind(config.api.listen)
+        .await
+        .with_context(|| format!("bind API address {}", config.api.listen))?;
+    info!(listen = %config.api.listen, "api listening");
+    let app = AppState {
+        store: store.clone(),
+        history: history.clone(),
+        read_only: gate.is_read_only(),
+        shutdown: shutdown.clone(),
+    };
+    tasks.spawn(async move {
+        if let Err(err) = hub_api::serve(listener, app).await {
+            error!("api server failed: {err}");
+        }
+        "api"
+    });
 
     let mqtt = config.mqtt.as_ref().map(|mqtt| {
         let (client, task) = MqttClient::spawn(mqtt.into(), shutdown.clone());
