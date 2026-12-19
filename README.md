@@ -84,6 +84,92 @@ then reads the same devices over MQTT:
    devices appear on their own. Entity ids will differ from the ZHA ones, so
    dashboards and automations that used them need updating.
 
+## First evening on the Pi
+
+One pass from nothing to a read-only hub running next to Home Assistant,
+about an hour. Nothing here sends a command to a device. Tick each step
+before the next; the bold line is what you should see.
+
+Zigbee is offline from step 2 until the sensors are paired again in step 5,
+and Home Assistant automations that use the two sensors stop until step 6.
+
+1. **Get it and set it up.**
+
+   ```sh
+   git clone https://github.com/kuenstl/casita && cd casita
+   ./deploy/setup.sh
+   ls /dev/serial/by-id/
+   ```
+
+   Put the dongle's path into `.env` as `ZIGBEE_DEVICE`. In
+   `deploy/zigbee2mqtt/data/configuration.yaml` set `serial.adapter`:
+   `zstack` for a ZBDongle-P, `ember` for a ZBDongle-E.
+   **`.env` exists and `ZIGBEE_DEVICE` no longer says CHANGE-ME.**
+
+2. **Free the dongle.** In Home Assistant remove the ZHA integration.
+
+3. **Record from the first minute.** In `compose.yaml` add one line to the
+   `casita` service:
+
+   ```yaml
+       command: ["--record", "/data/recorded"]
+   ```
+
+4. **Start.** The first image build on a Pi takes a while.
+
+   ```sh
+   docker compose up -d --build
+   docker compose ps
+   curl localhost:8080/health
+   ```
+
+   **All three services are up and `/health` answers.** If Zigbee2MQTT keeps
+   restarting, `docker compose logs zigbee2mqtt` usually names the cause:
+   wrong `ZIGBEE_DEVICE`, wrong `serial.adapter`, or ZHA still holding the
+   dongle.
+
+5. **Pair the two sensors.** Open `http://<pi>:8081`, enable "Permit join",
+   hold each sensor's button about 5 seconds until the LED blinks, and give
+   each a name. **Both show humidity and temperature in the Zigbee2MQTT
+   frontend.**
+
+6. **Give them back to Home Assistant.** Add its MQTT integration: broker
+   `127.0.0.1`, port 1883, user `homeassistant`, `HA_MQTT_PASSWORD` from
+   `.env`. Point dashboards and automations at the new entity ids.
+
+7. **Look at the hub.** Open `http://<pi>:8080`.
+   **The sensors and every Shelly appear with live values, and the page
+   says the hub is read-only.** Switch a Shelly at the wall: its tile
+   changes within a second. A Shelly that is missing: check
+   `docker compose logs casita` for its name; if mDNS does not find it, add
+   it under `[[shelly.device]]` in `deploy/casita.toml` and restart casita.
+
+8. **Rooms and one rule.** Copy the ids from the dashboard into `[[room]]`
+   blocks and write one automation in `deploy/casita.toml`
+   (see [Automations](#automations)), then `docker compose restart casita`.
+   **The Automations page lists the rule; when its trigger happens the log
+   shows a dry-run line and nothing switches.**
+
+9. **Collect the recordings** after some real use: switch the socket, move
+   the blinds up, down and to a position, wait for a few sensor reports.
+
+   ```sh
+   docker compose cp casita:/data/recorded ./recorded
+   ```
+
+   **`recorded/z2m.jsonl` and `recorded/shelly.jsonl` exist.** They contain
+   device names and addresses from your network and nothing secret; they
+   are what the test fixtures should be replaced with. Afterwards remove
+   the `command:` line again and run `docker compose up -d`.
+
+Leave it running read-only for a few days. Then:
+[Notifications](#notifications) for push on the phone, and
+[Going live](#going-live) for the first real command, with one socket.
+
+Not tried on a Pi yet: the image build with the current dependencies and
+recording inside the container. If a step does not behave as written, the
+output of `docker compose logs casita` is what to send.
+
 ## Zigbee2MQTT
 
 The hub subscribes to `<base_topic>/#`. It publishes only commands, to
