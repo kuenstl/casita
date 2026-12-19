@@ -70,3 +70,11 @@ listen = "0.0.0.0:8080"
 #
 # [notifications]
 # contact = "mailto:you@example.com"
+
+# Tell me when a device has been unreachable for this long, and again when
+# it is back. A device counts as offline while none of its values is
+# available. Off unless offline_after is set.
+#
+# [alerts]
+# offline_after = "15m"
+# ignore = ["shelly.shelly1pmg4-aabbccddeeff"]   # devices or entities
