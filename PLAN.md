@@ -405660,7 +405660,20 @@ built.
 
 # Somfy RTS shades through an ESP32 bridge: plan
 
-Status: **proposed, waiting for OK.** Nothing below is built yet.
+Status: **implemented, not yet tried on a real bridge.** Differences from
+the plan as written below:
+
+- A shade is shown once its flip setting is known too, not only name and
+  position: the bridge already applies "flip position" to what it
+  publishes, so a position read before the setting could be upside down.
+- With "flip position" set the bridge publishes and accepts percent open,
+  which the hub passes through; without it the hub converts.
+- More types are left out than the two named: every type that only toggles
+  (firmware types 5, 9, 10, 14, 15, 16).
+- A shade deleted on the bridge is removed from the hub (the bridge clears
+  its retained topics).
+- `somfy.root_topic` must not sit inside `z2m.base_topic`.
+- Fixtures are written from the firmware source, not from a capture.
 
 ## What this is
 
