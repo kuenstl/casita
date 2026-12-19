@@ -7,6 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use futures_util::StreamExt;
 use hub_api::{AppState, router, serve};
+use hub_core::command::{ActionKind, CommandGate, CommandRouter};
 use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
@@ -79,9 +80,10 @@ async fn app(name: &str) -> TestApp {
     let (trigger, shutdown) = shutdown::channel();
     TestApp {
         state: AppState {
-            store,
             history,
-            read_only: true,
+            commands: CommandRouter::new(store.clone(), CommandGate::new(true)),
+            api_token: None,
+            store,
             shutdown,
         },
         trigger,
@@ -90,11 +92,27 @@ async fn app(name: &str) -> TestApp {
 }
 
 async fn request(app: &TestApp, method: Method, uri: &str) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+    send(app, method, uri, None, None).await
+}
+
+async fn send(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
     let response = router(app.state.clone()).oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
@@ -359,4 +377,173 @@ async fn plain_http_over_a_real_socket() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+const PLUG: &str = "/entities/fake.dev.plug/command";
+
+/// A writable hub with token "s3cret" and one switch served by an adapter
+/// that accepts everything and reports the new state.
+async fn writable(name: &str, read_only: bool) -> TestApp {
+    let mut app = app(name).await;
+    let store = app.state.store.clone();
+    let id = EntityId::new("fake", "dev", "plug");
+    store.upsert(EntityInfo {
+        id: id.clone(),
+        kind: EntityKind::Switch,
+        name: "Plug".into(),
+        device: DeviceInfo {
+            name: "Dev".into(),
+            manufacturer: None,
+            model: None,
+        },
+        class: None,
+        unit: None,
+        commands: ActionKind::SWITCH.to_vec(),
+    });
+    store
+        .set_state(&id, EntityState::Switch { on: false }, Timestamp(1))
+        .unwrap();
+    let router = CommandRouter::new(store.clone(), CommandGate::new(read_only));
+    let mut requests = router.register("fake");
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            let on = request.command.action == hub_core::command::Action::TurnOn;
+            let _ = store.set_state(
+                &request.command.entity,
+                EntityState::Switch { on },
+                Timestamp(2),
+            );
+            let _ = request.reply.send(Ok(()));
+        }
+    });
+    app.state.commands = router;
+    app.state.api_token = Some("s3cret".into());
+    app
+}
+
+#[tokio::test]
+async fn command_with_the_token_is_sent() {
+    let app = writable("command-ok", false).await;
+    let body = json!({"action": "turn_on"});
+    let (status, reply) = send(&app, Method::POST, PLUG, Some("s3cret"), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["status"], "accepted");
+    assert_eq!(reply["command"]["action"], "turn_on");
+
+    let (_, entity) = get(&app, "/entities/fake.dev.plug").await;
+    assert_eq!(entity["state"]["on"], true);
+    assert_eq!(entity["commands"], json!(["turn_on", "turn_off", "toggle"]));
+    // Read-only entities do not advertise commands at all.
+    let (_, sensor) = get(&app, &format!("/entities/{HUMIDITY}")).await;
+    assert!(sensor.get("commands").is_none());
+}
+
+#[tokio::test]
+async fn command_needs_the_right_token() {
+    let app = writable("command-auth", false).await;
+    let body = || Some(json!({"action": "turn_on"}));
+    for token in [None, Some("wrong"), Some("s3cre"), Some("s3cret ")] {
+        let (status, _) = send(&app, Method::POST, PLUG, token, body()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "token {token:?}");
+    }
+    let (_, entity) = get(&app, "/entities/fake.dev.plug").await;
+    assert_eq!(entity["state"]["on"], false);
+}
+
+#[tokio::test]
+async fn read_only_hub_refuses_commands() {
+    // With a token configured: authenticated, then refused by the gate.
+    let app = writable("command-ro", true).await;
+    let body = || Some(json!({"action": "turn_on"}));
+    let (status, reply) = send(&app, Method::POST, PLUG, Some("s3cret"), body()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reply["code"], "read_only");
+    // Without any token configured the answer is the same.
+    let mut bare = app.state.clone();
+    bare.api_token = None;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(PLUG)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"action":"turn_on"}"#))
+        .unwrap();
+    let response = router(bare).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let (_, entity) = get(&app, "/entities/fake.dev.plug").await;
+    assert_eq!(entity["state"]["on"], false);
+}
+
+#[tokio::test]
+async fn command_errors_have_fitting_statuses() {
+    let app = writable("command-errors", false).await;
+    let token = Some("s3cret");
+    let cases = [
+        (PLUG, json!({"action": "open"}), 422, "unsupported"),
+        (PLUG, json!({"action": "explode"}), 422, "invalid"),
+        (
+            PLUG,
+            json!({"action": "set_position", "position": 400}),
+            422,
+            "invalid",
+        ),
+        (
+            "/entities/fake.dev.nope/command",
+            json!({"action": "turn_on"}),
+            404,
+            "unknown_entity",
+        ),
+        (
+            "/entities/z2m.0x01.temperature/command",
+            json!({"action": "turn_on"}),
+            422,
+            "unsupported",
+        ),
+    ];
+    for (uri, body, status, code) in cases {
+        let (got, reply) = send(&app, Method::POST, uri, token, Some(body.clone())).await;
+        assert_eq!(got.as_u16(), status, "{uri} {body}: {reply}");
+        assert_eq!(reply["code"], code, "{uri} {body}");
+    }
+    let (status, _) = send(&app, Method::POST, PLUG, token, None).await;
+    assert!(status.is_client_error());
+    let (status, _) = send(&app, Method::POST, "/entities/Bad.Id/command", token, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // An entity whose device is gone.
+    let id = EntityId::new("fake", "dev", "plug");
+    app.state
+        .store
+        .set_available(&id, false, Timestamp(5))
+        .unwrap();
+    let body = Some(json!({"action": "turn_on"}));
+    let (status, reply) = send(&app, Method::POST, PLUG, token, body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["code"], "unavailable");
+}
+
+#[tokio::test]
+async fn audit_log_is_served() {
+    let app = writable("commands-list", false).await;
+    let writer = app.state.history.spawn_writer(
+        &app.state.store,
+        Some(app.state.commands.audit()),
+        Duration::from_secs(86_400),
+        app.state.shutdown.clone(),
+    );
+    let body = Some(json!({"action": "turn_on"}));
+    send(&app, Method::POST, PLUG, Some("s3cret"), body).await;
+    let body = Some(json!({"action": "open"}));
+    send(&app, Method::POST, PLUG, Some("s3cret"), body).await;
+    app.trigger.trigger();
+    writer.await.unwrap();
+
+    let (status, reply) = get(&app, "/commands?limit=10").await;
+    assert_eq!(status, StatusCode::OK);
+    let commands = reply["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["result"], "unsupported");
+    assert_eq!(commands[1]["result"], "ok");
+    assert_eq!(commands[1]["source"], "api");
+    assert_eq!(commands[1]["entity"], "fake.dev.plug");
+    assert_eq!(commands[1]["action"], "turn_on");
 }

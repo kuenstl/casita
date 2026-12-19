@@ -8,6 +8,9 @@ use serde::Deserialize;
 
 pub const ENV_MQTT_PASSWORD: &str = "CASITA_MQTT_PASSWORD";
 pub const ENV_SHELLY_PASSWORD: &str = "CASITA_SHELLY_PASSWORD";
+pub const ENV_API_TOKEN: &str = "CASITA_API_TOKEN";
+/// Shorter tokens are refused; they would be guessable.
+pub const MIN_API_TOKEN_LEN: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -60,6 +63,12 @@ pub struct Config {
     pub history: HistoryConfig,
     #[serde(default)]
     pub api: ApiConfig,
+    /// IANA name such as `Europe/Vienna`, used for times of day in
+    /// automations. Defaults to the system time zone.
+    pub timezone: Option<String>,
+    /// `[[automation]]` tables, interpreted by the automation engine.
+    #[serde(default, rename = "automation")]
+    pub automations: Vec<toml::Table>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -171,12 +180,17 @@ impl Default for HistoryConfig {
 pub struct ApiConfig {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    /// Filled from `CASITA_API_TOKEN`, never from the file. Commands sent
+    /// through the API must carry it as a bearer token.
+    #[serde(skip)]
+    pub token: Option<Secret>,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            token: None,
         }
     }
 }
@@ -224,6 +238,7 @@ impl Config {
             mqtt.password = secret(ENV_MQTT_PASSWORD);
         }
         config.shelly.password = secret(ENV_SHELLY_PASSWORD);
+        config.api.token = secret(ENV_API_TOKEN);
         config.validate()?;
         Ok(config)
     }
@@ -274,6 +289,28 @@ impl Config {
                 "shelly.device host {:?} must be a bare host or host:port",
                 device.host
             ));
+        }
+
+        match &self.api.token {
+            Some(token) if token.expose().len() < MIN_API_TOKEN_LEN => {
+                return invalid(format!(
+                    "{ENV_API_TOKEN} must be at least {MIN_API_TOKEN_LEN} characters"
+                ));
+            }
+            None if !self.read_only => {
+                return invalid(format!(
+                    "read_only = false requires {ENV_API_TOKEN}, so that not everyone \
+                     on the network can switch devices"
+                ));
+            }
+            _ => {}
+        }
+        if self
+            .timezone
+            .as_deref()
+            .is_some_and(|tz| tz.trim().is_empty())
+        {
+            return invalid("timezone must not be empty".into());
         }
 
         if self.history.retention_days == 0 {
@@ -401,5 +438,41 @@ mod tests {
         .unwrap();
         assert!(!config.shelly.mdns);
         assert_eq!(config.shelly.devices[0].host, "192.168.1.50");
+    }
+
+    #[test]
+    fn going_writable_requires_an_api_token() {
+        let token = |value: &'static str| {
+            move |name: &str| (name == ENV_API_TOKEN).then(|| value.to_string())
+        };
+        assert!(invalid_message("read_only = false").contains(ENV_API_TOKEN));
+        let err = Config::parse("read_only = false", token("short")).unwrap_err();
+        assert!(err.to_string().contains("at least 16"));
+
+        let config = Config::parse("read_only = false", token("0123456789abcdef")).unwrap();
+        assert!(!config.read_only);
+        assert_eq!(
+            config.api.token.as_ref().unwrap().expose(),
+            "0123456789abcdef"
+        );
+        assert!(!format!("{config:?}").contains("0123456789abcdef"));
+        // A token alone does not make the hub writable.
+        assert!(
+            Config::parse("", token("0123456789abcdef"))
+                .unwrap()
+                .read_only
+        );
+        assert!(invalid_message("[api]\ntoken = \"x\"").contains("unknown field"));
+    }
+
+    #[test]
+    fn automations_and_timezone_are_carried_through() {
+        let config = parse(
+            "timezone = \"Europe/Vienna\"\n[[automation]]\nname = \"a\"\n[[automation]]\nname = \"b\"",
+        )
+        .unwrap();
+        assert_eq!(config.timezone.as_deref(), Some("Europe/Vienna"));
+        assert_eq!(config.automations.len(), 2);
+        assert!(invalid_message("timezone = \" \"").contains("timezone"));
     }
 }

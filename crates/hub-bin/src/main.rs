@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hub_api::AppState;
-use hub_core::command::CommandGate;
+use hub_core::command::{CommandGate, CommandRouter};
 use hub_core::config::{Config, LogLevel};
 use hub_core::record::Recorder;
 use hub_core::shutdown::{self, Shutdown};
@@ -135,9 +135,10 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     if gate.is_read_only() {
         info!("read_only is on: no command can be sent to any device");
     } else {
-        warn!("read_only is off, but this build has no command support yet");
+        warn!("read_only is off: the API and automations can switch devices");
     }
     let store = StateStore::default();
+    let commands = CommandRouter::new(store.clone(), gate);
     let mut tasks: JoinSet<&'static str> = JoinSet::new();
 
     // History first: restore last known states, then record everything the
@@ -155,7 +156,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     // The writer stops last so it also records the adapters shutting down.
     let (stop_history, history_shutdown) = shutdown::channel();
     let retention = Duration::from_secs(u64::from(config.history.retention_days) * 86_400);
-    let history_writer = history.spawn_writer(&store, retention, history_shutdown);
+    let history_writer =
+        history.spawn_writer(&store, Some(commands.audit()), retention, history_shutdown);
 
     // Bind before starting adapters so a busy port fails the start at once.
     let listener = tokio::net::TcpListener::bind(config.api.listen)
@@ -165,7 +167,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     let app = AppState {
         store: store.clone(),
         history: history.clone(),
-        read_only: gate.is_read_only(),
+        commands: commands.clone(),
+        api_token: config.api.token.as_ref().map(|t| t.expose().into()),
         shutdown: shutdown.clone(),
     };
     tasks.spawn(async move {
@@ -186,7 +189,11 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
 
     if config.z2m.enabled {
         let mqtt = mqtt.clone().context("z2m needs an [mqtt] section")?;
-        let adapter = Z2mAdapter::new(store.clone(), &config.z2m.base_topic, recorder.clone());
+        let mut adapter = Z2mAdapter::new(store.clone(), &config.z2m.base_topic, recorder.clone());
+        // A read-only hub does not even hand the adapters a way to be told.
+        if !gate.is_read_only() {
+            adapter = adapter.with_commands(&commands, Arc::new(mqtt.clone()));
+        }
         let shutdown = shutdown.clone();
         tasks.spawn(async move {
             adapter.run(&mqtt, shutdown).await;
@@ -229,8 +236,11 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             configured = options.static_devices.len(),
             "shelly adapter started"
         );
-        let adapter =
+        let mut adapter =
             ShellyAdapter::new(store.clone(), options, recorder.clone(), shutdown.clone());
+        if !gate.is_read_only() {
+            adapter = adapter.with_commands(&commands);
+        }
         tasks.spawn(async move {
             adapter.run(discovered).await;
             "shelly"
