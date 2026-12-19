@@ -886,6 +886,7 @@ dependencies = [
  "hub-mqtt",
  "hub-notify",
  "hub-shelly",
+ "hub-somfy",
  "hub-z2m",
  "serde_json",
  "tokio",
@@ -963,6 +964,16 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tracing",
+]
+
+[[package]]
+name = "hub-somfy"
+version = "0.1.0"
+dependencies = [
+ "hub-core",
+ "hub-mqtt",
+ "tokio",
  "tracing",
 ]
 

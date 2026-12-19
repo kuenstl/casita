@@ -1,0 +1,20 @@
+[package]
+name = "hub-somfy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hub-core.workspace = true
+hub-mqtt.workspace = true
+
+tokio = { workspace = true, features = ["macros", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+hub-mqtt = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

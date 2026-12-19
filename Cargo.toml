@@ -16,6 +16,7 @@ hub-history = { path = "crates/hub-history" }
 hub-mqtt = { path = "crates/hub-mqtt" }
 hub-notify = { path = "crates/hub-notify" }
 hub-shelly = { path = "crates/hub-shelly" }
+hub-somfy = { path = "crates/hub-somfy" }
 hub-z2m = { path = "crates/hub-z2m" }
 
 anyhow = "1"
