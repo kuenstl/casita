@@ -37,3 +37,30 @@ listen = "0.0.0.0:8080"
 # trigger = { at = "21:30", days = ["mon", "tue", "wed", "thu", "fri"] }
 # condition = [{ entity = "shelly.shelly2pmg4-aabbccddeeff.cover_0", state = "open" }]
 # action = [{ entity = "shelly.shelly2pmg4-aabbccddeeff.cover_0", do = "close" }]
+#
+# [[automation]]
+# name = "Humidity warning"
+# trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", above = 80, for = "10m" }
+# action = [{ notify = "{name} is at {value} %", title = "Bathroom" }]
+
+# Rooms group devices on the dashboard, in this order. A member is a
+# device (<adapter>.<device>, all its values) or a single entity.
+# Everything else appears under "Other".
+#
+# [[room]]
+# name = "Bathroom"
+# members = ["z2m.0x00124b00aabbccdd", "shelly.shelly1pmg4-aabbccddeeff"]
+
+# Values you never want to see on the dashboard: a device, an entity, or
+# *.<key> for one value on every device.
+#
+# [dashboard]
+# hidden = ["*.linkquality", "*.voltage"]
+
+# Push notifications to phones and browsers (needs
+# CASITA_VAPID_PRIVATE_KEY). The contact is sent to the push services of
+# Google, Apple and Mozilla with every message, so they can reach you if
+# your hub misbehaves.
+#
+# [notifications]
+# contact = "mailto:you@example.com"

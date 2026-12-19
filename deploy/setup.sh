@@ -6,6 +6,12 @@ set -eu
 cd "$(dirname "$0")/.."
 
 random() { head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 24; }
+# A P-256 private key as 32 bytes in base64url: bytes 8 to 39 of the DER
+# form openssl writes.
+vapid_key() {
+    openssl ecparam -name prime256v1 -genkey -noout -outform DER \
+        | tail -c +8 | head -c 32 | base64 | tr '+/' '-_' | tr -d '=\n'
+}
 
 if [ ! -f .env ]; then
     umask 077
@@ -20,9 +26,12 @@ Z2M_MQTT_PASSWORD=$(random)
 HA_MQTT_PASSWORD=$(random)
 # Only if your Shelly devices have a password set.
 CASITA_SHELLY_PASSWORD=
-# Bearer token for commands sent through casita's API. Only needed (and
-# then required) once read_only = false in deploy/casita.toml.
+# Bearer token for the dashboard and API: needed to send commands (required
+# once read_only = false in deploy/casita.toml) and to turn on notifications.
 CASITA_API_TOKEN=$(random)
+# Identifies this hub to the browser push services (Web Push). Keep it:
+# with a new key every phone has to turn notifications on again.
+CASITA_VAPID_PRIVATE_KEY=$(vapid_key)
 ENV
     echo "wrote .env (set ZIGBEE_DEVICE in it)"
 fi
