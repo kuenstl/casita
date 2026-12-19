@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 hub-core = { path = "crates/hub-core" }
 hub-mqtt = { path = "crates/hub-mqtt" }
+hub-z2m = { path = "crates/hub-z2m" }
 
 anyhow = "1"
 bytes = "1"

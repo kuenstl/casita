@@ -2,28 +2,44 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use hub_core::command::CommandGate;
 use hub_core::config::{Config, LogLevel};
+use hub_core::record::Recorder;
 use hub_core::shutdown::{self, Shutdown};
+use hub_core::store::StateStore;
+use hub_mqtt::MqttClient;
+use hub_z2m::Z2mAdapter;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
+/// How long tasks get to finish after a shutdown request.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 const USAGE: &str = "\
-Usage: casita [--config <path>]
+Usage: casita [--config <path>] [--record <dir>]
 
 Options:
   -c, --config <path>  Config file (default: $CASITA_CONFIG or ./casita.toml)
+      --record <dir>   Append every raw device message to <dir>/<adapter>.jsonl
   -h, --help           Show this help
   -V, --version        Show version";
 
 enum Cli {
-    Run { config: PathBuf },
+    Run {
+        config: PathBuf,
+        record: Option<PathBuf>,
+    },
     Help,
     Version,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>) -> Result<Cli> {
     let mut config = env_config.map(PathBuf::from);
+    let mut record = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
@@ -32,14 +48,24 @@ fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>
                 let path = args.next().context("--config needs a path")?;
                 config = Some(path.into());
             }
-            other => match other.strip_prefix("--config=") {
-                Some(path) => config = Some(path.into()),
-                None => bail!("unknown argument {other:?}"),
-            },
+            "--record" => {
+                let dir = args.next().context("--record needs a directory")?;
+                record = Some(dir.into());
+            }
+            other => {
+                if let Some(path) = other.strip_prefix("--config=") {
+                    config = Some(path.into());
+                } else if let Some(dir) = other.strip_prefix("--record=") {
+                    record = Some(dir.into());
+                } else {
+                    bail!("unknown argument {other:?}");
+                }
+            }
         }
     }
     Ok(Cli::Run {
         config: config.unwrap_or_else(|| "casita.toml".into()),
+        record,
     })
 }
 
@@ -69,14 +95,54 @@ async fn wait_for_signal() -> Result<&'static str> {
     })
 }
 
-async fn run(config: Config, shutdown: Shutdown) -> Result<()> {
-    if config.read_only {
+async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown) -> Result<()> {
+    let gate = CommandGate::new(config.read_only);
+    if gate.is_read_only() {
         info!("read_only is on: no command can be sent to any device");
     } else {
         warn!("read_only is off, but this build has no command support yet");
     }
-    // Adapters, history and the API are started here in later steps.
-    shutdown.requested().await;
+    let store = StateStore::default();
+    let mut tasks: JoinSet<&'static str> = JoinSet::new();
+
+    let mqtt = config.mqtt.as_ref().map(|mqtt| {
+        let (client, task) = MqttClient::spawn(mqtt.into(), shutdown.clone());
+        tasks.spawn(async move {
+            let _ = task.await;
+            "mqtt"
+        });
+        client
+    });
+
+    if config.z2m.enabled {
+        let mqtt = mqtt.clone().context("z2m needs an [mqtt] section")?;
+        let adapter = Z2mAdapter::new(store.clone(), &config.z2m.base_topic, recorder.clone());
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            adapter.run(&mqtt, shutdown).await;
+            "z2m"
+        });
+        info!(base_topic = %config.z2m.base_topic, "zigbee2mqtt adapter started");
+    }
+
+    // Every task runs until shutdown; one ending early is a bug worth a
+    // restart by the service manager rather than a half-working hub.
+    let early_exit = tokio::select! {
+        _ = shutdown.requested() => None,
+        Some(ended) = tasks.join_next(), if !tasks.is_empty() => Some(ended),
+    };
+    if let Some(ended) = early_exit {
+        tasks.shutdown().await;
+        match ended {
+            Ok(name) => bail!("{name} task stopped unexpectedly"),
+            Err(err) => bail!("a task failed: {err}"),
+        }
+    }
+
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
+        warn!("some tasks did not stop within {SHUTDOWN_GRACE:?}");
+    }
     Ok(())
 }
 
@@ -92,7 +158,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let path = match cli {
+    let (path, record) = match cli {
         Cli::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -101,7 +167,7 @@ async fn main() -> ExitCode {
             println!("casita {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Cli::Run { config } => config,
+        Cli::Run { config, record } => (config, record),
     };
     let config = match Config::load(&path) {
         Ok(config) => config,
@@ -113,8 +179,20 @@ async fn main() -> ExitCode {
     init_tracing(config.log.level);
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting casita");
 
+    let recorder = match record.as_deref().map(Recorder::new) {
+        Some(Ok(recorder)) => {
+            warn!(dir = %record.unwrap_or_default().display(), "recording raw device messages");
+            Some(Arc::new(recorder))
+        }
+        Some(Err(err)) => {
+            error!("cannot use --record directory: {err}");
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
+
     let (trigger, shutdown) = shutdown::channel();
-    let mut hub = tokio::spawn(run(config, shutdown));
+    let mut hub = tokio::spawn(run(config, recorder, shutdown));
 
     let result = tokio::select! {
         signal = wait_for_signal() => match signal {
@@ -165,7 +243,7 @@ mod tests {
             |list: &[&str], env: Option<&str>| match parse_args(args(list), env.map(String::from))
                 .unwrap()
             {
-                Cli::Run { config } => config,
+                Cli::Run { config, .. } => config,
                 _ => panic!("expected run"),
             };
         assert_eq!(path(&[], None), PathBuf::from("casita.toml"));
@@ -181,5 +259,17 @@ mod tests {
     fn bad_arguments_are_rejected() {
         assert!(parse_args(args(&["--nope"]), None).is_err());
         assert!(parse_args(args(&["--config"]), None).is_err());
+        assert!(parse_args(args(&["--record"]), None).is_err());
+    }
+
+    #[test]
+    fn record_dir_is_optional() {
+        let record = |list: &[&str]| match parse_args(args(list), None).unwrap() {
+            Cli::Run { record, .. } => record,
+            _ => panic!("expected run"),
+        };
+        assert_eq!(record(&[]), None);
+        assert_eq!(record(&["--record", "/r"]), Some(PathBuf::from("/r")));
+        assert_eq!(record(&["--record=/s"]), Some(PathBuf::from("/s")));
     }
 }

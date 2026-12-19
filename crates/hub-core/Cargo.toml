@@ -6,12 +6,12 @@ publish.workspace = true
 
 [dependencies]
 serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 toml.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]

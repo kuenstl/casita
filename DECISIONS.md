@@ -36,3 +36,29 @@ Short notes on design choices, newest last.
 13. **`read_only` is enforced by a type.** Write paths need a `WriteToken`
     that only `CommandGate::authorize` can create, and it refuses when
     read-only. Phase 1 contains no code that asks for one.
+14. **rumqttc `~0.25.1` without TLS features.** The broker is on the same
+    host or LAN; leaving TLS out removes rustls from the binary. Add the
+    feature back if the broker ever moves off-box.
+15. **MQTT traits are synchronous and split in two.** `MqttSubscriber` is all
+    an adapter gets; `MqttPublisher::publish` needs a `WriteToken`. Sync
+    methods avoid an async-trait dependency.
+16. **Clean MQTT sessions, QoS 0 subscriptions.** After every reconnect the
+    client resubscribes and the broker replays retained messages, which is the
+    resync mechanism. Subscriptions receive `Connected`/`Disconnected` so
+    adapters can mark things unavailable.
+17. **Own liveness watchdog on top of rumqttc's keepalive.** If no packet
+    arrives for 1.5x keepalive the socket is dropped and reconnected. Reconnect
+    uses 1 s to 60 s exponential backoff with jitter, reset only after a
+    connection has lasted 10 s, so a flapping broker is not hammered.
+18. **Test broker built on rumqttc's packet codec.** About 250 lines behind a
+    `test-util` feature instead of a broker dependency; it can be stopped,
+    restarted on the same port and made to go silent.
+19. **Zigbee2MQTT entities come from `definition.exposes`.** Readable,
+    non-config properties become entities; writable numbers/enums are treated
+    as device settings and skipped. Climate, lock and fan are not mirrored yet.
+20. **Zigbee availability = broker up, bridge online, device not reported
+    offline, and a value is known.** Without Zigbee2MQTT's availability
+    feature a device counts as reachable while the bridge is. Values are kept
+    while unavailable.
+21. **`--record <dir>` captures raw inbound messages** as JSON lines so real
+    payloads can replace the hand-written fixtures.

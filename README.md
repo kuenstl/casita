@@ -5,9 +5,9 @@ A small, single-binary home automation hub in Rust. It mirrors Shelly
 in SQLite and exposes an HTTP + WebSocket API.
 
 **Status: Phase 1 in progress.** See [PLAN.md](PLAN.md) for the steps and
-[DECISIONS.md](DECISIONS.md) for why things are the way they are. So far the
-core (config, entities, state store, event bus) is in place; adapters,
-history and the API follow.
+[DECISIONS.md](DECISIONS.md) for why things are the way they are. Working so
+far: config, the core state store, the MQTT connection and the Zigbee2MQTT
+adapter. Still to come: Shelly, history, the API and the Docker setup.
 
 ## Build and run
 
@@ -34,6 +34,25 @@ Secrets are read from the environment, never from the file:
 
 `read_only = true` (the default, also when the key is missing) makes it
 impossible to send a command to any device.
+
+## Zigbee2MQTT
+
+The hub subscribes to `<base_topic>/#` and never publishes. Devices are
+discovered from `bridge/devices`; a device's readable properties become
+entities such as `z2m.0x00124b002f8a11d2.humidity`.
+
+Turn on Zigbee2MQTT's availability feature (`availability: {enabled: true}`
+in its `configuration.yaml`) so the hub learns when a single device drops off.
+Without it, devices count as reachable whenever the bridge is online.
+
+## Recording real payloads
+
+```sh
+casita --config casita.toml --record ./recorded
+```
+
+appends every raw inbound device message to `./recorded/<adapter>.jsonl`.
+These captures are what the test fixtures should be built from.
 
 ## Development
 

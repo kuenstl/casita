@@ -84,6 +84,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hub-core",
+ "hub-mqtt",
+ "hub-z2m",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -109,6 +111,18 @@ dependencies = [
  "hub-mqtt",
  "rumqttc",
  "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hub-z2m"
+version = "0.1.0"
+dependencies = [
+ "hub-core",
+ "hub-mqtt",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
