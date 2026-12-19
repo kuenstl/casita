@@ -62,10 +62,11 @@ Short notes on design choices, newest last.
     while unavailable.
 21. **`--record <dir>` captures raw inbound messages** as JSON lines so real
     payloads can replace the hand-written fixtures.
-22. **Shelly protocol reference is aioshelly.** The official API docs host
-    was not reachable from the build environment, so framing, digest auth and
-    notification handling follow the library Home Assistant uses, and tests
-    use its real device payloads (Gen2, Gen3, Gen4).
+22. **Shelly protocol reference: the official Gen2+ API docs**, with
+    aioshelly (the library Home Assistant uses) as a second opinion where the
+    docs are silent. The adapter was first written from aioshelly alone
+    because the docs host was unreachable, then checked against the docs.
+    Tests use aioshelly's real device payloads (Gen2, Gen3, Gen4).
 23. **The Shelly client can only send three methods**, all `Shelly.Get*`,
     listed in one enum. Tests assert the fake device never sees anything else.
 24. **One task per Shelly device, reconnecting forever.** WebSocket ping
@@ -119,3 +120,22 @@ Short notes on design choices, newest last.
     variables, so its config file holds no secret.
 40. **Zigbee2MQTT's config is seeded from an example, not mounted from git.**
     It writes its network key and device list back into that file.
+41. **Digest auth follows the documented format per firmware generation.**
+    A challenge without `nc` means firmware 2.0.0+: the nonce is an opaque
+    string, `nc` is sent as eight hex digits (`"00000001"`, counted up per
+    request, and hashed in that form) and `cnonce` is a number. A challenge
+    with `nc` means older firmware: the numeric nonce and the count are sent
+    back as plain numbers, the form aioshelly uses in the field. The docs
+    describe a `"00000001"` string there too but their own legacy example
+    omits `nc`, so the proven form was kept. Not yet tried on a real device.
+42. **A `stale` challenge is answered again, a refused password is not.**
+    Nonces expire after an hour or 30,000 uses; the device then says
+    `stale` and the session continues with the new nonce. After a refused
+    or missing password, or a 429, the device is retried only every 10
+    minutes: firmware 2.0.0+ counts failed logins and slows down all
+    clients, Home Assistant included, once there are too many.
+43. **A status value that disappears makes its entity unavailable.** Devices
+    announce a vanished key with `null` in `NotifyStatus`; keeping the last
+    reading as if it were current would be wrong.
+44. **CI uses only GitHub's own actions.** The runner's preinstalled rustup
+    installs the toolchain; no third-party action has access to the repo.

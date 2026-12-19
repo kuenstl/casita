@@ -34,13 +34,12 @@ Consequences:
   republished on join/leave, carries `definition.exposes`), `bridge/event`,
   `<friendly_name>` JSON state, `<friendly_name>/availability`
   (`{"state":…}`, retained, only when availability is enabled in Z2M).
-- Shelly: **`shelly-api-docs.shelly.cloud` is blocked by this session's network
-  allowlist.** I used Home Assistant's `aioshelly` source as a reference instead
-  (ws `/rpc`, frames with `src`/`dst`, 401 challenge in `error.message`,
-  SHA-256 digest with `HA2 = sha256("dummy_method:dummy_uri")`, `nc`, stale-nonce
-  retry). If you add that host to the environment's allowed hosts I will verify
-  against the official docs before writing step 4; otherwise I proceed from
-  aioshelly and we confirm against your real devices.
+- Shelly: `shelly-api-docs.shelly.cloud` was blocked while step 4 was written,
+  so the adapter was first built from Home Assistant's `aioshelly` source. The
+  host was allowed afterwards and the adapter was checked against the official
+  Gen2+ docs (RPC protocol, RPC channels, notifications, authentication and
+  the Shelly, Switch, Light, Cover and Input components); see DECISIONS.md 22
+  and 41-43 for what changed.
 
 ## Workspace
 
@@ -135,8 +134,10 @@ Changes from the plan as first written:
 - History got its own crate, `hub-history`, to keep sqlx out of core.
 - Dropped as unnecessary: `time`, `getrandom`, `tower-http`. Added: `bytes`
   (test broker only) and `tower` (API tests only).
-- The Shelly API docs host stayed unreachable, so the adapter follows
-  aioshelly and is tested with its real Gen2/Gen3/Gen4 payloads.
+- The Shelly adapter was written from aioshelly, then checked against the
+  official docs once they were reachable. Its fixtures are aioshelly's real
+  Gen2/Gen3/Gen4 payloads.
+- Added a GitHub Actions workflow (fmt, clippy, tests).
 - Zigbee2MQTT fixtures are still hand-written from the docs.
 - Added a simulator example and a `--healthcheck` mode.
 

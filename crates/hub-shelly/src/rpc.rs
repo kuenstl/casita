@@ -124,10 +124,10 @@ mod tests {
             8,
             "casita-1",
             Method::GetConfig,
-            Some(json!({"nc": 1})),
+            Some(json!({"nc": "00000001"})),
         ))
         .unwrap();
-        assert_eq!(with_auth["auth"]["nc"], 1);
+        assert_eq!(with_auth["auth"]["nc"], "00000001");
     }
 
     #[test]

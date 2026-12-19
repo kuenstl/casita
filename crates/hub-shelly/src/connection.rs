@@ -42,6 +42,9 @@ impl Default for Timing {
     }
 }
 
+/// How often one call answers a `stale` challenge before giving up.
+const MAX_STALE_RETRIES: u8 = 2;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("connect failed: {0}")]
@@ -60,6 +63,8 @@ pub enum SessionError {
     PasswordMissing,
     #[error("device rejected the password")]
     PasswordRejected,
+    #[error("device is throttling logins (too many failed attempts)")]
+    Throttled,
     #[error("{0}")]
     Auth(#[from] auth::AuthError),
     #[error("{0}")]
@@ -68,6 +73,17 @@ pub enum SessionError {
     BadReply(&'static str),
     #[error("device {0} is already connected through another address")]
     Duplicate(String),
+}
+
+impl SessionError {
+    /// Failures that retrying soon cannot fix and that count against the
+    /// device's brute-force protection.
+    pub fn is_auth_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::PasswordMissing | Self::PasswordRejected | Self::Throttled
+        )
+    }
 }
 
 /// Everything a session needs from the adapter.
@@ -131,7 +147,7 @@ impl Connection<'_> {
     async fn call_once(&mut self, method: Method) -> Result<Result<Value, RpcError>, SessionError> {
         let id = self.next_id;
         self.next_id += 1;
-        let auth = self.auth.as_mut().map(|a| a.next(&auth::random_cnonce()));
+        let auth = self.auth.as_mut().map(|a| a.next(auth::random_cnonce()));
         self.send(Message::text(request(id, &self.ctx.src, method, auth)))
             .await?;
         let deadline = Instant::now() + self.ctx.timing.call_timeout;
@@ -147,10 +163,12 @@ impl Connection<'_> {
         }
     }
 
-    /// Calls a read method, answering one digest challenge if the device
-    /// asks for it (also covers a nonce that went stale mid-session).
+    /// Calls a read method, answering the digest challenge if the device
+    /// asks for one. A challenge marked `stale` only means the nonce
+    /// expired, so it is answered again instead of blaming the password.
     async fn call(&mut self, method: Method) -> Result<Value, SessionError> {
-        let mut challenged = false;
+        let mut answered = false;
+        let mut stale_left = MAX_STALE_RETRIES;
         loop {
             match self.call_once(method).await? {
                 Ok(result) => return Ok(result),
@@ -158,13 +176,17 @@ impl Connection<'_> {
                     let Some(password) = &self.ctx.password else {
                         return Err(SessionError::PasswordMissing);
                     };
-                    if challenged {
-                        return Err(SessionError::PasswordRejected);
-                    }
-                    challenged = true;
                     let challenge = Challenge::parse(&error.message)?;
+                    if answered {
+                        if !challenge.stale || stale_left == 0 {
+                            return Err(SessionError::PasswordRejected);
+                        }
+                        stale_left -= 1;
+                    }
+                    answered = true;
                     self.auth = Some(auth::Session::new(password, challenge));
                 }
+                Err(error) if error.code == 429 => return Err(SessionError::Throttled),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -211,12 +233,18 @@ impl Mirror {
         Ok(mirror)
     }
 
+    /// Pushes every readable value to the store. A value the device no
+    /// longer reports (it sends `null` for keys that disappear) makes the
+    /// entity unavailable rather than leaving the old reading as current.
     fn publish(&self, store: &StateStore) {
         let now = Timestamp::now();
         for spec in &self.entities {
-            if let Some(state) = spec.read.state(&self.status)
-                && let Err(err) = store.set_state(&spec.info.id, state, now)
-            {
+            let id = &spec.info.id;
+            let result = match spec.read.state(&self.status) {
+                Some(state) => store.set_state(id, state, now),
+                None => store.set_available(id, false, now),
+            };
+            if let Err(err) = result {
                 warn!(device = %self.meta.id, "{err}");
             }
         }

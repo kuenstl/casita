@@ -33,6 +33,10 @@ pub struct ShellyOptions {
     pub password: Option<String>,
     pub timing: Timing,
     pub backoff: Backoff,
+    /// Pause after a device refused our credentials. Firmware 2.0.0+ counts
+    /// failed logins and slows down every client once there are too many,
+    /// so this must not follow the fast reconnect backoff.
+    pub auth_retry: Duration,
 }
 
 impl Default for ShellyOptions {
@@ -42,6 +46,7 @@ impl Default for ShellyOptions {
             password: None,
             timing: Timing::default(),
             backoff: Backoff::standard(),
+            auth_retry: Duration::from_secs(600),
         }
     }
 }
@@ -49,6 +54,7 @@ impl Default for ShellyOptions {
 struct Shared {
     ctx: SessionContext,
     backoff: Backoff,
+    auth_retry: Duration,
     /// Device id to the task key currently serving it. Prevents a device
     /// that is both configured and discovered from being connected twice.
     claims: Mutex<HashMap<String, String>>,
@@ -78,6 +84,7 @@ impl ShellyAdapter {
             shared: Arc::new(Shared {
                 ctx,
                 backoff: options.backoff,
+                auth_retry: options.auth_retry,
                 claims: Mutex::default(),
             }),
             static_devices: options.static_devices,
@@ -176,6 +183,12 @@ async fn device_task(shared: Arc<Shared>, key: String, mut address: watch::Recei
             Err(SessionError::Duplicate(device_id)) => {
                 debug!(device = %device_id, address = %target, "already connected elsewhere");
                 DUPLICATE_RETRY
+            }
+            Err(err) if err.is_auth_failure() => {
+                let delay = shared.auth_retry;
+                let device = identified.as_deref().unwrap_or(&key);
+                warn!(device, address = %target, "shelly: {err}; retrying in {delay:.0?}");
+                delay
             }
             Err(err) => {
                 if identified.is_some() && started.elapsed() >= STABLE_AFTER {

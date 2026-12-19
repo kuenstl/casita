@@ -38,6 +38,7 @@ fn options(devices: &[String], password: Option<&str>) -> ShellyOptions {
         static_devices: devices.to_vec(),
         password: password.map(str::to_owned),
         backoff: Backoff::new(Duration::from_millis(50), Duration::from_millis(200)),
+        auth_retry: Duration::from_millis(100),
         ..ShellyOptions::default()
     };
     options.timing.connect_timeout = Duration::from_secs(1);
@@ -225,6 +226,26 @@ async fn idle_connection_stays_up() {
 }
 
 #[tokio::test]
+async fn a_value_that_disappears_makes_the_entity_unavailable() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    // Devices announce a vanished status key with a null value.
+    device.update_status(json!({"switch:0": {"output": null}}));
+    until("the switch is unavailable", || {
+        hub.switch() == Some((false, false))
+    })
+    .await;
+    device.update_status(json!({"switch:0": {"output": true}}));
+    until("the switch is back", || hub.switch() == Some((true, true))).await;
+    hub.stop().await;
+}
+
+#[tokio::test]
 async fn digest_auth_with_the_right_password() {
     let device = plus1pm(0, Some("secret")).await;
     let hub = Hub::start(options(&[device.address()], Some("secret")), None);
@@ -249,6 +270,60 @@ async fn digest_auth_with_the_right_password() {
             "Shelly.GetStatus"
         ]
     );
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn digest_auth_survives_an_expired_nonce() {
+    let device = plus1pm(0, Some("secret")).await;
+    let hub = Hub::start(options(&[device.address()], Some("secret")), None);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+
+    // The next protected call (the resync after a config change) meets a
+    // stale nonce and must carry on with the new one on the same socket.
+    device.expire_nonces();
+    let mut config = fixture("plus1pm/config.json");
+    config["switch:0"]["name"] = json!("Boiler");
+    device.change_config(config);
+    until("the entity is renamed", || {
+        hub.entity(SWITCH)
+            .is_some_and(|e| e.info.name == "Test Name Boiler")
+    })
+    .await;
+    assert_eq!(device.accepted_count(), 1, "no reconnect was needed");
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn digest_auth_with_firmware_before_2_0() {
+    let device = plus1pm(0, Some("secret")).await;
+    device.set_legacy_auth(true);
+    let hub = Hub::start(options(&[device.address()], Some("secret")), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    assert_eq!(device.accepted_count(), 1);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn refused_credentials_are_retried_slowly() {
+    let device = plus1pm(0, Some("secret")).await;
+    let mut slow = options(&[device.address()], Some("guess"));
+    slow.auth_retry = Duration::from_secs(600);
+    let hub = Hub::start(slow, None);
+    until("the first attempt was made", || {
+        device.accepted_count() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        device.accepted_count(),
+        1,
+        "a wrong password must not hammer the device's brute-force counter"
+    );
+    assert!(hub.store.list().is_empty());
     hub.stop().await;
 }
 

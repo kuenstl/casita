@@ -93,7 +93,10 @@ configured on the devices. Entities look like
 - mDNS needs the hub on the same network segment as the devices; in Docker
   that means host networking. If discovery cannot work, list devices under
   `[[shelly.device]]` instead (both can be combined).
-- If the devices have a password, set `CASITA_SHELLY_PASSWORD`.
+- If the devices have a password, set `CASITA_SHELLY_PASSWORD`. A device
+  that refuses the password is retried only every 10 minutes, because newer
+  firmware throttles all clients after repeated failed logins. Restart the
+  hub after fixing the password.
 - The hub only ever calls `Shelly.GetDeviceInfo`, `Shelly.GetConfig` and
   `Shelly.GetStatus`.
 
@@ -177,3 +180,6 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+The same three checks run in GitHub Actions on every pull request and on
+`main` (`.github/workflows/ci.yml`).

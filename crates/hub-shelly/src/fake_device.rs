@@ -1,6 +1,7 @@
 //! A fake Shelly Gen2+ device for tests: a WebSocket RPC server that serves
 //! canned device info/config/status, pushes `NotifyStatus`, optionally
-//! demands digest auth, and can be stopped ("reboot") or made unresponsive.
+//! demands digest auth (firmware 2.0.0+ rules by default, older ones on
+//! request), and can be stopped ("reboot") or made unresponsive.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,7 +29,24 @@ struct State {
     next_connection: AtomicU64,
     accepted: AtomicUsize,
     nonce: AtomicU64,
+    /// Bumped to expire every nonce issued so far.
+    nonce_epoch: AtomicU64,
+    legacy_auth: AtomicBool,
     unresponsive: AtomicBool,
+}
+
+/// A nonce a connection was challenged with.
+struct Issued {
+    nonce: Value,
+    epoch: u64,
+    last_nc: u64,
+}
+
+enum Verdict {
+    Granted,
+    Denied,
+    /// Right credentials, expired nonce.
+    Stale,
 }
 
 impl State {
@@ -80,6 +98,8 @@ impl FakeShelly {
             next_connection: AtomicU64::new(0),
             accepted: AtomicUsize::new(0),
             nonce: AtomicU64::new(1_700_000_000),
+            nonce_epoch: AtomicU64::new(0),
+            legacy_auth: AtomicBool::new(false),
             unresponsive: AtomicBool::new(false),
         });
         let (stop, stopped) = watch::channel(false);
@@ -150,6 +170,18 @@ impl FakeShelly {
             .store(unresponsive, Ordering::SeqCst);
     }
 
+    /// Switches to the digest rules of firmware before 2.0.0: numeric
+    /// nonce, a count in the challenge, no tracking of the count.
+    pub fn set_legacy_auth(&self, legacy: bool) {
+        self.state.legacy_auth.store(legacy, Ordering::SeqCst);
+    }
+
+    /// Expires every nonce issued so far; the next request with one gets a
+    /// `stale` challenge.
+    pub fn expire_nonces(&self) {
+        self.state.nonce_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Closes everything, like a power cut. Returns the port so the device
     /// can "boot" again with [`FakeShelly::start_with`].
     pub async fn stop(self) -> u16 {
@@ -182,7 +214,7 @@ async fn serve(stream: TcpStream, state: Arc<State>, mut stop: watch::Receiver<b
     let connection = state.next_connection.fetch_add(1, Ordering::SeqCst);
     let (tx, mut outbox) = mpsc::unbounded_channel::<String>();
     // The nonce this connection was challenged with, once it was.
-    let mut nonce: Option<u64> = None;
+    let mut nonce: Option<Issued> = None;
     loop {
         if state.unresponsive.load(Ordering::SeqCst) {
             tokio::select! {
@@ -221,7 +253,7 @@ async fn serve(stream: TcpStream, state: Arc<State>, mut stop: watch::Receiver<b
         .retain(|(id, ..)| *id != connection);
 }
 
-fn respond(state: &State, request: &Value, nonce: &mut Option<u64>) -> Value {
+fn respond(state: &State, request: &Value, issued: &mut Option<Issued>) -> Value {
     let method = request["method"].as_str().unwrap_or_default();
     state.calls.lock().unwrap().push(method.to_owned());
     let mut reply = json!({"id": request["id"], "src": state.id(), "dst": request["src"]});
@@ -229,14 +261,31 @@ fn respond(state: &State, request: &Value, nonce: &mut Option<u64>) -> Value {
     // Like a real device, GetDeviceInfo is the one method open to everyone.
     if let Some(password) = &state.password
         && method != "Shelly.GetDeviceInfo"
-        && !authorized(&state.id(), password, &request["auth"], *nonce)
     {
-        let fresh = state.nonce.fetch_add(1, Ordering::SeqCst);
-        *nonce = Some(fresh);
-        let challenge = json!({"auth_type": "digest", "nonce": fresh, "nc": 1,
-            "realm": state.id(), "algorithm": "SHA-256"});
-        reply["error"] = json!({"code": 401, "message": challenge.to_string()});
-        return reply;
+        let epoch = state.nonce_epoch.load(Ordering::SeqCst);
+        let verdict = authorized(&state.id(), password, &request["auth"], issued, epoch);
+        if !matches!(verdict, Verdict::Granted) {
+            let fresh = state.nonce.fetch_add(1, Ordering::SeqCst);
+            let mut challenge =
+                json!({"auth_type": "digest", "realm": state.id(), "algorithm": "SHA-256"});
+            let nonce = if state.legacy_auth.load(Ordering::SeqCst) {
+                challenge["nc"] = json!(1);
+                json!(fresh)
+            } else {
+                json!(format!("AAAAAABn{fresh:x}="))
+            };
+            challenge["nonce"] = nonce.clone();
+            if matches!(verdict, Verdict::Stale) {
+                challenge["stale"] = json!(true);
+            }
+            *issued = Some(Issued {
+                nonce,
+                epoch,
+                last_nc: 0,
+            });
+            reply["error"] = json!({"code": 401, "message": challenge.to_string()});
+            return reply;
+        }
     }
     match method {
         "Shelly.GetDeviceInfo" => reply["result"] = state.info.clone(),
@@ -247,17 +296,56 @@ fn respond(state: &State, request: &Value, nonce: &mut Option<u64>) -> Value {
     reply
 }
 
-fn authorized(realm: &str, password: &str, auth: &Value, nonce: Option<u64>) -> bool {
-    let (Some(nonce), Some(cnonce), Some(nc), Some(response)) = (
-        nonce,
-        auth["cnonce"].as_str(),
-        auth["nc"].as_u64(),
-        auth["response"].as_str(),
-    ) else {
-        return false;
+/// Checks an `auth` object the way the documentation describes: firmware
+/// 2.0.0+ wants a string nonce, `nc` as eight hex digits that grow with
+/// every request and a numeric `cnonce`; older firmware a numeric nonce
+/// and an untracked numeric `nc`.
+fn authorized(
+    realm: &str,
+    password: &str,
+    auth: &Value,
+    issued: &mut Option<Issued>,
+    epoch: u64,
+) -> Verdict {
+    let Some(issued) = issued else {
+        return Verdict::Denied;
     };
-    auth["nonce"].as_u64() == Some(nonce)
-        && auth["realm"].as_str() == Some(realm)
-        && auth["username"].as_str() == Some(auth::USERNAME)
-        && response == auth::response(&auth::ha1(realm, password), &nonce.to_string(), nc, cnonce)
+    let text = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let (Some(response), true, true) = (
+        auth["response"].as_str(),
+        auth["cnonce"].is_number(),
+        auth["nonce"] == issued.nonce,
+    ) else {
+        return Verdict::Denied;
+    };
+    let legacy = issued.nonce.is_number();
+    let count = match &auth["nc"] {
+        Value::Number(nc) if legacy => nc.as_u64(),
+        Value::String(nc) if !legacy && nc.len() == 8 => u64::from_str_radix(nc, 16).ok(),
+        _ => None,
+    };
+    let Some(count) = count else {
+        return Verdict::Denied;
+    };
+    let expected = auth::response(
+        &auth::ha1(realm, password),
+        &text(&issued.nonce),
+        &text(&auth["nc"]),
+        &text(&auth["cnonce"]),
+    );
+    if auth["realm"].as_str() != Some(realm)
+        || auth["username"].as_str() != Some(auth::USERNAME)
+        || response != expected
+        || (!legacy && count <= issued.last_nc)
+    {
+        return Verdict::Denied;
+    }
+    if issued.epoch != epoch {
+        return Verdict::Stale;
+    }
+    issued.last_nc = count;
+    Verdict::Granted
 }
