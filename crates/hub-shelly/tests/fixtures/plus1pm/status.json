@@ -1,0 +1,69 @@
+{
+ "ble": {},
+ "cloud": {
+  "connected": true
+ },
+ "input:0": {
+  "id": 0,
+  "state": false
+ },
+ "mqtt": {
+  "connected": false
+ },
+ "script:1": {
+  "id": 1,
+  "mem_free": 25200,
+  "running": false
+ },
+ "switch:0": {
+  "aenergy": {
+   "by_minute": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "minute_ts": 1707326934,
+   "total": 110.046
+  },
+  "apower": 0.0,
+  "current": 0.0,
+  "id": 0,
+  "output": false,
+  "source": "WS_in",
+  "temperature": {
+   "tC": 30.3,
+   "tF": 86.6
+  },
+  "voltage": 232.8
+ },
+ "sys": {
+  "available_updates": {
+   "beta": {
+    "version": "1.2.0-beta1"
+   }
+  },
+  "cfg_rev": 35,
+  "fs_free": 135168,
+  "fs_size": 458752,
+  "kvs_rev": 4,
+  "mac": "AABBCCDDEEFF",
+  "ram_free": 122072,
+  "ram_size": 260728,
+  "reset_reason": 3,
+  "restart_required": false,
+  "schedule_rev": 0,
+  "time": "18:28",
+  "unixtime": 1707326936,
+  "uptime": 2622735,
+  "webhook_rev": 0
+ },
+ "wifi": {
+  "rssi": -64,
+  "ssid": "Wifi-Network-Name",
+  "sta_ip": "192.168.1.52",
+  "status": "got ip"
+ },
+ "ws": {
+  "connected": false
+ }
+}

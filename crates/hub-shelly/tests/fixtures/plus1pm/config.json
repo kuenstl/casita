@@ -1,0 +1,102 @@
+{
+ "ble": {
+  "enable": true,
+  "observer": {
+   "enable": false
+  },
+  "rpc": {
+   "enable": true
+  }
+ },
+ "cloud": {
+  "enable": true,
+  "server": "shelly-9-eu.shelly.cloud:6022/jrpc"
+ },
+ "input:0": {
+  "enable": true,
+  "factory_reset": true,
+  "id": 0,
+  "invert": false,
+  "name": "Input Test Name 0",
+  "type": "switch"
+ },
+ "mqtt": {
+  "client_id": "shellyplus1pm-aabbccddeeff",
+  "enable": false,
+  "enable_control": true,
+  "enable_rpc": true,
+  "rpc_ntf": true,
+  "server": null,
+  "ssl_ca": null,
+  "status_ntf": false,
+  "topic_prefix": null,
+  "use_client_cert": false,
+  "user": null
+ },
+ "script:1": {
+  "enable": false,
+  "id": 1,
+  "name": "aioshelly_ble_integration"
+ },
+ "switch:0": {
+  "auto_off": false,
+  "auto_off_delay": 60.0,
+  "auto_on": false,
+  "auto_on_delay": 60.0,
+  "autorecover_voltage_errors": false,
+  "current_limit": 16.0,
+  "id": 0,
+  "in_mode": "flip",
+  "initial_state": "off",
+  "name": "Switch Test Name 0",
+  "power_limit": 4480,
+  "voltage_limit": 280
+ },
+ "sys": {
+  "cfg_rev": 35,
+  "debug": {
+   "file_level": null,
+   "level": 2,
+   "mqtt": {
+    "enable": false
+   },
+   "udp": {
+    "addr": null
+   },
+   "websocket": {
+    "enable": true
+   }
+  },
+  "device": {
+   "addon_type": null,
+   "discoverable": true,
+   "eco_mode": true,
+   "fw_id": "20231219-133934/1.1.0-g34b5d4f",
+   "mac": "AABBCCDDEEFF",
+   "name": "Test Name"
+  },
+  "location": {
+   "lat": 45.45803,
+   "lon": 7.87121,
+   "tz": "Europe/Rome"
+  },
+  "rpc_udp": {
+   "dst_addr": null,
+   "listen_port": null
+  },
+  "sntp": {
+   "server": "192.168.1.10"
+  },
+  "ui_data": {
+   "consumption_types": [
+    "Light"
+   ]
+  }
+ },
+ "wifi": "Wifi-Network-Name",
+ "ws": {
+  "enable": true,
+  "server": "ws://192.168.1.10:8123/api/shelly/ws",
+  "ssl_ca": "ca.pem"
+ }
+}

@@ -4,7 +4,6 @@
 //! whose only method needs a [`WriteToken`], which cannot exist while the hub
 //! is read-only.
 
-mod backoff;
 mod client;
 #[cfg(feature = "test-util")]
 pub mod mock_broker;
@@ -12,8 +11,8 @@ pub mod mock_broker;
 use hub_core::command::WriteToken;
 use tokio::sync::{mpsc, watch};
 
-pub use backoff::Backoff;
 pub use client::{MqttClient, MqttOptions};
+pub use hub_core::backoff::Backoff;
 pub use rumqttc::matches as topic_matches;
 
 /// A message received from the broker.
