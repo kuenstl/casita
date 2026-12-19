@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hub_api::{AppState, PushInfo};
-use hub_automation::{Engine, SystemClock, parse_rules};
+use hub_automation::{Engine, OfflineAlerts, SystemClock, parse_rules};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{CommandGate, CommandRouter};
 use hub_core::config::{Config, ENV_VAPID_PRIVATE_KEY, LogLevel};
@@ -148,6 +148,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     }
     // Mistakes in the automations stop the start before anything runs.
     let rules = parse_rules(&config.automations)?;
+    let offline_alerts = OfflineAlerts::new(&config.alerts, hub_core::entity::Timestamp::now())
+        .map_err(|err| anyhow::anyhow!("invalid config: {err}"))?;
     let clock = SystemClock::new(config.timezone.as_deref())?;
     let store = StateStore::default();
     let commands = CommandRouter::new(store.clone(), gate);
@@ -228,6 +230,15 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         tasks.spawn(async move {
             engine.run(shutdown).await;
             "automations"
+        });
+    }
+
+    if let Some(alerts) = offline_alerts {
+        info!(offline_after = ?alerts.offline_after(), "device-offline alerts on");
+        let (store, notifier, shutdown) = (store.clone(), notifier.clone(), shutdown.clone());
+        tasks.spawn(async move {
+            alerts.run(store, notifier, shutdown).await;
+            "alerts"
         });
     }
 

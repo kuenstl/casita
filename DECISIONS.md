@@ -251,3 +251,16 @@ Short notes on design choices, newest last.
 76. **Somfy availability is the bridge's status topic** (with its last
     will) and the broker connection. There is nothing else to go by: RTS
     motors do not answer.
+77. **Device-offline alerts are a built-in, not an automation trigger.**
+    One setting covers every device, including ones added later; a rule
+    per device would be forgotten for the next device.
+78. **Offline is judged per device, by reading the store on a timer.** A
+    device is offline while none of its entities is available, since when
+    its entities last changed. No event handling, nothing to fall behind
+    on, and the only state is which devices were reported.
+79. **Devices that cross the limit together share one notification.** The
+    usual cause is one thing (broker, Wi-Fi, power), and a phone should
+    buzz once for it.
+80. **The offline wait counts from the hub's start at the earliest, and
+    devices never heard from are not reported.** Otherwise every restart
+    and every freshly listed device would raise an alert.

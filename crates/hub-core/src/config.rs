@@ -81,6 +81,20 @@ pub struct Config {
     pub dashboard: DashboardConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
+}
+
+/// Notifications the hub raises by itself.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// How long a device must be unreachable before a notification is
+    /// raised, e.g. `"15m"`. Absent: no such notifications.
+    pub offline_after: Option<String>,
+    /// Devices (`<adapter>.<device>`) or entities to stay quiet about.
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -528,6 +528,33 @@ The hub only sends to the known push services (`fcm.googleapis.com`,
 subscription the service reports as gone is removed; other failures are
 retried three times and then logged.
 
+### Device-offline alerts
+
+```toml
+[alerts]
+offline_after = "15m"
+ignore = ["shelly.shelly1pmg4-aabbccddeeff"]   # devices or single entities
+```
+
+With `offline_after` set (10 seconds to 24 hours) the hub raises a
+notification when a device has been unreachable for that long, and another
+when it is back. Without it there are none.
+
+- A device is everything sharing `<adapter>.<device>`. It is offline while
+  none of its values is available; `ignore` takes a value out of that
+  count, or a whole device out of the alerts.
+- Devices that cross the limit together share one notification, so a
+  stopped broker or a power cut is one message, not twenty.
+- An outage shorter than `offline_after` says nothing.
+- After a restart of the hub the wait starts again, and a device that was
+  reported offline before the restart is reported once more.
+- A device the hub has never received a value from is not reported.
+- What "unreachable" means depends on the adapter. A Shelly is noticed
+  within a minute. A battery Zigbee sensor is only marked offline by
+  Zigbee2MQTT's availability feature, by default after 25 hours of silence.
+  Somfy shades follow their bridge; the motors themselves cannot be seen.
+- The hub cannot report its own death. If the Pi is off, nothing is sent.
+
 ## Going live
 
 1. Run with `read_only = true` and watch the dry-run lines for a few days.
