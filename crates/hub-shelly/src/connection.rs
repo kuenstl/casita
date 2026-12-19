@@ -377,6 +377,11 @@ pub async fn run_session(
                 }
             }
             Some(request) = commands.recv() => {
+                // The caller stopped waiting (timeout): a command must not
+                // run later than whoever asked for it was told.
+                if request.reply.is_closed() {
+                    continue;
+                }
                 match mirror.command(&mut connection, &request).await {
                     Ok(answer) => {
                         let _ = request.reply.send(answer);

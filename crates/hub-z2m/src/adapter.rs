@@ -139,6 +139,8 @@ impl Z2mAdapter {
                         None => std::future::pending().await,
                     }
                 } => match (request, &publisher) {
+                    // The caller gave up waiting: do not act late.
+                    (Some(request), Some(_)) if request.reply.is_closed() => {}
                     (Some(request), Some(publisher)) => {
                         let answer =
                             self.command(publisher.as_ref(), &request.command, &request.token);
