@@ -2,13 +2,15 @@
 
 A small, single-binary home automation hub in Rust. It mirrors Shelly
 (Gen2 and later) and Zigbee2MQTT devices into one state store, keeps a history
-in SQLite and exposes an HTTP + WebSocket API.
+in SQLite, runs automations and serves its own dashboard with push
+notifications.
 
-**Status: Phase 2 (commands and automations) implemented, not yet tried on
-real devices.** The hub discovers Zigbee2MQTT and Shelly devices, mirrors
-their state, keeps history, serves an API, can switch Shelly relays, move
-Shelly covers and command Zigbee devices, and runs automations from the
-config file. With `read_only = true` (the default) it sends nothing at all.
+**Status: Phase 3 (dashboard and notifications) implemented, not yet tried
+on real devices or a real phone.** The hub discovers Zigbee2MQTT and Shelly
+devices, mirrors their state, keeps history, serves an API and a dashboard,
+can switch Shelly relays, move Shelly covers and command Zigbee devices,
+runs automations from the config file and sends notifications by Web Push.
+With `read_only = true` (the default) it sends nothing to any device.
 See [PLAN.md](PLAN.md) for the plan and [DECISIONS.md](DECISIONS.md) for why
 things are the way they are.
 
@@ -34,7 +36,8 @@ Secrets are read from the environment, never from the file:
 | --- | --- |
 | `CASITA_MQTT_PASSWORD` | Password for `mqtt.username` |
 | `CASITA_SHELLY_PASSWORD` | Password of the Shelly devices (user is always `admin`) |
-| `CASITA_API_TOKEN` | Bearer token for commands sent through the API; required when `read_only = false`, at least 16 characters |
+| `CASITA_API_TOKEN` | Bearer token for commands and for managing notifications; required when `read_only = false`, at least 16 characters |
+| `CASITA_VAPID_PRIVATE_KEY` | Turns on push notifications. Create it once with `casita --generate-vapid-key` and keep it; see [Notifications](#notifications) |
 
 `read_only = true` (the default, also when the key is missing) makes it
 impossible to send a command to any device.
@@ -126,8 +129,15 @@ Default address `0.0.0.0:8080`.
 | `GET /entities/{id}/history?from=&to=&limit=` | state changes, oldest first |
 | `GET /commands?limit=` | audit log of command attempts, newest first |
 | `GET /automations` | each automation, how often and when it last fired |
+| `GET /rooms` | entities grouped into rooms, as the dashboard shows them |
+| `GET /notifications?limit=` | notifications, newest first |
+| `GET /push/key` | whether Web Push is on, and the public key to subscribe with |
 | `GET /ws` | WebSocket: a snapshot, then every change |
+| `GET /` | the dashboard |
 | `POST /entities/{id}/command` | sends a command; needs the bearer token |
+| `POST /push/subscriptions` | stores a browser's push subscription; needs the token |
+| `DELETE /push/subscriptions` | removes one (`{"endpoint": "..."}`); needs the token |
+| `POST /push/test` | raises a test notification; needs the token |
 
 An entity:
 
@@ -273,6 +283,102 @@ Safety:
 - For an on/off pair, give each rule a `hysteresis` or use two different
   limits (on above 70, off below 60), so they do not chase each other.
 
+## Dashboard
+
+Open `http://<hub>:8080/` in a browser. The dashboard is part of the binary:
+plain HTML, CSS and JavaScript, no external files, so it also works when the
+internet is down.
+
+- **Home** shows the devices by room. Tap a switch to toggle it; covers
+  have open, stop, close and a position slider if the device is calibrated;
+  tap a number to see its history (24 hours or 7 days). A tile always shows
+  what the device reported, never what was merely requested: after a tap it
+  says "Waiting for the device" until the report arrives.
+- **Automations** lists the rules with their last run, and the command log.
+- **Settings** holds the API token, notifications and the hub's state.
+
+Without a token the dashboard only shows. To control devices, enter the
+value of `CASITA_API_TOKEN` once under Settings; it is kept in that
+browser's local storage.
+
+Rooms come from the config file:
+
+```toml
+[[room]]
+name = "Bathroom"
+members = ["z2m.0x00124b00aabbccdd", "shelly.shelly1pmg4-aabbccddeeff.switch_0"]
+
+[dashboard]
+hidden = ["*.linkquality", "*.voltage"]
+```
+
+A member is a device (`<adapter>.<device>`, with all its values) or a single
+entity; naming an entity wins over naming its device. Rooms appear in file
+order, everything unassigned under "Other". `hidden` takes a device, an
+entity or `*.<key>` for one value on every device. Ids are shown by
+`GET /entities`.
+
+To install it as an app, the dashboard must be opened over HTTPS (see
+below); then use "Install" / "Add to Home Screen" in the browser.
+
+## Notifications
+
+An automation can raise a notification:
+
+```toml
+[[automation]]
+name = "Humidity warning"
+trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", above = 80, for = "10m" }
+action = [{ notify = "{name} is at {value} %", title = "Bathroom" }]
+```
+
+`{value}` and `{name}` are the trigger entity's current value and name
+(not available with a time trigger). `title` defaults to "casita". `delay`
+works as for other actions, and both kinds can be mixed in one rule.
+Notifications are sent while `read_only = true` too: they touch no device,
+which makes them a good first test of a rule.
+
+Every notification is stored and listed under Settings in the dashboard.
+To also get it on your phone, Web Push must be set up. This is the one part
+of casita that is not local: messages travel through the push service of
+the browser's vendor (Google, Apple, Mozilla, Microsoft). They are
+end-to-end encrypted; the service sees only that the hub sent something.
+Without internet they do not arrive.
+
+1. **Key.** `casita --generate-vapid-key` prints a key; put it in
+   `CASITA_VAPID_PRIVATE_KEY` (`deploy/setup.sh` does this for a new
+   `.env`). Never change it afterwards, or every device has to turn
+   notifications on again.
+2. **Contact.** Push services want a way to reach whoever runs the sender:
+
+   ```toml
+   [notifications]
+   contact = "mailto:you@example.com"
+   ```
+
+   It is sent to them with every message.
+3. **Token.** `CASITA_API_TOKEN` must be set (also on a read-only hub) and
+   entered in the dashboard's Settings.
+4. **HTTPS.** Browsers allow push only on HTTPS pages. The hub itself
+   speaks plain HTTP; with Tailscale on the Pi,
+
+   ```sh
+   sudo tailscale serve --bg 8080
+   ```
+
+   gives it an address like `https://pi.your-tailnet.ts.net` with a real
+   certificate (HTTPS certificates must be enabled for the tailnet).
+5. **On each device** open that address, go to Settings and choose "Turn on
+   notifications", then "Send test notification". On an iPhone or iPad
+   (iOS 16.4 or later) first add the dashboard to the Home Screen and open
+   it from there; Safari offers no push in a normal tab.
+
+The hub only sends to the known push services (`fcm.googleapis.com`,
+`*.push.apple.com`, `updates.push.services.mozilla.com`,
+`*.notify.windows.com`); the Pi needs outbound HTTPS to them. A
+subscription the service reports as gone is removed; other failures are
+retried three times and then logged.
+
 ## Going live
 
 1. Run with `read_only = true` and watch the dry-run lines for a few days.
@@ -281,7 +387,8 @@ Safety:
 3. Set `CASITA_API_TOKEN` (the Docker setup script generates one) and
    `read_only = false`, then restart. The hub refuses to start writable
    without a token.
-4. Try one command with `curl` and check `GET /commands`.
+4. Try one command from the dashboard (or with `curl`) and check the
+   command log.
 
 ## History
 
@@ -295,12 +402,13 @@ until their device is heard from again.
 ```sh
 cargo run -p hub-bin --example simulator   # prints a config, keep it running
 cargo run -p hub-bin -- --config sim.toml  # with the printed config saved as sim.toml
-curl localhost:8080/entities
+curl localhost:8080/entities             # or open http://localhost:8080/
 ```
 
 The simulator is an MQTT broker with a pretend Zigbee2MQTT bridge plus one
 fake Shelly Plus 1PM. Humidity rises and falls, and the printed config has
-two automations that switch the Shelly with it. The simulator prints every
+two rooms and two automations that switch the Shelly with it and raise a
+notification. The pretend Zigbee plug and blind answer commands. The simulator prints every
 command it receives (`COMMAND ...`); with `read_only = true` there are none.
 To see real commands, set `read_only = false` and start the hub with
 `CASITA_API_TOKEN=some-long-token-here`.

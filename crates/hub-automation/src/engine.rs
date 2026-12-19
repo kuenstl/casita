@@ -11,6 +11,7 @@ use std::time::Duration;
 use hub_core::automation::{AutomationBoard, AutomationStatus};
 use hub_core::command::CommandRouter;
 use hub_core::entity::{Entity, EntityId, Timestamp};
+use hub_core::notify::Notifier;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::{Event, StateStore};
 use jiff::ZonedDateTime;
@@ -20,7 +21,7 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crate::clock::{Clock, next_occurrence, time_of_day, weekday};
-use crate::rule::{Condition, Rule, RuleError, Step, Trigger, fits, word};
+use crate::rule::{Condition, Rule, RuleError, Step, StepAction, Trigger, fits, render, word};
 
 /// A rule firing more often than this per [`GUARD_WINDOW`] is switched off:
 /// it is almost certainly feeding on its own effects.
@@ -62,6 +63,7 @@ pub struct Engine {
     router: CommandRouter,
     clock: Arc<dyn Clock>,
     board: AutomationBoard,
+    notifier: Notifier,
     running: JoinSet<()>,
 }
 
@@ -75,6 +77,7 @@ impl Engine {
         router: CommandRouter,
         clock: Arc<dyn Clock>,
         board: AutomationBoard,
+        notifier: Notifier,
     ) -> Result<Self, RuleError> {
         for rule in &rules {
             let mut mentioned: Vec<&EntityId> = Vec::new();
@@ -86,10 +89,10 @@ impl Engine {
                     mentioned.push(entity);
                 }
             }
-            for step in &rule.steps {
-                let target = &step.command.entity;
+            for command in rule.steps.iter().filter_map(Step::command) {
+                let target = &command.entity;
                 mentioned.push(target);
-                let action = step.command.action.kind();
+                let action = command.action.kind();
                 if let Some(entity) = store.get(target)
                     && !fits(entity.info.kind, action)
                 {
@@ -136,6 +139,7 @@ impl Engine {
             router,
             clock,
             board,
+            notifier,
             running: JoinSet::new(),
         })
     }
@@ -392,18 +396,41 @@ impl Engine {
         });
         let dry_run = self.router.is_read_only();
         info!(automation = %rule.name, dry_run, "automation fired");
-        self.running.spawn(run_steps(rule, self.router.clone()));
+        self.running.spawn(run_steps(
+            rule,
+            self.router.clone(),
+            self.store.clone(),
+            self.notifier.clone(),
+        ));
     }
 }
 
 /// Carries out a rule's actions in order. A failed one is logged and the
 /// rest still run.
-async fn run_steps(rule: Arc<Rule>, router: CommandRouter) {
+async fn run_steps(rule: Arc<Rule>, router: CommandRouter, store: StateStore, notifier: Notifier) {
     let source = format!("automation:{}", rule.name);
-    for Step { delay, command } in &rule.steps {
+    for Step { delay, action } in &rule.steps {
         if !delay.is_zero() {
             tokio::time::sleep(*delay).await;
         }
+        let command = match action {
+            StepAction::Command(command) => command,
+            StepAction::Notify { title, message } => {
+                // Sent while read-only too: it touches no device.
+                let entity = match &rule.trigger {
+                    Trigger::State { entity, .. } => store.get(entity),
+                    Trigger::Time { .. } => None,
+                };
+                let name = entity.as_ref().map(|e| e.info.name.as_str());
+                let state = entity.as_ref().and_then(|e| e.state.as_ref());
+                notifier.send(
+                    &source,
+                    &render(title, name, state),
+                    &render(message, name, state),
+                );
+                continue;
+            }
+        };
         let (entity, action) = (&command.entity, command.action);
         if router.is_read_only() {
             match router.dry_run(&source, command.clone()) {

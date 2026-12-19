@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use hub_core::command::{Command, CommandRecord};
 use hub_core::entity::{Entity, EntityId, EntityInfo, EntityState, Timestamp};
+use hub_core::notify::{Notification, PushSubscription};
 use hub_core::shutdown::Shutdown;
 use hub_core::store::{Change, Event, StateStore};
 use serde::Serialize;
@@ -54,7 +55,25 @@ const SCHEMA: &[&str] = &[
         detail    TEXT
     )",
     "CREATE INDEX IF NOT EXISTS commands_ts ON commands (ts)",
+    "CREATE TABLE IF NOT EXISTS notifications (
+        seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts     INTEGER NOT NULL,
+        source TEXT    NOT NULL,
+        title  TEXT    NOT NULL,
+        body   TEXT    NOT NULL
+    )",
+    // Browsers that asked for Web Push.
+    "CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh   TEXT    NOT NULL,
+        auth     TEXT    NOT NULL,
+        created  INTEGER NOT NULL
+    ) WITHOUT ROWID",
 ];
+
+/// More browsers than any household has; a bound on what a stolen token
+/// could make the hub store and send.
+pub const MAX_PUSH_SUBSCRIPTIONS: u32 = 50;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -180,6 +199,7 @@ impl History {
         for statement in [
             "DELETE FROM history WHERE ts < ?",
             "DELETE FROM commands WHERE ts < ?",
+            "DELETE FROM notifications WHERE ts < ?",
         ] {
             let done = sqlx::query(statement)
                 .bind(cutoff.millis())
@@ -235,6 +255,93 @@ impl History {
             });
         }
         Ok(records)
+    }
+
+    pub async fn write_notification(
+        &self,
+        notification: &Notification,
+    ) -> Result<(), HistoryError> {
+        sqlx::query("INSERT INTO notifications (ts, source, title, body) VALUES (?, ?, ?, ?)")
+            .bind(notification.at.millis())
+            .bind(&notification.source)
+            .bind(&notification.title)
+            .bind(&notification.body)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The most recent notifications, newest first.
+    pub async fn notifications(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<Vec<Notification>, HistoryError> {
+        let limit = limit.unwrap_or(50).clamp(1, MAX_LIMIT);
+        let rows = sqlx::query(
+            "SELECT ts, source, title, body FROM notifications ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Notification {
+                    at: Timestamp(row.try_get("ts")?),
+                    source: row.try_get("source")?,
+                    title: row.try_get("title")?,
+                    body: row.try_get("body")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Stores a browser's push subscription, replacing an older one for
+    /// the same endpoint. Returns false when the table is full.
+    pub async fn save_push_subscription(
+        &self,
+        subscription: &PushSubscription,
+    ) -> Result<bool, HistoryError> {
+        let done = sqlx::query(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE (SELECT COUNT(*) FROM push_subscriptions) < ?5
+                OR EXISTS (SELECT 1 FROM push_subscriptions WHERE endpoint = ?1)
+             ON CONFLICT (endpoint) DO UPDATE SET p256dh = ?2, auth = ?3",
+        )
+        .bind(&subscription.endpoint)
+        .bind(&subscription.p256dh)
+        .bind(&subscription.auth)
+        .bind(Timestamp::now().millis())
+        .bind(i64::from(MAX_PUSH_SUBSCRIPTIONS))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Returns whether there was one to delete.
+    pub async fn delete_push_subscription(&self, endpoint: &str) -> Result<bool, HistoryError> {
+        let done = sqlx::query("DELETE FROM push_subscriptions WHERE endpoint = ?")
+            .bind(endpoint)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn push_subscriptions(&self) -> Result<Vec<PushSubscription>, HistoryError> {
+        let rows = sqlx::query(
+            "SELECT endpoint, p256dh, auth FROM push_subscriptions ORDER BY created, endpoint",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(PushSubscription {
+                    endpoint: row.try_get("endpoint")?,
+                    p256dh: row.try_get("p256dh")?,
+                    auth: row.try_get("auth")?,
+                })
+            })
+            .collect()
     }
 
     async fn audit(&self, record: &CommandRecord) {
@@ -754,5 +861,76 @@ mod tests {
         let later = Timestamp(Timestamp::now().millis() + 1000);
         assert_eq!(history.purge_before(later).await.unwrap(), 2);
         assert!(history.commands(None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn notifications_and_subscriptions_are_kept() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        for (ts, body) in [(100, "first"), (200, "second")] {
+            history
+                .write_notification(&Notification {
+                    at: Timestamp(ts),
+                    source: "test".into(),
+                    title: "casita".into(),
+                    body: body.into(),
+                })
+                .await
+                .unwrap();
+        }
+        let listed = history.notifications(None).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].body, "second");
+        assert_eq!(history.notifications(Some(1)).await.unwrap().len(), 1);
+        assert_eq!(history.purge_before(Timestamp(150)).await.unwrap(), 1);
+        assert_eq!(history.notifications(None).await.unwrap()[0].body, "second");
+
+        let subscription = |n: u32, auth: &str| PushSubscription {
+            endpoint: format!("https://push.example/{n}"),
+            p256dh: "key".into(),
+            auth: auth.into(),
+        };
+        for n in 0..MAX_PUSH_SUBSCRIPTIONS {
+            assert!(
+                history
+                    .save_push_subscription(&subscription(n, "a"))
+                    .await
+                    .unwrap()
+            );
+        }
+        // Full: a new one is refused, a known one can still be renewed.
+        assert!(
+            !history
+                .save_push_subscription(&subscription(999, "a"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            history
+                .save_push_subscription(&subscription(3, "renewed"))
+                .await
+                .unwrap()
+        );
+        let all = history.push_subscriptions().await.unwrap();
+        assert_eq!(all.len(), MAX_PUSH_SUBSCRIPTIONS as usize);
+        assert!(all.iter().any(|s| s.auth == "renewed"));
+        assert!(
+            history
+                .delete_push_subscription("https://push.example/3")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !history
+                .delete_push_subscription("https://push.example/3")
+                .await
+                .unwrap()
+        );
+        // Subscriptions are not history; retention leaves them alone.
+        history.purge_before(Timestamp(i64::MAX)).await.unwrap();
+        assert_eq!(
+            history.push_subscriptions().await.unwrap().len(),
+            MAX_PUSH_SUBSCRIPTIONS as usize - 1
+        );
     }
 }

@@ -6,10 +6,18 @@
 //! - `GET /entities/{id}/history?from=<ms>&to=<ms>&limit=<n>`
 //! - `GET /commands?limit=<n>` — the audit log, newest first
 //! - `GET /automations` — each rule and when it last fired
+//! - `GET /rooms` — entities grouped the way the dashboard shows them
+//! - `GET /notifications?limit=<n>` — newest first
+//! - `GET /push/key` — whether Web Push is on, and the key to subscribe with
 //! - `GET /ws` — a snapshot, then every change as it happens
-//! - `POST /entities/{id}/command` — the one route that changes anything.
+//! - `GET /` and a few static files — the dashboard
+//! - `POST /entities/{id}/command` — the one route that reaches a device.
 //!   It needs the bearer token and goes through the `CommandRouter`, which
 //!   refuses everything while the hub is read-only.
+//! - `POST` / `DELETE /push/subscriptions`, `POST /push/test` — need the
+//!   bearer token too, but touch no device and work while read-only.
+
+mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +33,8 @@ use axum::{Json, Router};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{Action, Command, CommandError, CommandRouter};
 use hub_core::entity::{Entity, EntityId, Timestamp};
+use hub_core::notify::{EndpointPolicy, Notifier, PushSubscription};
+use hub_core::rooms::Rooms;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::{Event, StateStore};
 use hub_history::{History, HistoryQuery};
@@ -45,14 +55,25 @@ pub struct AppState {
     pub history: History,
     pub commands: CommandRouter,
     pub automations: AutomationBoard,
+    pub rooms: Arc<Rooms>,
+    pub notifier: Notifier,
+    /// Set when Web Push is configured.
+    pub push: Option<PushInfo>,
     /// The bearer token that authorizes commands. Without one, no command
     /// is accepted.
     pub api_token: Option<Arc<str>>,
     pub shutdown: Shutdown,
 }
 
+#[derive(Clone, Debug)]
+pub struct PushInfo {
+    /// The VAPID public key browsers subscribe with.
+    pub public_key: Arc<str>,
+    pub policy: EndpointPolicy,
+}
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    web::routes(Router::new())
         .route("/health", get(health))
         .route("/entities", get(list_entities))
         .route("/entities/{id}", get(get_entity))
@@ -60,6 +81,14 @@ pub fn router(state: AppState) -> Router {
         .route("/entities/{id}/command", post(post_command))
         .route("/commands", get(list_commands))
         .route("/automations", get(list_automations))
+        .route("/rooms", get(list_rooms))
+        .route("/notifications", get(list_notifications))
+        .route("/push/key", get(push_key))
+        .route(
+            "/push/subscriptions",
+            post(push_subscribe).delete(push_unsubscribe),
+        )
+        .route("/push/test", post(push_test))
         .route("/ws", get(websocket))
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .with_state(state)
@@ -192,11 +221,26 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
-fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+/// What a request with a bearer token is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Command,
+    Notifications,
+}
+
+fn authorize(app: &AppState, headers: &HeaderMap, purpose: Purpose) -> Result<(), ApiError> {
     let Some(expected) = &app.api_token else {
-        // No token configured. The hub only starts that way when it is
-        // read-only, so say that rather than ask for a token that cannot exist.
-        return Err(CommandError::ReadOnly(hub_core::command::ReadOnly).into());
+        return Err(match purpose {
+            // No token configured. The hub only starts that way when it is
+            // read-only, so say that rather than ask for a token that
+            // cannot exist.
+            Purpose::Command => CommandError::ReadOnly(hub_core::command::ReadOnly).into(),
+            Purpose::Notifications => ApiError::Command(
+                StatusCode::FORBIDDEN,
+                "no_token",
+                "the hub has no API token; set CASITA_API_TOKEN to manage notifications".into(),
+            ),
+        });
     };
     let given = headers
         .get(AUTHORIZATION)
@@ -216,7 +260,7 @@ async fn post_command(
     headers: HeaderMap,
     body: Result<Json<Action>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    authorize(&app, &headers)?;
+    authorize(&app, &headers, Purpose::Command)?;
     let entity = parse_id(&id)?;
     let Json(action) =
         body.map_err(|err| ApiError::Command(err.status(), "invalid", err.body_text()))?;
@@ -247,6 +291,127 @@ async fn list_automations(State(app): State<AppState>) -> Json<Value> {
         "dry_run": app.commands.is_read_only(),
         "automations": app.automations.list(),
     }))
+}
+
+async fn list_rooms(State(app): State<AppState>) -> Json<Value> {
+    let entities = app.store.list();
+    let rooms = app.rooms.arrange(entities.iter().map(|e| e.as_ref()));
+    Json(json!({ "rooms": rooms }))
+}
+
+async fn list_notifications(
+    State(app): State<AppState>,
+    params: Result<Query<CommandsParams>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Query(params) = params.map_err(|err| ApiError::BadRequest(err.body_text()))?;
+    let notifications = app
+        .history
+        .notifications(params.limit)
+        .await
+        .map_err(|err| {
+            warn!("notifications query failed: {err}");
+            ApiError::Internal
+        })?;
+    Ok(Json(json!({ "notifications": notifications })))
+}
+
+async fn push_key(State(app): State<AppState>) -> Json<Value> {
+    Json(match &app.push {
+        Some(push) => json!({ "enabled": true, "public_key": push.public_key }),
+        None => json!({ "enabled": false }),
+    })
+}
+
+/// A subscription the way browsers serialize it.
+#[derive(Debug, Deserialize)]
+struct BrowserSubscription {
+    endpoint: String,
+    keys: BrowserKeys,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserKeys {
+    p256dh: String,
+    auth: String,
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::Command(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message.into())
+}
+
+async fn push_subscribe(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<BrowserSubscription>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    authorize(&app, &headers, Purpose::Notifications)?;
+    let Some(push) = &app.push else {
+        return Err(ApiError::Command(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push_disabled",
+            "Web Push is not set up on this hub".into(),
+        ));
+    };
+    let Json(body) = body.map_err(|err| invalid(err.body_text()))?;
+    let subscription = PushSubscription {
+        endpoint: body.endpoint,
+        p256dh: body.keys.p256dh,
+        auth: body.keys.auth,
+    };
+    subscription.validate(push.policy).map_err(invalid)?;
+    let saved = app
+        .history
+        .save_push_subscription(&subscription)
+        .await
+        .map_err(|err| {
+            warn!("storing push subscription failed: {err}");
+            ApiError::Internal
+        })?;
+    if !saved {
+        return Err(ApiError::Command(
+            StatusCode::CONFLICT,
+            "too_many",
+            "too many push subscriptions; remove one first".into(),
+        ));
+    }
+    Ok((StatusCode::CREATED, Json(json!({ "status": "subscribed" }))))
+}
+
+#[derive(Debug, Deserialize)]
+struct Unsubscribe {
+    endpoint: String,
+}
+
+async fn push_unsubscribe(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<Unsubscribe>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&app, &headers, Purpose::Notifications)?;
+    let Json(body) = body.map_err(|err| invalid(err.body_text()))?;
+    let removed = app
+        .history
+        .delete_push_subscription(&body.endpoint)
+        .await
+        .map_err(|err| {
+            warn!("removing push subscription failed: {err}");
+            ApiError::Internal
+        })?;
+    Ok(Json(
+        json!({ "status": "unsubscribed", "removed": removed }),
+    ))
+}
+
+/// Raises a notification, to check that it arrives.
+async fn push_test(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&app, &headers, Purpose::Notifications)?;
+    let sent = app
+        .notifier
+        .send("api", "casita", "Test notification from your hub.");
+    Ok(Json(json!({ "status": "sent", "notification": sent })))
 }
 
 async fn websocket(State(app): State<AppState>, upgrade: WebSocketUpgrade) -> Response {

@@ -6,16 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use hub_api::AppState;
+use hub_api::{AppState, PushInfo};
 use hub_automation::{Engine, SystemClock, parse_rules};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{CommandGate, CommandRouter};
-use hub_core::config::{Config, LogLevel};
+use hub_core::config::{Config, ENV_VAPID_PRIVATE_KEY, LogLevel};
+use hub_core::notify::Notifier;
 use hub_core::record::Recorder;
 use hub_core::shutdown::{self, Shutdown};
 use hub_core::store::StateStore;
 use hub_history::History;
 use hub_mqtt::MqttClient;
+use hub_notify::{Push, VapidKey};
 use hub_shelly::{ShellyAdapter, ShellyOptions};
 use hub_z2m::Z2mAdapter;
 use tokio::task::JoinSet;
@@ -31,6 +33,8 @@ Options:
   -c, --config <path>  Config file (default: $CASITA_CONFIG or ./casita.toml)
       --record <dir>   Append every raw device message to <dir>/<adapter>.jsonl
       --healthcheck    Ask the running hub's /health and exit 0 if it answers
+      --generate-vapid-key
+                       Print a new key for CASITA_VAPID_PRIVATE_KEY and exit
   -h, --help           Show this help
   -V, --version        Show version";
 
@@ -42,6 +46,7 @@ enum Cli {
     Healthcheck {
         config: PathBuf,
     },
+    GenerateVapidKey,
     Help,
     Version,
 }
@@ -54,6 +59,7 @@ fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>
         match arg.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
+            "--generate-vapid-key" => return Ok(Cli::GenerateVapidKey),
             "-c" | "--config" => {
                 let path = args.next().context("--config needs a path")?;
                 config = Some(path.into());
@@ -145,6 +151,16 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     let store = StateStore::default();
     let commands = CommandRouter::new(store.clone(), gate);
     let automations = AutomationBoard::default();
+    let notifier = Notifier::default();
+    let notifications = &config.notifications;
+    let push = match (&notifications.vapid_private_key, &notifications.contact) {
+        (Some(key), Some(contact)) => {
+            let key = VapidKey::from_base64url(key.expose())
+                .map_err(|err| anyhow::anyhow!("{ENV_VAPID_PRIVATE_KEY}: {err}"))?;
+            Some(Push::new(key, contact)?)
+        }
+        _ => None,
+    };
     let mut tasks: JoinSet<&'static str> = JoinSet::new();
 
     // History first: restore last known states, then record everything the
@@ -165,6 +181,31 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     let history_writer =
         history.spawn_writer(&store, Some(commands.audit()), retention, history_shutdown);
 
+    // Notifications are kept in the database and, with a VAPID key, pushed
+    // to the subscribed browsers.
+    match &push {
+        Some(_) => info!("web push is on"),
+        None => info!(
+            "web push is off ({ENV_VAPID_PRIVATE_KEY} not set); notifications only show in the dashboard"
+        ),
+    }
+    let push_info = push.as_ref().map(|push| PushInfo {
+        public_key: push.public_key().into(),
+        policy: push.policy(),
+    });
+    {
+        let task = hub_notify::spawn(
+            history.clone(),
+            notifier.subscribe(),
+            push,
+            shutdown.clone(),
+        );
+        tasks.spawn(async move {
+            let _ = task.await;
+            "notifications"
+        });
+    }
+
     // After the restore, so rules are checked against the entities the hub
     // already knows.
     if !rules.is_empty() {
@@ -180,6 +221,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             commands.clone(),
             Arc::new(clock),
             automations.clone(),
+            notifier.clone(),
         )?;
         let shutdown = shutdown.clone();
         tasks.spawn(async move {
@@ -198,6 +240,9 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         history: history.clone(),
         commands: commands.clone(),
         automations: automations.clone(),
+        rooms: Arc::new(config.rooms().map_err(anyhow::Error::msg)?),
+        notifier: notifier.clone(),
+        push: push_info,
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),
         shutdown: shutdown.clone(),
     };
@@ -346,6 +391,18 @@ async fn main() -> ExitCode {
         Cli::Version => {
             println!("casita {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
+        }
+        Cli::GenerateVapidKey => {
+            return match VapidKey::generate() {
+                Ok(key) => {
+                    println!("{key}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         Cli::Run { config, record } => (config, record),
         Cli::Healthcheck { .. } => unreachable!("handled above"),

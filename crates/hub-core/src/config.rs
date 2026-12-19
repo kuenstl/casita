@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::rooms::{DashboardConfig, RoomConfig, Rooms};
+
 pub const ENV_MQTT_PASSWORD: &str = "CASITA_MQTT_PASSWORD";
 pub const ENV_SHELLY_PASSWORD: &str = "CASITA_SHELLY_PASSWORD";
 pub const ENV_API_TOKEN: &str = "CASITA_API_TOKEN";
+pub const ENV_VAPID_PRIVATE_KEY: &str = "CASITA_VAPID_PRIVATE_KEY";
 /// Shorter tokens are refused; they would be guessable.
 pub const MIN_API_TOKEN_LEN: usize = 16;
 
@@ -69,6 +72,26 @@ pub struct Config {
     /// `[[automation]]` tables, interpreted by the automation engine.
     #[serde(default, rename = "automation")]
     pub automations: Vec<toml::Table>,
+    /// `[[room]]` tables: how the dashboard groups entities.
+    #[serde(default, rename = "room")]
+    pub rooms: Vec<RoomConfig>,
+    #[serde(default)]
+    pub dashboard: DashboardConfig,
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationsConfig {
+    /// `mailto:` address or `https://` URL where a push service can reach
+    /// whoever runs this hub. Sent along with every push message.
+    pub contact: Option<String>,
+    /// Filled from `CASITA_VAPID_PRIVATE_KEY`, never from the file: the
+    /// key that identifies this hub to the push services (32 bytes,
+    /// base64url). Web Push is on when it is set.
+    #[serde(skip)]
+    pub vapid_private_key: Option<Secret>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -239,8 +262,14 @@ impl Config {
         }
         config.shelly.password = secret(ENV_SHELLY_PASSWORD);
         config.api.token = secret(ENV_API_TOKEN);
+        config.notifications.vapid_private_key = secret(ENV_VAPID_PRIVATE_KEY);
         config.validate()?;
         Ok(config)
+    }
+
+    /// The room layout for the dashboard.
+    pub fn rooms(&self) -> Result<Rooms, String> {
+        Rooms::new(&self.rooms, &self.dashboard)
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -311,6 +340,30 @@ impl Config {
             .is_some_and(|tz| tz.trim().is_empty())
         {
             return invalid("timezone must not be empty".into());
+        }
+
+        self.rooms().map_err(ConfigError::Invalid)?;
+
+        let notifications = &self.notifications;
+        if let Some(contact) = &notifications.contact
+            && !(contact.starts_with("mailto:") && contact.contains('@')
+                || contact.starts_with("https://"))
+        {
+            return invalid(format!(
+                "notifications.contact {contact:?} must be a mailto: address or an https:// URL"
+            ));
+        }
+        if let Some(key) = &notifications.vapid_private_key {
+            if crate::notify::base64url::decode(key.expose()).is_none_or(|k| k.len() != 32) {
+                return invalid(format!(
+                    "{ENV_VAPID_PRIVATE_KEY} must be 32 bytes in base64url"
+                ));
+            }
+            if notifications.contact.is_none() {
+                return invalid(format!(
+                    "{ENV_VAPID_PRIVATE_KEY} is set but notifications.contact is missing"
+                ));
+            }
         }
 
         if self.history.retention_days == 0 {
@@ -474,5 +527,48 @@ mod tests {
         assert_eq!(config.timezone.as_deref(), Some("Europe/Vienna"));
         assert_eq!(config.automations.len(), 2);
         assert!(invalid_message("timezone = \" \"").contains("timezone"));
+    }
+
+    #[test]
+    fn rooms_are_validated() {
+        let config = parse(
+            "[dashboard]\nhidden = [\"*.linkquality\"]\n\
+             [[room]]\nname = \"Bath\"\nmembers = [\"z2m.0x01\"]",
+        )
+        .unwrap();
+        assert_eq!(config.rooms.len(), 1);
+        config.rooms().unwrap();
+        assert!(invalid_message("[[room]]\nname = \"\"").contains("room name"));
+        assert!(invalid_message("[[room]]\nname = \"A\"\nmembers = [\"x\"]").contains("neither"));
+    }
+
+    #[test]
+    fn push_needs_a_valid_key_and_a_contact() {
+        let key = |value: &'static str| {
+            move |name: &str| (name == ENV_VAPID_PRIVATE_KEY).then(|| value.to_string())
+        };
+        let good = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94";
+        let contact = "[notifications]\ncontact = \"mailto:me@example.com\"";
+        let config = Config::parse(contact, key(good)).unwrap();
+        assert!(config.notifications.vapid_private_key.is_some());
+        assert!(!format!("{config:?}").contains(good));
+        assert!(
+            parse(contact)
+                .unwrap()
+                .notifications
+                .vapid_private_key
+                .is_none()
+        );
+
+        let err = Config::parse("", key(good)).unwrap_err().to_string();
+        assert!(err.contains("notifications.contact"), "{err}");
+        let err = Config::parse(contact, key("tooshort"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("32 bytes"), "{err}");
+        assert!(invalid_message("[notifications]\ncontact = \"me\"").contains("mailto:"));
+        assert!(
+            invalid_message("[notifications]\nvapid_private_key = \"x\"").contains("unknown field")
+        );
     }
 }

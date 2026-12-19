@@ -186,3 +186,44 @@ Short notes on design choices, newest last.
     relay.
 56. **Shelly lights and light brightness are not commandable yet**; they
     were not asked for in Phase 2. The action type has room for them.
+57. **The dashboard is plain HTML, CSS and JavaScript inside the binary**
+    (`include_bytes!`), no build step, no framework, no external file. It
+    is served with a content security policy that allows only its own
+    origin and no inline code, and builds the page with DOM calls and
+    `textContent`, so a device name can never become markup.
+58. **The dashboard shows reported state only.** A tap sends the command
+    and the tile says "Waiting for the device" until the device's report
+    arrives over the WebSocket (same rule as decision 46).
+59. **Rooms are layout only**, defined in `casita.toml`, resolved on the
+    hub (`GET /rooms`). Naming an entity wins over naming its device.
+    Hidden entities are a `[dashboard]` setting. Entities stay addressable
+    by id everywhere else.
+60. **The API token lives in the browser's local storage.** Simple, and the
+    strict content security policy is the protection against it being
+    read by injected script. Reading stays open as before.
+61. **Web Push is implemented in `hub-notify` on RustCrypto primitives**
+    (`p256`, `hkdf`, `aes-gcm`, `sha2`) instead of the `web-push` crate:
+    about 300 lines, checked against the example in RFC 8291 and by a fake
+    push service that verifies the VAPID token and decrypts the message.
+62. **The VAPID private key comes from `CASITA_VAPID_PRIVATE_KEY`**, like
+    every other secret (user decision). It must never change; without it
+    push is off and notifications only show in the dashboard.
+63. **`reqwest` with rustls for the HTTPS requests to the push services.**
+    It is the largest dependency of the project. Its `rustls` feature
+    brings `aws-lc-rs` (C code, longer first build) and uses the system's
+    root certificates, which the distroless base image contains.
+64. **The hub sends push requests only to known push service hosts**, over
+    HTTPS, without following redirects. Checked when a subscription is
+    stored and again before every send. Otherwise the token would let
+    someone make the hub send requests to any address in the home network.
+    At most 50 subscriptions are kept.
+65. **Push endpoints are never logged**, only the push service's host: the
+    endpoint URL is what allows sending to a device.
+66. **Notifications are independent of `read_only`.** They touch no device.
+    Subscribing and the test button need the API token, so a read-only hub
+    needs `CASITA_API_TOKEN` for push; it stays read-only.
+67. **One task stores and sends notifications.** Stored first, then sent
+    without blocking the next one. Sends still in flight at shutdown are
+    dropped; the notification is in the database either way.
+68. **Dashboard checks in a browser are run by hand** (Playwright against
+    the simulator), not in CI, to keep CI free of Node.

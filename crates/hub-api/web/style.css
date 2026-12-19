@@ -1,0 +1,612 @@
+/* casita dashboard. The house is a plain wall; what is switched on is a
+   lit window. No external fonts or images: it must work with the internet
+   down. */
+
+:root {
+  color-scheme: light dark;
+  --wall: #edf0f2;
+  --surface: #ffffff;
+  --ink: #18242c;
+  --muted: #56646e;
+  --line: #d3dae0;
+  --lamp: #f5b921;
+  --lamp-ink: #2b2206;
+  --focus: #0b62a4;
+  --series: #1f6fb5;
+  --shade: rgba(24, 36, 44, 0.45);
+  --round: ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "Nunito", "Segoe UI Variable Display",
+    "Segoe UI", system-ui, sans-serif;
+  --plain: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --wall: #10171c;
+    --surface: #1a242b;
+    --ink: #e6ecef;
+    --muted: #9aa8b1;
+    --line: #2c3a43;
+    --focus: #7cc0f2;
+    --series: #6fb1e8;
+    --shade: rgba(0, 0, 0, 0.6);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--wall);
+  color: var(--ink);
+  font: 16px/1.45 var(--plain);
+  padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
+}
+
+[hidden] {
+  display: none !important;
+}
+
+h1,
+h2,
+.brand,
+.figure {
+  font-family: var(--round);
+}
+
+h1 {
+  font-size: 1.5rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin: 0 0 0.75rem;
+}
+
+h2 {
+  font-size: 1.1rem;
+  font-weight: 650;
+  margin: 2rem 0 0.5rem;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* ---------- frame ---------- */
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: calc(0.75rem + env(safe-area-inset-top)) 1rem 0.25rem;
+  max-width: 68rem;
+  margin: 0 auto;
+}
+
+.brand {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: inherit;
+  text-decoration: none;
+}
+
+.link {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.link::before {
+  content: "";
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--lamp);
+}
+
+.link.off::before {
+  background: none;
+  border: 2px solid var(--muted);
+}
+
+/* Phone: tabs at the thumb. Wider screens: in the header. */
+.tabs {
+  position: fixed;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.tabs a {
+  flex: 1;
+  text-align: center;
+  padding: 0.9rem 0.5rem;
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 600;
+  border-top: 3px solid transparent;
+  margin-top: -1px;
+}
+
+.tabs a[aria-current] {
+  color: var(--ink);
+  border-top-color: var(--lamp);
+}
+
+main {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+@media (min-width: 46rem) {
+  body {
+    padding-bottom: 2rem;
+  }
+
+  .top {
+    justify-content: flex-start;
+    gap: 2rem;
+    padding-top: 1.25rem;
+  }
+
+  .tabs {
+    position: static;
+    background: none;
+    border: 0;
+    gap: 0.5rem;
+    padding: 0;
+  }
+
+  .tabs a {
+    flex: none;
+    padding: 0.35rem 0.25rem;
+    margin: 0 0.5rem;
+    border-top: 0;
+    border-bottom: 3px solid transparent;
+  }
+
+  .tabs a[aria-current] {
+    border-bottom-color: var(--lamp);
+  }
+
+  .link {
+    margin-left: auto;
+  }
+}
+
+.notice {
+  margin: 0 0 1.25rem;
+  padding: 0.7rem 0.9rem;
+  border-left: 4px solid var(--lamp);
+  background: var(--surface);
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+.empty {
+  color: var(--muted);
+}
+
+.hint {
+  color: var(--muted);
+  max-width: 40rem;
+  margin: 0 0 0.75rem;
+}
+
+/* ---------- home: rooms and tiles ---------- */
+
+.room {
+  margin-bottom: 2.25rem;
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: 0.6rem;
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.35rem;
+  min-height: 6.25rem;
+  padding: 0.8rem 0.9rem;
+  margin: 0;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+}
+
+button.tile {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button.tile:active {
+  transform: scale(0.98);
+}
+
+.tile .name {
+  font-size: 0.875rem;
+  line-height: 1.25;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.tile .value {
+  margin-top: auto;
+}
+
+.tile .figure {
+  font-size: 1.6rem;
+  font-weight: 650;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.tile:not(.sensor) .figure {
+  font-size: 1.25rem;
+}
+
+.tile.blank .figure {
+  font-size: 1rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.tile .unit {
+  color: var(--muted);
+}
+
+.tile .status {
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+/* On: the window is lit. */
+.tile.lit {
+  background: var(--lamp);
+  border-color: var(--lamp);
+  color: var(--lamp-ink);
+}
+
+.tile.lit .name,
+.tile.lit .status,
+.tile.lit .unit {
+  color: var(--lamp-ink);
+}
+
+.tile.away {
+  background: none;
+  border-style: dashed;
+}
+
+.tile.away .figure {
+  color: var(--muted);
+}
+
+.tile.pending .figure {
+  animation: wait 1.2s ease-in-out infinite;
+}
+
+@keyframes wait {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.tile.cover {
+  grid-column: span 2;
+  grid-row: span 2;
+}
+
+.controls {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+}
+
+.controls button,
+.row button,
+.ranges button,
+dialog header button {
+  padding: 0.55rem 0.9rem;
+  min-height: 2.75rem;
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.controls button {
+  flex: 1;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+button.primary {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--wall);
+}
+
+.slider {
+  display: grid;
+  gap: 0.15rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.slider input {
+  width: 100%;
+  height: 2rem;
+  accent-color: var(--ink);
+}
+
+/* ---------- automations and lists ---------- */
+
+.rules,
+.notes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-width: 46rem;
+}
+
+.rules li,
+.notes li {
+  display: grid;
+  gap: 0.1rem;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.rules li span,
+.notes time {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.rules li.off strong {
+  color: var(--muted);
+}
+
+.notes {
+  margin-top: 1rem;
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+.log {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.log th,
+.log td {
+  text-align: left;
+  padding: 0.5rem 1rem 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.log th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* ---------- settings ---------- */
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.6rem;
+  max-width: 40rem;
+}
+
+.row .grow {
+  flex: 1 1 14rem;
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+input[type="password"] {
+  min-height: 2.75rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  color: var(--ink);
+  width: 100%;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1.5rem;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  margin: 0;
+}
+
+/* ---------- history chart ---------- */
+
+dialog {
+  width: min(44rem, calc(100vw - 1.5rem));
+  max-height: calc(100vh - 1.5rem);
+  padding: 1.1rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+}
+
+dialog::backdrop {
+  background: var(--shade);
+}
+
+dialog header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+}
+
+dialog h2 {
+  margin: 0;
+}
+
+.now {
+  margin: 0.1rem 0 0;
+  color: var(--muted);
+}
+
+.ranges {
+  display: flex;
+  gap: 0.4rem;
+  margin: 1rem 0 0.75rem;
+}
+
+.ranges button[aria-pressed="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--surface);
+}
+
+/* Room above the plot for the hover readout, so it never covers the line. */
+.plot {
+  position: relative;
+  min-height: 220px;
+  padding-top: 3rem;
+}
+
+.plot svg {
+  display: block;
+  touch-action: pan-y;
+}
+
+.plot .grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.plot .tick {
+  fill: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.plot .series {
+  fill: none;
+  stroke: var(--series);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.plot .end {
+  fill: var(--series);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.plot .cross {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+
+.tip {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  display: grid;
+  padding: 0.3rem 0.6rem;
+  background: var(--ink);
+  color: var(--wall);
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+details {
+  margin-top: 0.75rem;
+}
+
+summary {
+  cursor: pointer;
+  color: var(--muted);
+  padding: 0.4rem 0;
+}
+
+details .scroll {
+  max-height: 14rem;
+  overflow-y: auto;
+}
+
+/* ---------- toast ---------- */
+
+.toast {
+  position: fixed;
+  z-index: 10;
+  left: 50%;
+  bottom: calc(5.25rem + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 2rem);
+  padding: 0.7rem 1rem;
+  background: var(--ink);
+  color: var(--wall);
+  border-radius: 0.7rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile.pending .figure {
+    animation: none;
+    opacity: 0.5;
+  }
+
+  button.tile:active {
+    transform: none;
+  }
+}
