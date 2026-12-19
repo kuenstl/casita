@@ -1,11 +1,13 @@
 //! Maps a Shelly's components (`switch:0`, `cover:0`, ...) to hub entities.
 
+use hub_core::command::ActionKind;
 use hub_core::entity::{
     CoverMotion, DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue,
 };
 use serde_json::{Map, Value};
 
 use crate::ADAPTER;
+use crate::rpc::Target;
 
 /// What `Shelly.GetDeviceInfo` tells us about a device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +74,8 @@ pub enum Read {
 pub struct EntitySpec {
     pub info: EntityInfo,
     pub read: Read,
+    /// The component commands for this entity go to, if it takes any.
+    pub target: Option<Target>,
 }
 
 impl Read {
@@ -143,6 +147,36 @@ const METERS: [(&[&str], &str, &str, &str, &str); 5] = [
     ),
 ];
 
+/// Which commands the entity behind `read` takes. A cover can only be sent
+/// to a position once it is calibrated (`pos_control`).
+fn commandable(read: &Read, status: &Map<String, Value>) -> (Option<Target>, Vec<ActionKind>) {
+    let component = match read {
+        Read::Switch { component } | Read::Cover { component } => component,
+        _ => return (None, Vec::new()),
+    };
+    let Some(id) = component
+        .split_once(':')
+        .and_then(|(_, index)| index.parse().ok())
+    else {
+        return (None, Vec::new());
+    };
+    match read {
+        Read::Switch { .. } => (Some(Target::Switch { id }), ActionKind::SWITCH.to_vec()),
+        _ => {
+            let mut commands = vec![ActionKind::Open, ActionKind::Close, ActionKind::Stop];
+            let calibrated = status
+                .get(component)
+                .and_then(|cover| cover.get("pos_control"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if calibrated {
+                commands.push(ActionKind::SetPosition);
+            }
+            (Some(Target::Cover { id }), commands)
+        }
+    }
+}
+
 /// Builds the entity list from a device's config and full status. Only
 /// components and measurements actually present in the status are exposed.
 pub fn build_entities(
@@ -153,7 +187,8 @@ pub fn build_entities(
     let device = meta.device_info();
     let mut entities = Vec::new();
     let mut push =
-        |key: String, kind, name: String, class: Option<&str>, unit: Option<&str>, read| {
+        |key: String, kind, name: String, class: Option<&str>, unit: Option<&str>, read: Read| {
+            let (target, commands) = commandable(&read, status);
             let spec = EntitySpec {
                 info: EntityInfo {
                     id: EntityId::new(ADAPTER, &meta.id, &key),
@@ -162,8 +197,10 @@ pub fn build_entities(
                     device: device.clone(),
                     class: class.map(str::to_owned),
                     unit: unit.map(str::to_owned),
+                    commands,
                 },
                 read,
+                target,
             };
             // Never announce an entity whose value cannot be read.
             if spec.read.state(status).is_some() {

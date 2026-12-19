@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hub_core::backoff::Backoff;
+use hub_core::command::{CommandRequest, CommandRouter};
 use hub_core::entity::{EntityId, Timestamp};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
@@ -58,11 +59,25 @@ struct Shared {
     /// Device id to the task key currently serving it. Prevents a device
     /// that is both configured and discovered from being connected twice.
     claims: Mutex<HashMap<String, String>>,
+    /// Device part of the entity id to the session that takes its commands.
+    routes: Mutex<HashMap<String, mpsc::Sender<CommandRequest>>>,
+}
+
+impl Shared {
+    /// Hands a command to the session of its device. Without a session the
+    /// request is dropped, which the router reports as "unavailable".
+    fn route(&self, request: CommandRequest) {
+        let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = routes.get(request.command.entity.device()) {
+            let _ = session.try_send(request);
+        }
+    }
 }
 
 pub struct ShellyAdapter {
     shared: Arc<Shared>,
     static_devices: Vec<String>,
+    commands: Option<mpsc::Receiver<CommandRequest>>,
 }
 
 impl ShellyAdapter {
@@ -86,15 +101,25 @@ impl ShellyAdapter {
                 backoff: options.backoff,
                 auth_retry: options.auth_retry,
                 claims: Mutex::default(),
+                routes: Mutex::default(),
             }),
             static_devices: options.static_devices,
+            commands: None,
         }
+    }
+
+    /// Lets the adapter take commands for its entities from `router`. Not
+    /// calling this keeps the adapter strictly read-only.
+    pub fn with_commands(mut self, router: &CommandRouter) -> Self {
+        self.commands = Some(router.register(ADAPTER));
+        self
     }
 
     /// Runs until shutdown. `discovered` delivers devices found on the
     /// network; pass `None` to use only the configured ones.
-    pub async fn run(self, mut discovered: Option<mpsc::Receiver<Discovered>>) {
+    pub async fn run(mut self, mut discovered: Option<mpsc::Receiver<Discovered>>) {
         let shutdown = self.shared.ctx.shutdown.clone();
+        let mut commands = self.commands.take();
         let mut tasks = JoinSet::new();
         // Task key to the channel that tells the task its current address.
         let mut addresses: HashMap<String, watch::Sender<String>> = HashMap::new();
@@ -136,6 +161,15 @@ impl ShellyAdapter {
                     // Discovery ended; keep serving the devices we know.
                     None => discovered = None,
                 },
+                request = async {
+                    match commands.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match request {
+                    Some(request) => self.shared.route(request),
+                    None => commands = None,
+                },
             }
         }
         while tasks.join_next().await.is_some() {}
@@ -151,28 +185,44 @@ fn mark_unavailable(store: &StateStore, device_id: &str) {
     );
 }
 
+/// The device part of the entity ids built for a device.
+fn route_key(device_id: &str) -> String {
+    EntityId::new(ADAPTER, device_id, "_").device().to_owned()
+}
+
 /// Keeps one device connected: session, mark unavailable, back off, repeat.
 async fn device_task(shared: Arc<Shared>, key: String, mut address: watch::Receiver<String>) {
     let ctx = &shared.ctx;
     let mut backoff = shared.backoff.clone();
+    let (command_tx, mut commands) = mpsc::channel::<CommandRequest>(8);
     loop {
+        // Commands addressed to a session that has since ended are stale.
+        while commands.try_recv().is_ok() {}
         let target = address.borrow_and_update().clone();
         let started = Instant::now();
         let mut identified: Option<String> = None;
         let result = run_session(
             &target,
             ctx,
+            &mut commands,
             |meta| {
                 let mut claims = shared.claims.lock().unwrap_or_else(|e| e.into_inner());
                 let owner = claims.entry(meta.id.clone()).or_insert_with(|| key.clone());
                 *owner == key
             },
-            |meta| identified = Some(meta.id.clone()),
+            |meta| {
+                identified = Some(meta.id.clone());
+                let mut routes = shared.routes.lock().unwrap_or_else(|e| e.into_inner());
+                routes.insert(route_key(&meta.id), command_tx.clone());
+            },
         )
         .await;
 
         if let Some(device_id) = &identified {
             mark_unavailable(&ctx.store, device_id);
+            let mut routes = shared.routes.lock().unwrap_or_else(|e| e.into_inner());
+            routes.remove(&route_key(device_id));
+            drop(routes);
             let mut claims = shared.claims.lock().unwrap_or_else(|e| e.into_inner());
             if claims.get(device_id) == Some(&key) {
                 claims.remove(device_id);
