@@ -28,6 +28,12 @@ keepalive_secs = 30
 enabled = true
 base_topic = "zigbee2mqtt"
 
+# Somfy RTS shades through an ESPSomfy-RTS bridge (ESP32 + CC1101) that is
+# connected to the same MQTT broker. root_topic is the bridge's "root topic".
+[somfy]
+enabled = false
+root_topic = "somfy"
+
 [shelly]
 enabled = true
 mdns = true
