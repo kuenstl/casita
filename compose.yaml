@@ -43,6 +43,9 @@ services:
     environment:
       CASITA_MQTT_PASSWORD: ${CASITA_MQTT_PASSWORD:?run deploy/setup.sh first}
       CASITA_SHELLY_PASSWORD: ${CASITA_SHELLY_PASSWORD:-}
+      CASITA_API_TOKEN: ${CASITA_API_TOKEN:-}
+      # Local time for automations.
+      TZ: ${TZ:-Europe/Vienna}
     volumes:
       - ./deploy/casita.toml:/config/casita.toml:ro
       - casita-data:/data

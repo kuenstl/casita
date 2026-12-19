@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 hub-api.workspace = true
+hub-automation.workspace = true
 hub-core.workspace = true
 hub-history.workspace = true
 hub-mqtt.workspace = true

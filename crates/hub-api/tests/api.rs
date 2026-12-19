@@ -7,6 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use futures_util::StreamExt;
 use hub_api::{AppState, router, serve};
+use hub_core::automation::{AutomationBoard, AutomationStatus};
 use hub_core::command::{ActionKind, CommandGate, CommandRouter};
 use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
@@ -83,6 +84,7 @@ async fn app(name: &str) -> TestApp {
             history,
             commands: CommandRouter::new(store.clone(), CommandGate::new(true)),
             api_token: None,
+            automations: AutomationBoard::default(),
             store,
             shutdown,
         },
@@ -546,4 +548,24 @@ async fn audit_log_is_served() {
     assert_eq!(commands[1]["source"], "api");
     assert_eq!(commands[1]["entity"], "fake.dev.plug");
     assert_eq!(commands[1]["action"], "turn_on");
+}
+
+#[tokio::test]
+async fn automations_are_listed() {
+    let app = app("automations").await;
+    app.state.automations.set(vec![AutomationStatus {
+        name: "Fan on".into(),
+        enabled: true,
+        disabled_reason: None,
+        last_fired: Some(Timestamp(5000)),
+        fired: 3,
+    }]);
+    let (status, body) = get(&app, "/automations").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"dry_run": true, "automations": [
+            {"name": "Fan on", "enabled": true, "last_fired": 5000, "fired": 3}
+        ]})
+    );
 }

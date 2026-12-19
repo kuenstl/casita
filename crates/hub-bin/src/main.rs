@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hub_api::AppState;
+use hub_automation::{Engine, SystemClock, parse_rules};
+use hub_core::automation::AutomationBoard;
 use hub_core::command::{CommandGate, CommandRouter};
 use hub_core::config::{Config, LogLevel};
 use hub_core::record::Recorder;
@@ -137,8 +139,12 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     } else {
         warn!("read_only is off: the API and automations can switch devices");
     }
+    // Mistakes in the automations stop the start before anything runs.
+    let rules = parse_rules(&config.automations)?;
+    let clock = SystemClock::new(config.timezone.as_deref())?;
     let store = StateStore::default();
     let commands = CommandRouter::new(store.clone(), gate);
+    let automations = AutomationBoard::default();
     let mut tasks: JoinSet<&'static str> = JoinSet::new();
 
     // History first: restore last known states, then record everything the
@@ -159,6 +165,29 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     let history_writer =
         history.spawn_writer(&store, Some(commands.audit()), retention, history_shutdown);
 
+    // After the restore, so rules are checked against the entities the hub
+    // already knows.
+    if !rules.is_empty() {
+        info!(
+            rules = rules.len(),
+            timezone = clock.zone_name(),
+            dry_run = gate.is_read_only(),
+            "automations loaded"
+        );
+        let engine = Engine::new(
+            rules,
+            store.clone(),
+            commands.clone(),
+            Arc::new(clock),
+            automations.clone(),
+        )?;
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            engine.run(shutdown).await;
+            "automations"
+        });
+    }
+
     // Bind before starting adapters so a busy port fails the start at once.
     let listener = tokio::net::TcpListener::bind(config.api.listen)
         .await
@@ -168,6 +197,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         store: store.clone(),
         history: history.clone(),
         commands: commands.clone(),
+        automations: automations.clone(),
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),
         shutdown: shutdown.clone(),
     };

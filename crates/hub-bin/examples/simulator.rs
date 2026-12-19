@@ -5,8 +5,9 @@
 //! cargo run -p hub-bin --example simulator
 //! ```
 //!
-//! It prints a config to use with `casita`. Humidity drifts and the Shelly
-//! toggles every few seconds so there is something to watch.
+//! It prints a config to use with `casita`. Humidity rises and falls so
+//! there is something to watch, and every command the hub sends is printed.
+//! With `read_only = true` in the hub's config there must be none.
 
 use std::time::Duration;
 
@@ -47,42 +48,54 @@ async fn main() {
     )
     .await;
 
+    broker.publish("zigbee2mqtt/kitchen plug", r#"{"state":"OFF"}"#, true);
     println!(
         "# simulator running; use this as casita.toml:\n\
          read_only = true\n\
          [mqtt]\nhost = \"127.0.0.1\"\nport = {}\n\
          [z2m]\nenabled = true\n\
          [shelly]\nenabled = true\nmdns = false\n\
-         [[shelly.device]]\nhost = \"{}\"",
+         [[shelly.device]]\nhost = \"{}\"\n\
+         [[automation]]\nname = \"Fan on when humid\"\n\
+         trigger = {{ entity = \"z2m.0x00124b002f8a11d2.humidity\", above = 58, for = \"4s\" }}\n\
+         action = [{{ entity = \"shelly.shellyplus1pm-aabbccddeeff.switch_0\", do = \"turn_on\" }}]\n\
+         [[automation]]\nname = \"Fan off when dry\"\n\
+         trigger = {{ entity = \"z2m.0x00124b002f8a11d2.humidity\", below = 56 }}\n\
+         action = [{{ entity = \"shelly.shellyplus1pm-aabbccddeeff.switch_0\", do = \"turn_off\" }}]",
         broker.port(),
         shelly.address()
     );
 
     let mut tick = 0u32;
+    let (mut seen_publishes, mut seen_calls) = (0, 0);
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         tick += 1;
-        let humidity = 55.0 + f64::from(tick % 10) * 0.5;
+        // A slow wave between 55 % and 60 %.
+        let step = tick % 20;
+        let humidity = 55.0 + f64::from(step.min(20 - step)) * 0.5;
         let reading =
             json!({"battery": 100, "humidity": humidity, "temperature": 21.5, "linkquality": 180});
         broker.publish("zigbee2mqtt/bathroom", reading.to_string(), false);
-        let on = tick.is_multiple_of(2);
+        let on = shelly.status("switch:0", "output") == json!(true);
         let power = if on { 41.5 } else { 0.0 };
-        shelly.update_status(json!({"switch:0": {"id": 0, "output": on, "apower": power}}));
+        shelly.update_status(json!({"switch:0": {"id": 0, "apower": power}}));
+
         let published = broker.received();
-        if !published.is_empty() {
+        for (topic, payload) in &published[seen_publishes..] {
             eprintln!(
-                "WARNING: a client published {} message(s): {published:?}",
-                published.len()
+                "COMMAND via MQTT: {topic} {}",
+                String::from_utf8_lossy(payload)
             );
         }
-        let writes: Vec<_> = shelly
-            .calls()
-            .into_iter()
-            .filter(|c| !c.starts_with("Shelly.Get"))
-            .collect();
-        if !writes.is_empty() {
-            eprintln!("WARNING: the Shelly received non-read calls: {writes:?}");
+        seen_publishes = published.len();
+        let calls = shelly.calls();
+        for call in calls[seen_calls..]
+            .iter()
+            .filter(|call| !call.starts_with("Shelly.Get"))
+        {
+            eprintln!("COMMAND to Shelly: {call}");
         }
+        seen_calls = calls.len();
     }
 }

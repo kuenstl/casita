@@ -167,7 +167,19 @@ sensors, your Shelly models).
 
 # Phase 2 plan: commands and automations
 
-Status: **proposed, waiting for OK.** Nothing below is built yet.
+Status: **implemented** (approved 2026-12-19, `jiff` included). Checked with
+unit and integration tests and an end-to-end run against the simulator in
+both modes; not yet tried on real devices.
+
+Deviations from the plan as written below:
+
+- An automation action is checked against the entity's *kind* at startup,
+  not its command list (restored entities have none until their adapter is
+  back).
+- API status codes gained 503 `no_adapter`.
+- A request with a missing or wrong token is not written to the audit log.
+- A cover calibrated while the hub runs gets `set_position` only after a
+  hub restart.
 
 ## Scope as agreed
 

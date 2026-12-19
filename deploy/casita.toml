@@ -1,5 +1,6 @@
 # Config used by the casita container (see compose.yaml).
 read_only = true
+# The container gets its time zone from TZ in .env.
 
 [mqtt]
 host = "127.0.0.1"
@@ -22,3 +23,17 @@ retention_days = 30
 
 [api]
 listen = "0.0.0.0:8080"
+
+# Automations. While read_only = true they are only evaluated and logged
+# ("dry run"); nothing is sent. See the README for all options.
+#
+# [[automation]]
+# name = "Bathroom fan on"
+# trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", above = 70, for = "5m" }
+# action = [{ entity = "shelly.shelly1pmg4-aabbccddeeff.switch_0", do = "turn_on" }]
+#
+# [[automation]]
+# name = "Blinds down in the evening"
+# trigger = { at = "21:30", days = ["mon", "tue", "wed", "thu", "fri"] }
+# condition = [{ entity = "shelly.shelly2pmg4-aabbccddeeff.cover_0", state = "open" }]
+# action = [{ entity = "shelly.shelly2pmg4-aabbccddeeff.cover_0", do = "close" }]

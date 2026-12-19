@@ -5,6 +5,7 @@
 //! - `GET /entities/{id}`
 //! - `GET /entities/{id}/history?from=<ms>&to=<ms>&limit=<n>`
 //! - `GET /commands?limit=<n>` — the audit log, newest first
+//! - `GET /automations` — each rule and when it last fired
 //! - `GET /ws` — a snapshot, then every change as it happens
 //! - `POST /entities/{id}/command` — the one route that changes anything.
 //!   It needs the bearer token and goes through the `CommandRouter`, which
@@ -21,6 +22,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hub_core::automation::AutomationBoard;
 use hub_core::command::{Action, Command, CommandError, CommandRouter};
 use hub_core::entity::{Entity, EntityId, Timestamp};
 use hub_core::shutdown::Shutdown;
@@ -42,6 +44,7 @@ pub struct AppState {
     pub store: StateStore,
     pub history: History,
     pub commands: CommandRouter,
+    pub automations: AutomationBoard,
     /// The bearer token that authorizes commands. Without one, no command
     /// is accepted.
     pub api_token: Option<Arc<str>>,
@@ -56,6 +59,7 @@ pub fn router(state: AppState) -> Router {
         .route("/entities/{id}/history", get(get_history))
         .route("/entities/{id}/command", post(post_command))
         .route("/commands", get(list_commands))
+        .route("/automations", get(list_automations))
         .route("/ws", get(websocket))
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .with_state(state)
@@ -125,6 +129,7 @@ async fn health(State(app): State<AppState>) -> Json<Value> {
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "read_only": app.commands.is_read_only(),
+        "automations": app.automations.list().len(),
         "entities": entities.len(),
         "available": entities.iter().filter(|e| e.available).count(),
     }))
@@ -235,6 +240,13 @@ async fn list_commands(
         ApiError::Internal
     })?;
     Ok(Json(json!({ "commands": commands })))
+}
+
+async fn list_automations(State(app): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "dry_run": app.commands.is_read_only(),
+        "automations": app.automations.list(),
+    }))
 }
 
 async fn websocket(State(app): State<AppState>, upgrade: WebSocketUpgrade) -> Response {

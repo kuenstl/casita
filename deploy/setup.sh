@@ -20,6 +20,9 @@ Z2M_MQTT_PASSWORD=$(random)
 HA_MQTT_PASSWORD=$(random)
 # Only if your Shelly devices have a password set.
 CASITA_SHELLY_PASSWORD=
+# Bearer token for commands sent through casita's API. Only needed (and
+# then required) once read_only = false in deploy/casita.toml.
+CASITA_API_TOKEN=$(random)
 ENV
     echo "wrote .env (set ZIGBEE_DEVICE in it)"
 fi

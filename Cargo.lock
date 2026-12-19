@@ -581,6 +581,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hub-api",
+ "hub-automation",
  "hub-core",
  "hub-history",
  "hub-mqtt",

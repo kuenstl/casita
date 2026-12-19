@@ -16,6 +16,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+serde.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]

@@ -139,3 +139,47 @@ Short notes on design choices, newest last.
     reading as if it were current would be wrong.
 44. **CI uses only GitHub's own actions.** The runner's preinstalled rustup
     installs the toolchain; no third-party action has access to the repo.
+45. **Commands go through one router.** `CommandRouter` checks the entity
+    (known, available, accepts the action), then asks the gate, then hands
+    command and `WriteToken` to the adapter. Read-only fails at the gate,
+    before any adapter code runs. In addition a read-only hub never gives
+    the adapters a command channel at all.
+46. **No optimistic state.** A command's success means "the device accepted
+    it". The store changes only when the device reports the new state, so
+    the hub can never show something that did not happen.
+47. **Shelly write calls cannot be built without a token.** `rpc::Call` has
+    private fields; reads come from the `Method` enum, writes only from
+    `Call::write(&WriteToken, ...)`. The fixed list is `Switch.Set`,
+    `Switch.Toggle`, `Cover.Open/Close/Stop/GoToPosition`.
+48. **Zigbee commands follow the expose's `access` bit**, and "accepted"
+    means handed to the broker (QoS 1), because Zigbee2MQTT gives no
+    per-command answer on the set topic. Untested on real actuators: the
+    house has only sensors so far.
+49. **Commands need a bearer token, reads do not** (`CASITA_API_TOKEN`, at
+    least 16 characters, compared in constant time). A hub with
+    `read_only = false` and no token refuses to start.
+50. **Every command attempt is audited**: log line plus a row in the
+    `commands` table, including refusals and dry runs. One exception: a
+    request rejected for its token never reaches the router and is not
+    recorded.
+51. **Automations are plain tables in `casita.toml`**, parsed by
+    `hub-automation`; `hub-core` only carries them through. Mistakes stop
+    the start and name the rule. Entities not seen yet only warn. An action
+    is checked against the entity's kind, not its current command list,
+    because entities restored from history have no command list until
+    their adapter is back.
+52. **State triggers fire on the edge**, never for a state that was already
+    true at startup, and `for` starts over after the entity was unavailable.
+    Better a late fan than a relay switched on stale data.
+53. **Time triggers use the wall clock in a named zone (`jiff`).** The
+    engine wakes at least every 30 s to notice clock changes; an occurrence
+    found more than 5 minutes late is skipped. Skipped local times run an
+    hour later, repeated ones once.
+54. **Dry run while read-only.** The engine does everything except send,
+    and records `dry_run` in the audit log, so rules can be checked next to
+    Home Assistant.
+55. **Loop guard: more than 20 firings a minute disables a rule** until
+    restart. A feedback loop between two rules would otherwise wear out a
+    relay.
+56. **Shelly lights and light brightness are not commandable yet**; they
+    were not asked for in Phase 2. The action type has room for them.
