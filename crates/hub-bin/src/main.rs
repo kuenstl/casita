@@ -11,6 +11,7 @@ use hub_core::config::{Config, LogLevel};
 use hub_core::record::Recorder;
 use hub_core::shutdown::{self, Shutdown};
 use hub_core::store::StateStore;
+use hub_history::History;
 use hub_mqtt::MqttClient;
 use hub_shelly::{ShellyAdapter, ShellyOptions};
 use hub_z2m::Z2mAdapter;
@@ -106,6 +107,23 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     let store = StateStore::default();
     let mut tasks: JoinSet<&'static str> = JoinSet::new();
 
+    // History first: restore last known states, then record everything the
+    // adapters do from their very first update.
+    let history = History::open(&config.history.path)
+        .await
+        .with_context(|| format!("open history database {}", config.history.path.display()))?;
+    let restored = history.restore_into(&store).await?;
+    info!(
+        path = %config.history.path.display(),
+        restored,
+        retention_days = config.history.retention_days,
+        "history ready"
+    );
+    // The writer stops last so it also records the adapters shutting down.
+    let (stop_history, history_shutdown) = shutdown::channel();
+    let retention = Duration::from_secs(u64::from(config.history.retention_days) * 86_400);
+    let history_writer = history.spawn_writer(&store, retention, history_shutdown);
+
     let mqtt = config.mqtt.as_ref().map(|mqtt| {
         let (client, task) = MqttClient::spawn(mqtt.into(), shutdown.clone());
         tasks.spawn(async move {
@@ -171,22 +189,38 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     // Every task runs until shutdown; one ending early is a bug worth a
     // restart by the service manager rather than a half-working hub.
     let early_exit = tokio::select! {
+        biased;
         _ = shutdown.requested() => None,
         Some(ended) = tasks.join_next(), if !tasks.is_empty() => Some(ended),
     };
-    if let Some(ended) = early_exit {
-        tasks.shutdown().await;
-        match ended {
-            Ok(name) => bail!("{name} task stopped unexpectedly"),
-            Err(err) => bail!("a task failed: {err}"),
+    // A task that ended because shutdown had just been requested is fine.
+    let early_exit = early_exit.filter(|_| !shutdown.is_requested());
+    let failure = match early_exit {
+        Some(ended) => {
+            tasks.shutdown().await;
+            Some(match ended {
+                Ok(name) => anyhow::anyhow!("{name} task stopped unexpectedly"),
+                Err(err) => anyhow::anyhow!("a task failed: {err}"),
+            })
         }
-    }
+        None => {
+            let drain = async { while tasks.join_next().await.is_some() {} };
+            if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
+                warn!("some tasks did not stop within {SHUTDOWN_GRACE:?}");
+            }
+            None
+        }
+    };
 
-    let drain = async { while tasks.join_next().await.is_some() {} };
-    if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
-        warn!("some tasks did not stop within {SHUTDOWN_GRACE:?}");
+    stop_history.trigger();
+    if tokio::time::timeout(SHUTDOWN_GRACE, history_writer)
+        .await
+        .is_err()
+    {
+        warn!("history writer did not stop within {SHUTDOWN_GRACE:?}");
     }
-    Ok(())
+    history.close().await;
+    failure.map_or(Ok(()), Err)
 }
 
 #[tokio::main]

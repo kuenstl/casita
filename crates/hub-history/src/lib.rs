@@ -1,0 +1,612 @@
+//! SQLite history of state changes, plus the last known state of every
+//! entity so the hub has something to show right after a restart.
+
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use hub_core::entity::{Entity, EntityId, EntityInfo, EntityState, Timestamp};
+use hub_core::shutdown::Shutdown;
+use hub_core::store::{Change, Event, StateStore};
+use serde::Serialize;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn};
+
+/// Rows are written at most this long after the change happened.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_BATCH: usize = 500;
+const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+pub const DEFAULT_LIMIT: u32 = 1000;
+pub const MAX_LIMIT: u32 = 10_000;
+
+const SCHEMA: &[&str] = &[
+    // Latest info and state per entity; what the hub restores from.
+    "CREATE TABLE IF NOT EXISTS entities (
+        id           TEXT PRIMARY KEY,
+        info         TEXT NOT NULL,
+        state        TEXT,
+        last_changed INTEGER,
+        last_seen    INTEGER
+    ) WITHOUT ROWID",
+    // One row per change of state or availability.
+    "CREATE TABLE IF NOT EXISTS history (
+        entity_id TEXT    NOT NULL,
+        ts        INTEGER NOT NULL,
+        state     TEXT,
+        available INTEGER NOT NULL,
+        PRIMARY KEY (entity_id, ts)
+    ) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS history_ts ON history (ts)",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum HistoryError {
+    #[error("history database: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+/// One point in an entity's history.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryPoint {
+    pub ts: Timestamp,
+    pub state: Option<EntityState>,
+    pub available: bool,
+}
+
+/// Selects part of an entity's history. Bounds are inclusive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryQuery {
+    pub from: Option<Timestamp>,
+    pub to: Option<Timestamp>,
+    /// Maximum number of points; the most recent ones win. Defaults to
+    /// [`DEFAULT_LIMIT`] and is capped at [`MAX_LIMIT`].
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct History {
+    pool: SqlitePool,
+}
+
+fn to_json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned())
+}
+
+impl History {
+    /// Opens (creating if needed) the database in WAL mode.
+    pub async fn open(path: &Path) -> Result<Self, HistoryError> {
+        let options = SqliteConnectOptions::from_str("sqlite:")?
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            // Safe with WAL: a power cut can lose the last moments but
+            // never corrupts the file.
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await?;
+        for statement in SCHEMA {
+            sqlx::query(*statement).execute(&pool).await?;
+        }
+        Ok(Self { pool })
+    }
+
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Loads every known entity into the store with its last state. They
+    /// stay unavailable until an adapter confirms them. Returns the count.
+    pub async fn restore_into(&self, store: &StateStore) -> Result<usize, HistoryError> {
+        let rows = sqlx::query("SELECT id, info, state, last_changed, last_seen FROM entities")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut restored = 0;
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let info: String = row.try_get("info")?;
+            let Ok(info) = serde_json::from_str::<EntityInfo>(&info) else {
+                warn!(entity = %id, "skipping unreadable entity in history database");
+                continue;
+            };
+            let state: Option<String> = row.try_get("state")?;
+            store.restore(Entity {
+                info,
+                state: state.and_then(|s| serde_json::from_str(&s).ok()),
+                available: false,
+                last_changed: row
+                    .try_get::<Option<i64>, _>("last_changed")?
+                    .map(Timestamp),
+                last_seen: row.try_get::<Option<i64>, _>("last_seen")?.map(Timestamp),
+            });
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
+    /// History of one entity, oldest first.
+    pub async fn query(
+        &self,
+        id: &EntityId,
+        query: HistoryQuery,
+    ) -> Result<Vec<HistoryPoint>, HistoryError> {
+        let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+        let rows = sqlx::query(
+            "SELECT ts, state, available FROM history
+             WHERE entity_id = ? AND ts >= ? AND ts <= ?
+             ORDER BY ts DESC LIMIT ?",
+        )
+        .bind(id.as_str())
+        .bind(query.from.map_or(i64::MIN, Timestamp::millis))
+        .bind(query.to.map_or(i64::MAX, Timestamp::millis))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut points = Vec::with_capacity(rows.len());
+        for row in rows.into_iter().rev() {
+            let state: Option<String> = row.try_get("state")?;
+            points.push(HistoryPoint {
+                ts: Timestamp(row.try_get("ts")?),
+                state: state.and_then(|s| serde_json::from_str(&s).ok()),
+                available: row.try_get::<i64, _>("available")? != 0,
+            });
+        }
+        Ok(points)
+    }
+
+    /// Deletes history older than `cutoff`. Returns the number of rows.
+    pub async fn purge_before(&self, cutoff: Timestamp) -> Result<u64, HistoryError> {
+        let done = sqlx::query("DELETE FROM history WHERE ts < ?")
+            .bind(cutoff.millis())
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Writes a batch of events in one transaction.
+    pub async fn write(&self, events: &[Event]) -> Result<(), HistoryError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for event in events {
+            match event {
+                Event::Removed { id } => {
+                    // Its history stays until retention removes it.
+                    sqlx::query("DELETE FROM entities WHERE id = ?")
+                        .bind(id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                Event::Changed { change, entity } => {
+                    let state = entity.state.as_ref().map(to_json);
+                    sqlx::query(
+                        "INSERT INTO entities (id, info, state, last_changed, last_seen)
+                         VALUES (?, ?, ?, ?, ?)
+                         ON CONFLICT (id) DO UPDATE SET info = excluded.info,
+                            state = excluded.state, last_changed = excluded.last_changed,
+                            last_seen = excluded.last_seen",
+                    )
+                    .bind(entity.info.id.as_str())
+                    .bind(to_json(&entity.info))
+                    .bind(&state)
+                    .bind(entity.last_changed.map(Timestamp::millis))
+                    .bind(entity.last_seen.map(Timestamp::millis))
+                    .execute(&mut *tx)
+                    .await?;
+
+                    let (Change::State | Change::Availability, Some(at)) =
+                        (change, entity.last_changed)
+                    else {
+                        continue;
+                    };
+                    // Two changes in the same millisecond: the later wins.
+                    sqlx::query(
+                        "INSERT OR REPLACE INTO history (entity_id, ts, state, available)
+                         VALUES (?, ?, ?, ?)",
+                    )
+                    .bind(entity.info.id.as_str())
+                    .bind(at.millis())
+                    .bind(&state)
+                    .bind(entity.available)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Starts the task that records every change on the store's bus and
+    /// enforces retention. The subscription is taken before this returns,
+    /// so nothing that happens afterwards is missed. On shutdown it writes
+    /// what is still queued, then stops.
+    pub fn spawn_writer(
+        &self,
+        store: &StateStore,
+        retention: Duration,
+        shutdown: Shutdown,
+    ) -> JoinHandle<()> {
+        let history = self.clone();
+        let store = store.clone();
+        let mut events = store.subscribe();
+        tokio::spawn(async move {
+            let mut batch: Vec<Event> = Vec::new();
+            let mut flush = tokio::time::interval(FLUSH_INTERVAL);
+            let mut purge = tokio::time::interval(PURGE_INTERVAL);
+            loop {
+                let mut stop = false;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.requested() => {
+                        while let Ok(event) = events.try_recv() {
+                            batch.push(event);
+                        }
+                        stop = true;
+                    }
+                    event = events.recv() => match event {
+                        Ok(event) => {
+                            batch.push(event);
+                            if batch.len() < MAX_BATCH {
+                                continue;
+                            }
+                        }
+                        Err(RecvError::Lagged(missed)) => {
+                            // Fall back to what the store holds now; the
+                            // intermediate changes are lost.
+                            warn!(missed, "history writer fell behind");
+                            batch.extend(store.list().into_iter().map(|entity| Event::Changed {
+                                change: Change::State,
+                                entity,
+                            }));
+                        }
+                        Err(RecvError::Closed) => stop = true,
+                    },
+                    _ = flush.tick() => {}
+                    _ = purge.tick() => {
+                        let cutoff = Timestamp(
+                            Timestamp::now().millis() - retention.as_millis() as i64,
+                        );
+                        match history.purge_before(cutoff).await {
+                            Ok(0) => {}
+                            Ok(rows) => info!(rows, "history: purged old rows"),
+                            Err(err) => error!("history: purge failed: {err}"),
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    match history.write(&batch).await {
+                        Ok(()) => debug!(events = batch.len(), "history: written"),
+                        // Dropping the batch beats growing without bound
+                        // while the disk is full or the file is locked.
+                        Err(err) => error!(lost = batch.len(), "history: write failed: {err}"),
+                    }
+                    batch.clear();
+                }
+                if stop {
+                    break;
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub_core::entity::{DeviceInfo, EntityKind, SensorValue};
+    use hub_core::shutdown;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!(
+                "casita-history-{}-{}.db",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            );
+            Self(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    fn info(key: &str) -> EntityInfo {
+        EntityInfo {
+            id: EntityId::new("test", "dev", key),
+            kind: EntityKind::Sensor,
+            name: format!("Test {key}"),
+            device: DeviceInfo {
+                name: "Dev".into(),
+                manufacturer: None,
+                model: Some("M1".into()),
+            },
+            class: Some("humidity".into()),
+            unit: Some("%".into()),
+        }
+    }
+
+    fn number(value: f64) -> EntityState {
+        EntityState::Sensor {
+            value: SensorValue::Number(value),
+        }
+    }
+
+    /// Applies changes to a store and returns the events they produced.
+    fn record(store: &StateStore, changes: impl FnOnce(&StateStore)) -> Vec<Event> {
+        let mut rx = store.subscribe();
+        changes(store);
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn values(points: &[HistoryPoint]) -> Vec<(i64, Option<f64>, bool)> {
+        points
+            .iter()
+            .map(|p| {
+                let value = match &p.state {
+                    Some(EntityState::Sensor {
+                        value: SensorValue::Number(n),
+                    }) => Some(*n),
+                    _ => None,
+                };
+                (p.ts.millis(), value, p.available)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn records_state_and_availability_changes() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let store = StateStore::default();
+        let humidity = info("humidity");
+        let events = record(&store, |store| {
+            store.upsert(humidity.clone());
+            store
+                .set_state(&humidity.id, number(50.0), Timestamp(100))
+                .unwrap();
+            store
+                .set_state(&humidity.id, number(50.0), Timestamp(150))
+                .unwrap();
+            store
+                .set_state(&humidity.id, number(52.5), Timestamp(200))
+                .unwrap();
+            store
+                .set_available(&humidity.id, false, Timestamp(300))
+                .unwrap();
+        });
+        history.write(&events).await.unwrap();
+
+        let points = history
+            .query(&humidity.id, HistoryQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            values(&points),
+            [
+                (100, Some(50.0), true),
+                (200, Some(52.5), true),
+                (300, Some(52.5), false)
+            ],
+            "the unchanged report at t=150 must not create a row"
+        );
+        let other = EntityId::new("test", "dev", "other");
+        assert!(
+            history
+                .query(&other, HistoryQuery::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn query_range_and_limit() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let store = StateStore::default();
+        let humidity = info("humidity");
+        let events = record(&store, |store| {
+            store.upsert(humidity.clone());
+            for i in 1..=10 {
+                store
+                    .set_state(
+                        &humidity.id,
+                        number(f64::from(i)),
+                        Timestamp(i64::from(i) * 100),
+                    )
+                    .unwrap();
+            }
+        });
+        history.write(&events).await.unwrap();
+        let query = |from: Option<i64>, to: Option<i64>, limit: Option<u32>| {
+            let history = history.clone();
+            let id = humidity.id.clone();
+            async move {
+                let query = HistoryQuery {
+                    from: from.map(Timestamp),
+                    to: to.map(Timestamp),
+                    limit,
+                };
+                let points = history.query(&id, query).await.unwrap();
+                points.iter().map(|p| p.ts.millis()).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(query(Some(300), Some(500), None).await, [300, 400, 500]);
+        assert_eq!(query(Some(900), None, None).await, [900, 1000]);
+        assert_eq!(query(None, Some(200), None).await, [100, 200]);
+        assert_eq!(
+            query(None, None, Some(3)).await,
+            [800, 900, 1000],
+            "limit keeps the newest"
+        );
+        assert_eq!(
+            query(None, None, Some(0)).await,
+            [1000],
+            "limit is at least 1"
+        );
+        assert_eq!(query(Some(5000), None, None).await, Vec::<i64>::new());
+    }
+
+    #[tokio::test]
+    async fn retention_purges_only_old_rows() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let store = StateStore::default();
+        let humidity = info("humidity");
+        let events = record(&store, |store| {
+            store.upsert(humidity.clone());
+            for ts in [100, 200, 300] {
+                store
+                    .set_state(&humidity.id, number(ts as f64), Timestamp(ts))
+                    .unwrap();
+            }
+        });
+        history.write(&events).await.unwrap();
+
+        assert_eq!(history.purge_before(Timestamp(250)).await.unwrap(), 2);
+        let points = history
+            .query(&humidity.id, HistoryQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(values(&points), [(300, Some(300.0), true)]);
+        assert_eq!(history.purge_before(Timestamp(250)).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn last_state_survives_a_restart_even_after_purge() {
+        let db = TempDb::new();
+        let humidity = info("humidity");
+        let gone = info("gone");
+        {
+            let history = History::open(&db.0).await.unwrap();
+            let store = StateStore::default();
+            let events = record(&store, |store| {
+                store.upsert(humidity.clone());
+                store.upsert(gone.clone());
+                store
+                    .set_state(&humidity.id, number(61.0), Timestamp(100))
+                    .unwrap();
+                store
+                    .set_state(&humidity.id, number(61.0), Timestamp(180))
+                    .unwrap();
+                store.remove(&gone.id);
+            });
+            history.write(&events).await.unwrap();
+            // An unchanged report is not an event; last_seen in the
+            // database is from the last change that was.
+            history.purge_before(Timestamp(i64::MAX)).await.unwrap();
+            history.close().await;
+        }
+
+        let history = History::open(&db.0).await.unwrap();
+        let store = StateStore::default();
+        assert_eq!(history.restore_into(&store).await.unwrap(), 1);
+        let entity = store.get(&humidity.id).unwrap();
+        assert_eq!(entity.info, humidity);
+        assert_eq!(entity.state, Some(number(61.0)));
+        assert!(
+            !entity.available,
+            "restored entities wait for their adapter"
+        );
+        assert_eq!(entity.last_changed, Some(Timestamp(100)));
+        assert!(store.get(&gone.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn writer_task_records_live_changes_and_flushes_on_shutdown() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let store = StateStore::default();
+        let (trigger, shutdown) = shutdown::channel();
+        let writer = history.spawn_writer(&store, Duration::from_secs(86_400), shutdown);
+
+        let humidity = info("humidity");
+        store.upsert(humidity.clone());
+        store
+            .set_state(&humidity.id, number(40.0), Timestamp::now())
+            .unwrap();
+
+        // Shut down immediately: the queued change must still be written.
+        trigger.trigger();
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        let points = history
+            .query(&humidity.id, HistoryQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].state, Some(number(40.0)));
+    }
+
+    #[tokio::test]
+    async fn writer_purges_rows_older_than_retention() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let store = StateStore::default();
+        let humidity = info("humidity");
+        let now = Timestamp::now().millis();
+        let events = record(&store, |store| {
+            store.upsert(humidity.clone());
+            store
+                .set_state(&humidity.id, number(1.0), Timestamp(now - 3 * 86_400_000))
+                .unwrap();
+            store
+                .set_state(&humidity.id, number(2.0), Timestamp(now - 3_600_000))
+                .unwrap();
+        });
+        history.write(&events).await.unwrap();
+
+        let (trigger, shutdown) = shutdown::channel();
+        // The purge runs once right at start, then hourly.
+        let writer = history.spawn_writer(&store, Duration::from_secs(86_400), shutdown);
+        let purged = async {
+            loop {
+                let points = history
+                    .query(&humidity.id, HistoryQuery::default())
+                    .await
+                    .unwrap();
+                if points.len() == 1 {
+                    return points;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let points = tokio::time::timeout(Duration::from_secs(5), purged)
+            .await
+            .unwrap();
+        assert_eq!(points[0].state, Some(number(2.0)));
+        trigger.trigger();
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn database_uses_wal() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let mode: String = sqlx::query("PRAGMA journal_mode")
+            .fetch_one(&history.pool)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(mode, "wal");
+    }
+}
