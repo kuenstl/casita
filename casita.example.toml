@@ -1,0 +1,35 @@
+# casita configuration. Copy to casita.toml and adjust.
+# Secrets never go in this file. They come from environment variables:
+#   CASITA_MQTT_PASSWORD    password for [mqtt].username
+#   CASITA_SHELLY_PASSWORD  password of your Shelly devices (user is always "admin")
+
+# While true, the hub cannot send any command to any device.
+read_only = true
+
+[log]
+level = "info" # trace, debug, info, warn, error
+
+[mqtt]
+host = "127.0.0.1"
+port = 1883
+username = "casita"
+client_id = "casita"
+keepalive_secs = 30
+
+[z2m]
+enabled = true
+base_topic = "zigbee2mqtt"
+
+[shelly]
+enabled = true
+mdns = true
+# Devices that mDNS does not find can be listed explicitly:
+# [[shelly.device]]
+# host = "192.168.1.50"
+
+[history]
+path = "casita.db"
+retention_days = 30
+
+[api]
+listen = "0.0.0.0:8080"

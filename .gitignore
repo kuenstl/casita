@@ -1,0 +1,6 @@
+/target
+/casita.toml
+.env
+*.db
+*.db-shm
+*.db-wal

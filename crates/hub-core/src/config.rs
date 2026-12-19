@@ -1,0 +1,405 @@
+//! Configuration: one TOML file, secrets from environment variables.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+pub const ENV_MQTT_PASSWORD: &str = "CASITA_MQTT_PASSWORD";
+pub const ENV_SHELLY_PASSWORD: &str = "CASITA_SHELLY_PASSWORD";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+/// A secret value that never shows up in logs or debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// While true, no command can reach a device. Defaults to true so that
+    /// leaving it out can never make the hub more dangerous.
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub log: LogConfig,
+    pub mqtt: Option<MqttConfig>,
+    #[serde(default)]
+    pub z2m: Z2mConfig,
+    #[serde(default)]
+    pub shelly: ShellyConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
+    #[serde(default)]
+    pub api: ApiConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogConfig {
+    #[serde(default)]
+    pub level: LogLevel,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MqttConfig {
+    pub host: String,
+    #[serde(default = "default_mqtt_port")]
+    pub port: u16,
+    pub username: Option<String>,
+    /// Filled from `CASITA_MQTT_PASSWORD`, never from the file.
+    #[serde(skip)]
+    pub password: Option<Secret>,
+    #[serde(default = "default_client_id")]
+    pub client_id: String,
+    #[serde(default = "default_keepalive")]
+    pub keepalive_secs: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Z2mConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_base_topic")]
+    pub base_topic: String,
+}
+
+impl Default for Z2mConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_topic: default_base_topic(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Discover devices via mDNS (`_shelly._tcp`).
+    #[serde(default = "default_true")]
+    pub mdns: bool,
+    /// Devices to connect to regardless of discovery.
+    #[serde(default, rename = "device")]
+    pub devices: Vec<ShellyDeviceConfig>,
+    /// Filled from `CASITA_SHELLY_PASSWORD`, never from the file.
+    #[serde(skip)]
+    pub password: Option<Secret>,
+}
+
+impl Default for ShellyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mdns: true,
+            devices: Vec::new(),
+            password: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellyDeviceConfig {
+    /// IP address or hostname, optionally with `:port`.
+    pub host: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryConfig {
+    #[serde(default = "default_history_path")]
+    pub path: PathBuf,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            path: default_history_path(),
+            retention_days: default_retention_days(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiConfig {
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_mqtt_port() -> u16 {
+    1883
+}
+fn default_client_id() -> String {
+    "casita".into()
+}
+fn default_keepalive() -> u16 {
+    30
+}
+fn default_base_topic() -> String {
+    "zigbee2mqtt".into()
+}
+fn default_history_path() -> PathBuf {
+    "casita.db".into()
+}
+fn default_retention_days() -> u32 {
+    30
+}
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 8080))
+}
+
+impl Config {
+    /// Loads the file and takes secrets from the process environment.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::parse(&text, |name| std::env::var(name).ok())
+    }
+
+    /// Parses config text; `env` looks up secrets (injected for tests).
+    pub fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let mut config: Config = toml::from_str(text)?;
+        let secret = |name: &str| env(name).filter(|v| !v.is_empty()).map(Secret::new);
+        if let Some(mqtt) = &mut config.mqtt {
+            mqtt.password = secret(ENV_MQTT_PASSWORD);
+        }
+        config.shelly.password = secret(ENV_SHELLY_PASSWORD);
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+
+        if let Some(mqtt) = &self.mqtt {
+            if mqtt.host.trim().is_empty() {
+                return invalid("mqtt.host must not be empty".into());
+            }
+            if mqtt.port == 0 {
+                return invalid("mqtt.port must not be 0".into());
+            }
+            if mqtt.client_id.is_empty() {
+                return invalid("mqtt.client_id must not be empty".into());
+            }
+            if mqtt.keepalive_secs < 5 {
+                return invalid("mqtt.keepalive_secs must be at least 5".into());
+            }
+            if mqtt.password.is_some() && mqtt.username.is_none() {
+                return invalid(format!(
+                    "{ENV_MQTT_PASSWORD} is set but mqtt.username is missing"
+                ));
+            }
+        }
+
+        if self.z2m.enabled {
+            if self.mqtt.is_none() {
+                return invalid("z2m.enabled requires an [mqtt] section".into());
+            }
+            let topic = &self.z2m.base_topic;
+            if topic.is_empty()
+                || topic.starts_with('/')
+                || topic.ends_with('/')
+                || topic.contains(['#', '+'])
+            {
+                return invalid(format!(
+                    "z2m.base_topic {topic:?} must be a plain topic without wildcards or leading/trailing '/'"
+                ));
+            }
+        }
+
+        if let Some(device) = self.shelly.devices.iter().find(|d| {
+            d.host.trim().is_empty() || d.host.contains(['/', ' ']) || d.host.contains("://")
+        }) {
+            return invalid(format!(
+                "shelly.device host {:?} must be a bare host or host:port",
+                device.host
+            ));
+        }
+
+        if self.history.retention_days == 0 {
+            return invalid("history.retention_days must be at least 1".into());
+        }
+        if self.history.path.as_os_str().is_empty() {
+            return invalid("history.path must not be empty".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn parse(text: &str) -> Result<Config, ConfigError> {
+        Config::parse(text, no_env)
+    }
+
+    fn invalid_message(text: &str) -> String {
+        parse(text)
+            .expect_err("config should be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn example_file_is_valid() {
+        let config = parse(include_str!("../../../casita.example.toml")).unwrap();
+        assert!(config.read_only);
+        assert!(config.z2m.enabled);
+        assert!(config.shelly.enabled);
+        assert_eq!(config.mqtt.unwrap().port, 1883);
+        assert_eq!(config.history.retention_days, 30);
+    }
+
+    #[test]
+    fn empty_file_gives_safe_defaults() {
+        let config = parse("").unwrap();
+        assert!(config.read_only, "read_only must default to true");
+        assert!(config.mqtt.is_none());
+        assert!(!config.z2m.enabled);
+        assert!(!config.shelly.enabled);
+        assert_eq!(config.log.level, LogLevel::Info);
+        assert_eq!(config.api.listen.port(), 8080);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(invalid_message("readonly = false").contains("unknown field"));
+        assert!(
+            invalid_message("[mqtt]\nhost = \"h\"\npassword = \"x\"").contains("unknown field")
+        );
+    }
+
+    #[test]
+    fn secrets_come_from_env_only() {
+        let env = |name: &str| match name {
+            ENV_MQTT_PASSWORD => Some("mq".to_string()),
+            ENV_SHELLY_PASSWORD => Some("sh".to_string()),
+            _ => None,
+        };
+        let config = Config::parse("[mqtt]\nhost = \"h\"\nusername = \"u\"", env).unwrap();
+        assert_eq!(
+            config
+                .mqtt
+                .as_ref()
+                .unwrap()
+                .password
+                .as_ref()
+                .unwrap()
+                .expose(),
+            "mq"
+        );
+        assert_eq!(config.shelly.password.as_ref().unwrap().expose(), "sh");
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("\"mq\"") && !debug.contains("\"sh\""),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn empty_env_secret_counts_as_unset() {
+        let config = Config::parse("[mqtt]\nhost = \"h\"", |_| Some(String::new())).unwrap();
+        assert!(config.mqtt.unwrap().password.is_none());
+    }
+
+    #[test]
+    fn password_without_username_is_rejected() {
+        let err = Config::parse("[mqtt]\nhost = \"h\"", |_| Some("pw".into())).unwrap_err();
+        assert!(err.to_string().contains("mqtt.username"));
+    }
+
+    #[test]
+    fn z2m_needs_mqtt() {
+        assert!(invalid_message("[z2m]\nenabled = true").contains("[mqtt]"));
+    }
+
+    #[test]
+    fn bad_values_are_rejected() {
+        let mqtt = "[mqtt]\nhost = \"h\"\n";
+        assert!(
+            invalid_message(&format!(
+                "{mqtt}[z2m]\nenabled = true\nbase_topic = \"a/#\""
+            ))
+            .contains("base_topic")
+        );
+        assert!(invalid_message("[history]\nretention_days = 0").contains("retention_days"));
+        assert!(invalid_message("[api]\nlisten = \"nope\"").contains("listen"));
+        assert!(invalid_message("[log]\nlevel = \"loud\"").contains("level"));
+        assert!(invalid_message("[[shelly.device]]\nhost = \"http://1.2.3.4\"").contains("host"));
+        assert!(invalid_message("[mqtt]\nhost = \"h\"\nkeepalive_secs = 1").contains("keepalive"));
+    }
+
+    #[test]
+    fn static_shelly_devices_parse() {
+        let config = parse(
+            "[shelly]\nenabled = true\nmdns = false\n[[shelly.device]]\nhost = \"192.168.1.50\"",
+        )
+        .unwrap();
+        assert!(!config.shelly.mdns);
+        assert_eq!(config.shelly.devices[0].host, "192.168.1.50");
+    }
+}
