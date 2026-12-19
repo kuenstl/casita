@@ -264,3 +264,10 @@ Short notes on design choices, newest last.
 80. **The offline wait counts from the hub's start at the earliest, and
     devices never heard from are not reported.** Otherwise every restart
     and every freshly listed device would raise an alert.
+81. **Readings of a device that has a control are shown as quieter tiles
+    next to it.** A plug's power and voltage belong to the plug; equal
+    tiles for everything made the controls hard to find. Tiles show the
+    device name small and what is measured below it.
+82. **Pressable things have an edge with 3:1 contrast** (`--edge`), and an
+    unreachable switch keeps full-contrast text behind a dashed edge
+    instead of being faded.

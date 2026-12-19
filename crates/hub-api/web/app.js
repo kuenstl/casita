@@ -15,6 +15,8 @@ const state = {
   pending: new Map(),
   // id of the cover whose slider is being dragged
   dragging: null,
+  // "<adapter>.<device>" of every device that has something to control
+  controlled: new Set(),
   view: "home",
 };
 
@@ -168,16 +170,43 @@ async function command(entity, body) {
 
 // ---------- home view ----------
 
+const deviceOf = (id) => id.slice(0, id.lastIndexOf("."));
+
+/** A reading of a device that is controlled by another tile: shown smaller. */
+const isDetail = (entity) =>
+  (entity.kind === "sensor" || entity.kind === "binary_sensor") && state.controlled.has(deviceOf(entity.id));
+
+/** Splits "bathroom Humidity" into the device and what is measured. */
+function label(entity) {
+  const device = (entity.device && entity.device.name) || "";
+  const name = entity.name;
+  if (device && name.length > device.length && name.toLowerCase().startsWith(device.toLowerCase())) {
+    const what = name.slice(device.length).trim();
+    if (what) return { device, what: what[0].toUpperCase() + what.slice(1) };
+  }
+  return { what: name };
+}
+
 function tile(entity) {
-  const { value, unit } = reading(entity);
+  let { value, unit } = reading(entity);
+  // Nothing to show and no way to get it: say that once.
+  const silent = !entity.available && !entity.state;
+  if (silent) value = "Unavailable";
   const pending = state.pending.has(entity.id);
   const classes = ["tile", entity.kind];
+  if (isDetail(entity)) classes.push("detail");
   if (!entity.available) classes.push("away");
   if (!entity.state) classes.push("blank");
   if (isOn(entity) && entity.kind !== "binary_sensor") classes.push("lit");
   if (pending) classes.push("pending");
 
-  const name = h("span", { class: "name", text: entity.name });
+  const { device, what } = label(entity);
+  const name = h(
+    "span",
+    { class: "name" },
+    device ? h("span", { class: "device", text: device }) : null,
+    h("span", { class: "what", text: what }),
+  );
   const valueLine = h(
     "span",
     { class: "value" },
@@ -188,7 +217,9 @@ function tile(entity) {
     ? pending
       ? h("span", { class: "status", text: "Waiting for the device" })
       : null
-    : h("span", { class: "status", text: "Unavailable" });
+    : silent
+      ? null
+      : h("span", { class: "status", text: "Unavailable" });
   const attrs = { class: classes.join(" "), "data-id": entity.id };
 
   if (entity.kind === "switch" && can(entity, "toggle")) {
@@ -198,6 +229,7 @@ function tile(entity) {
         ...attrs,
         type: "button",
         role: "switch",
+        "aria-label": entity.name,
         "aria-checked": String(isOn(entity)),
         disabled: !entity.available,
         onclick: () => command(entity, { action: isOn(entity) ? "turn_off" : "turn_on" }),
@@ -214,6 +246,7 @@ function tile(entity) {
         ? h("button", {
             type: "button",
             text: label,
+            "aria-label": `${label} ${entity.name}`,
             disabled: !entity.available,
             onclick: () => command(entity, { action }),
           })
@@ -223,7 +256,7 @@ function tile(entity) {
       ? h(
           "label",
           { class: "slider" },
-          h("span", { text: "Position" }),
+          h("span", { text: position == null ? "Position" : `Position: ${position} % open` }),
           h("input", {
             type: "range",
             min: 0,
@@ -235,6 +268,9 @@ function tile(entity) {
             onpointerdown: () => (state.dragging = entity.id),
             onpointerup: () => (state.dragging = null),
             onpointercancel: () => (state.dragging = null),
+            oninput: (event) => {
+              event.target.previousElementSibling.textContent = `Position: ${event.target.value} % open`;
+            },
             onchange: (event) => {
               state.dragging = null;
               command(entity, { action: "set_position", position: Number(event.target.value) });
@@ -256,7 +292,13 @@ function tile(entity) {
   if (isNumeric(entity)) {
     return h(
       "button",
-      { ...attrs, type: "button", "aria-label": `${entity.name}: ${value}${unit ? ` ${unit}` : ""}. Show history`, onclick: () => openChart(entity.id) },
+      {
+        ...attrs,
+        class: `${attrs.class} history`,
+        type: "button",
+        "aria-label": `${entity.name}: ${value}${unit ? ` ${unit}` : ""}. Show history`,
+        onclick: () => openChart(entity.id),
+      },
       name,
       valueLine,
       status,
@@ -282,6 +324,15 @@ function renderTile(id) {
 
 const ORDER = { switch: 0, light: 0, cover: 1, binary_sensor: 2, sensor: 3 };
 
+/** Controls first, each followed by its own readings; then plain sensors. */
+function byDevice(a, b) {
+  const [da, db] = [deviceOf(a.id), deviceOf(b.id)];
+  const [ca, cb] = [state.controlled.has(da), state.controlled.has(db)];
+  if (ca !== cb) return ca ? -1 : 1;
+  if (da !== db) return da.localeCompare(db);
+  return ORDER[a.kind] - ORDER[b.kind] || a.name.localeCompare(b.name);
+}
+
 function renderRooms() {
   const container = $("rooms");
   if (!state.rooms.length) {
@@ -293,16 +344,19 @@ function renderRooms() {
     );
     return;
   }
+  state.controlled = new Set(
+    [...state.entities.values()].filter((e) => (e.commands || []).length).map((e) => deviceOf(e.id)),
+  );
   container.replaceChildren(
     ...state.rooms.map((room) => {
       const entities = room.entities
         .map((id) => state.entities.get(id))
         .filter(Boolean)
-        .sort((a, b) => ORDER[a.kind] - ORDER[b.kind] || a.name.localeCompare(b.name));
+        .sort(byDevice);
       return h(
         "section",
         { class: "room" },
-        h("h1", { text: room.name }),
+        h("h2", { class: "room-name", text: room.name }),
         entities.length
           ? h("div", { class: "tiles" }, ...entities.map(tile))
           : h("p", { class: "empty", text: "Nothing here yet. Check the room's members in casita.toml." }),

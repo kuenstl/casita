@@ -9,6 +9,8 @@
   --ink: #18242c;
   --muted: #56646e;
   --line: #d3dae0;
+  /* The edge of something you can press: 3:1 against the surface. */
+  --edge: #77848e;
   --lamp: #f5b921;
   --lamp-ink: #2b2206;
   --focus: #0b62a4;
@@ -26,6 +28,7 @@
     --ink: #e6ecef;
     --muted: #9aa8b1;
     --line: #2c3a43;
+    --edge: #6e7f8b;
     --focus: #7cc0f2;
     --series: #6fb1e8;
     --shade: rgba(0, 0, 0, 0.6);
@@ -52,6 +55,15 @@ body {
   display: none !important;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 h1,
 h2,
 .brand,
@@ -59,7 +71,8 @@ h2,
   font-family: var(--round);
 }
 
-h1 {
+h1,
+.room-name {
   font-size: 1.5rem;
   font-weight: 650;
   letter-spacing: -0.01em;
@@ -101,6 +114,9 @@ input {
   letter-spacing: -0.02em;
   color: inherit;
   text-decoration: none;
+  /* A full-size touch target without moving the word. */
+  padding: 0.6rem 0.5rem;
+  margin: -0.6rem -0.5rem;
 }
 
 .link {
@@ -245,15 +261,49 @@ button.tile {
   -webkit-tap-highlight-color: transparent;
 }
 
+button.tile:hover:not(:disabled),
+.controls button:hover:not(:disabled),
+.row button:hover,
+.ranges button:hover,
+dialog header button:hover {
+  border-color: var(--ink);
+}
+
+/* An unreachable switch keeps readable text; the dashed edge says it. */
+button.tile:disabled {
+  opacity: 1;
+}
+
 button.tile:active {
   transform: scale(0.98);
 }
 
 .tile .name {
-  font-size: 0.875rem;
+  display: grid;
+  font-size: 0.9375rem;
   line-height: 1.25;
-  color: var(--muted);
   overflow-wrap: anywhere;
+}
+
+.tile .device {
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+/* Opens the history: say so without a word. */
+.tile.history .what::after {
+  content: " \203A";
+  color: var(--muted);
+}
+
+/* Readings of a device that has its own control tile: quieter. */
+.tile.detail {
+  min-height: 0;
+  background: none;
+}
+
+.tile.detail .figure {
+  font-size: 1.15rem;
 }
 
 .tile .value {
@@ -293,7 +343,7 @@ button.tile:active {
   color: var(--lamp-ink);
 }
 
-.tile.lit .name,
+.tile.lit .device,
 .tile.lit .status,
 .tile.lit .unit {
   color: var(--lamp-ink);
@@ -336,7 +386,7 @@ dialog header button {
   padding: 0.55rem 0.9rem;
   min-height: 2.75rem;
   background: none;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 0.6rem;
   font-weight: 600;
   cursor: pointer;
@@ -366,7 +416,7 @@ button.primary {
 
 .slider input {
   width: 100%;
-  height: 2rem;
+  height: 2.75rem;
   accent-color: var(--ink);
 }
 
@@ -448,7 +498,7 @@ input[type="password"] {
   min-height: 2.75rem;
   padding: 0.5rem 0.7rem;
   background: var(--surface);
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 0.6rem;
   color: var(--ink);
   width: 100%;
