@@ -181,9 +181,74 @@ pub enum Condition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
-    /// Waited before the command is sent.
+    /// Waited before the action is carried out.
     pub delay: Duration,
-    pub command: Command,
+    pub action: StepAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepAction {
+    Command(Command),
+    /// Raises a notification. `message` may contain `{value}` and
+    /// `{name}`, filled from the trigger entity.
+    Notify {
+        title: String,
+        message: String,
+    },
+}
+
+impl Step {
+    pub fn command(&self) -> Option<&Command> {
+        match &self.action {
+            StepAction::Command(command) => Some(command),
+            StepAction::Notify { .. } => None,
+        }
+    }
+}
+
+pub const DEFAULT_TITLE: &str = "casita";
+const PLACEHOLDERS: [&str; 2] = ["{value}", "{name}"];
+
+/// How a state reads in a notification: `61.5`, `on`, `closed`.
+pub fn display(state: &EntityState) -> String {
+    match (word(state), number(state)) {
+        (Some(word), _) => word,
+        (None, Some(number)) => {
+            let rounded = (number * 10.0).round() / 10.0;
+            format!("{rounded}")
+        }
+        (None, None) => "?".into(),
+    }
+}
+
+/// Fills the placeholders of a notification text.
+pub fn render(message: &str, name: Option<&str>, state: Option<&EntityState>) -> String {
+    message
+        .replace("{value}", &state.map_or("?".into(), display))
+        .replace("{name}", name.unwrap_or("?"))
+}
+
+/// Finds placeholders the engine could not fill.
+fn check_placeholders(text: &str, has_entity: bool) -> Result<(), String> {
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let end = rest[start..]
+            .find('}')
+            .ok_or_else(|| format!("unclosed '{{' in {text:?}"))?;
+        let placeholder = &rest[start..=start + end];
+        if !PLACEHOLDERS.contains(&placeholder) {
+            return Err(format!(
+                "unknown placeholder {placeholder} in {text:?}; there are {{value}} and {{name}}"
+            ));
+        }
+        if !has_entity {
+            return Err(format!(
+                "{placeholder} needs a trigger with an entity, a time trigger has none"
+            ));
+        }
+        rest = &rest[start + end + 1..];
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -269,10 +334,12 @@ struct RawCondition {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStep {
-    entity: String,
+    entity: Option<String>,
     #[serde(rename = "do")]
-    action: ActionKind,
+    action: Option<ActionKind>,
     position: Option<u8>,
+    notify: Option<String>,
+    title: Option<String>,
     delay: Option<String>,
 }
 
@@ -403,18 +470,41 @@ fn condition(raw: RawCondition) -> Result<Condition, String> {
     }
 }
 
-fn step(raw: RawStep) -> Result<Step, String> {
-    let action = Action::from_parts(raw.action, raw.position).map_err(|err| err.to_string())?;
-    Ok(Step {
-        delay: raw
-            .delay
-            .as_deref()
-            .map_or(Ok(Duration::ZERO), |delay| duration("delay", delay))?,
-        command: Command {
-            entity: entity(&raw.entity)?,
-            action,
-        },
-    })
+fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
+    let delay = raw
+        .delay
+        .as_deref()
+        .map_or(Ok(Duration::ZERO), |delay| duration("delay", delay))?;
+    let action = match (raw.notify, raw.entity, raw.action) {
+        (Some(message), None, None) => {
+            if raw.position.is_some() {
+                return Err("a notify action has no position".into());
+            }
+            let title = raw.title.unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+            if message.trim().is_empty() || title.trim().is_empty() {
+                return Err("notify and title must not be empty".into());
+            }
+            check_placeholders(&message, has_entity)?;
+            check_placeholders(&title, has_entity)?;
+            StepAction::Notify { title, message }
+        }
+        (None, Some(target), Some(kind)) => {
+            if raw.title.is_some() {
+                return Err("title belongs to a notify action".into());
+            }
+            StepAction::Command(Command {
+                entity: entity(&target)?,
+                action: Action::from_parts(kind, raw.position).map_err(|err| err.to_string())?,
+            })
+        }
+        _ => {
+            return Err(
+                "an action is either { entity = \"...\", do = \"...\" } or { notify = \"...\" }"
+                    .into(),
+            );
+        }
+    };
+    Ok(Step { delay, action })
 }
 
 /// Parses the `[[automation]]` tables of the config file.
@@ -444,8 +534,10 @@ pub fn parse_rules(tables: &[toml::Table]) -> Result<Vec<Rule>, RuleError> {
             return Err(fail(&name, "needs at least one action".into()));
         }
         let rule = (|| {
+            let trigger = trigger(raw.trigger)?;
+            let has_entity = matches!(trigger, Trigger::State { .. });
             Ok(Rule {
-                trigger: trigger(raw.trigger)?,
+                trigger,
                 conditions: raw
                     .condition
                     .into_iter()
@@ -454,7 +546,7 @@ pub fn parse_rules(tables: &[toml::Table]) -> Result<Vec<Rule>, RuleError> {
                 steps: raw
                     .action
                     .into_iter()
-                    .map(step)
+                    .map(|raw| step(raw, has_entity))
                     .collect::<Result<_, String>>()?,
                 enabled: raw.enabled,
                 name: name.clone(),
@@ -476,6 +568,10 @@ mod tests {
             automation: Vec<toml::Table>,
         }
         toml::from_str::<File>(text).unwrap().automation
+    }
+
+    fn parse(text: &str) -> Result<Vec<Rule>, RuleError> {
+        parse_rules(&tables(text))
     }
 
     fn problem(text: &str) -> String {
@@ -509,7 +605,7 @@ mod tests {
                 hysteresis: 0.0,
             }
         );
-        assert_eq!(rule.steps[0].command.action, Action::TurnOn);
+        assert_eq!(rule.steps[0].command().unwrap().action, Action::TurnOn);
         assert_eq!(rule.steps[0].delay, Duration::ZERO);
     }
 
@@ -553,7 +649,7 @@ mod tests {
         };
         assert_eq!(test.equals.as_deref(), Some("on"));
         assert_eq!(
-            rule.steps[0].command.action,
+            rule.steps[0].command().unwrap().action,
             Action::SetPosition { position: 20 }
         );
         assert_eq!(rule.steps[1].delay, Duration::from_secs(30));
@@ -723,5 +819,81 @@ mod tests {
         assert!(!fits(EntityKind::Cover, ActionKind::TurnOn));
         assert!(!fits(EntityKind::Switch, ActionKind::Open));
         assert!(!fits(EntityKind::Sensor, ActionKind::TurnOn));
+    }
+
+    #[test]
+    fn parses_notify_actions() {
+        let rules = parse(
+            r#"
+            [[automation]]
+            name = "warn"
+            trigger = { entity = "z2m.a.humidity", above = 75 }
+            action = [
+              { notify = "{name} is at {value} %" },
+              { notify = "still high", title = "Bath", delay = "10m" },
+              { entity = "shelly.fan.switch_0", do = "turn_on" },
+            ]
+            "#,
+        )
+        .unwrap();
+        let steps = &rules[0].steps;
+        assert_eq!(
+            steps[0].action,
+            StepAction::Notify {
+                title: "casita".into(),
+                message: "{name} is at {value} %".into()
+            }
+        );
+        assert_eq!(steps[1].delay, Duration::from_secs(600));
+        assert!(matches!(&steps[1].action, StepAction::Notify { title, .. } if title == "Bath"));
+        assert!(steps[2].command().is_some());
+    }
+
+    #[test]
+    fn notify_mistakes_are_rejected() {
+        let rule = |trigger: &str, action: &str| {
+            parse(&format!(
+                "[[automation]]\nname = \"n\"\ntrigger = {trigger}\naction = [{action}]"
+            ))
+            .expect_err("should be rejected")
+            .to_string()
+        };
+        let state = r#"{ entity = "z2m.a.humidity", above = 75 }"#;
+        assert!(rule(state, r#"{ notify = "" }"#).contains("empty"));
+        assert!(rule(state, r#"{ notify = "{temp} high" }"#).contains("unknown placeholder"));
+        assert!(rule(state, r#"{ notify = "{value high" }"#).contains("unclosed"));
+        assert!(rule(state, r#"{ notify = "x", entity = "a.b.c" }"#).contains("either"));
+        assert!(rule(state, r#"{ notify = "x", position = 3 }"#).contains("position"));
+        assert!(rule(state, r#"{ entity = "a.b.c" }"#).contains("either"));
+        assert!(
+            rule(
+                state,
+                r#"{ entity = "a.b.c", do = "turn_on", title = "x" }"#
+            )
+            .contains("title")
+        );
+        assert!(rule(r#"{ at = "07:00" }"#, r#"{ notify = "{value}" }"#).contains("time trigger"));
+        parse(
+            "[[automation]]\nname = \"n\"\ntrigger = { at = \"07:00\" }\naction = [{ notify = \"Good morning\" }]",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn notification_texts_are_filled_in() {
+        let humidity = EntityState::Sensor {
+            value: SensorValue::Number(61.46),
+        };
+        assert_eq!(
+            render("{name}: {value} %", Some("Bath"), Some(&humidity)),
+            "Bath: 61.5 %"
+        );
+        let whole = EntityState::Sensor {
+            value: SensorValue::Number(70.0),
+        };
+        assert_eq!(display(&whole), "70");
+        assert_eq!(display(&EntityState::Switch { on: true }), "on");
+        assert_eq!(render("{name} {value}", None, None), "? ?");
+        assert_eq!(render("plain", None, None), "plain");
     }
 }

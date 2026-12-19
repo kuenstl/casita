@@ -11,6 +11,7 @@ use hub_core::command::{Action, ActionKind, Command, CommandGate, CommandRouter}
 use hub_core::entity::{
     CoverMotion, DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
+use hub_core::notify::Notifier;
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
 use jiff::ZonedDateTime;
@@ -66,6 +67,7 @@ struct House {
     store: StateStore,
     router: CommandRouter,
     board: AutomationBoard,
+    notifier: Notifier,
     clock: Arc<TestClock>,
     /// Commands the fake adapter received.
     sent: Arc<Mutex<Vec<Command>>>,
@@ -118,6 +120,7 @@ impl House {
             store,
             router,
             board: AutomationBoard::default(),
+            notifier: Notifier::default(),
             clock: Arc::new(TestClock {
                 base: START.parse().unwrap(),
                 started: Instant::now(),
@@ -166,6 +169,7 @@ impl House {
             self.router.clone(),
             self.clock.clone(),
             self.board.clone(),
+            self.notifier.clone(),
         )
     }
 
@@ -589,4 +593,54 @@ async fn rules_are_checked_against_known_entities() {
             .is_ok()
     );
     assert!(house.engine(&rule(BLIND, "close")).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_actions_fill_in_the_trigger_entity() {
+    // Read-only: commands are only dry-run, notifications still go out.
+    let mut house = House::new(true);
+    let mut notifications = house.notifier.subscribe();
+    house
+        .start(
+            r#"
+            [[automation]]
+            name = "Humidity warning"
+            trigger = { entity = "z2m.0x01.humidity", above = 70, for = "5m" }
+            action = [
+              { notify = "{name} is at {value} %" },
+              { entity = "fake.plug.switch_0", do = "turn_on" },
+              { notify = "Still {value} %", title = "Bath", delay = "10m" },
+            ]
+
+            [[automation]]
+            name = "Bedtime"
+            trigger = { at = "22:00" }
+            action = [{ notify = "Time for bed" }]
+            "#,
+        )
+        .await;
+
+    house.humidity(75.25);
+    pass(6 * MINUTE).await;
+    let first = notifications.try_recv().unwrap();
+    assert_eq!(first.source, "automation:Humidity warning");
+    assert_eq!(first.title, "casita");
+    assert_eq!(first.body, format!("{HUMIDITY} is at 75.3 %"));
+    assert!(notifications.try_recv().is_err());
+    assert!(house.sent().is_empty(), "read-only: nothing is sent");
+
+    // The delayed one shows the value at the time it is sent.
+    house.humidity(82.0);
+    pass(10 * MINUTE).await;
+    let second = notifications.try_recv().unwrap();
+    assert_eq!(
+        (second.title.as_str(), second.body.as_str()),
+        ("Bath", "Still 82 %")
+    );
+
+    pass(45 * MINUTE).await;
+    let third = notifications.try_recv().unwrap();
+    assert_eq!(third.body, "Time for bed");
+    assert_eq!(third.source, "automation:Bedtime");
+    house.stop().await;
 }
