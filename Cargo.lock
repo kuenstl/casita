@@ -191,6 +191,7 @@ dependencies = [
  "anyhow",
  "hub-core",
  "hub-mqtt",
+ "hub-shelly",
  "hub-z2m",
  "tokio",
  "tracing",

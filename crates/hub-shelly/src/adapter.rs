@@ -1,0 +1,198 @@
+//! Supervises one reconnecting task per Shelly device.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hub_core::backoff::Backoff;
+use hub_core::entity::{EntityId, Timestamp};
+use hub_core::record::Recorder;
+use hub_core::shutdown::Shutdown;
+use hub_core::store::StateStore;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
+
+use crate::ADAPTER;
+use crate::connection::{SessionContext, SessionError, run_session};
+use crate::discovery::Discovered;
+
+pub use crate::connection::Timing;
+
+/// A session must live this long before the backoff starts over.
+const STABLE_AFTER: Duration = Duration::from_secs(10);
+/// How long a task waits before checking again whether the device it
+/// duplicates is still served by another task.
+const DUPLICATE_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct ShellyOptions {
+    /// Devices to connect to regardless of discovery (`host` or `host:port`).
+    pub static_devices: Vec<String>,
+    pub password: Option<String>,
+    pub timing: Timing,
+    pub backoff: Backoff,
+}
+
+impl Default for ShellyOptions {
+    fn default() -> Self {
+        Self {
+            static_devices: Vec::new(),
+            password: None,
+            timing: Timing::default(),
+            backoff: Backoff::standard(),
+        }
+    }
+}
+
+struct Shared {
+    ctx: SessionContext,
+    backoff: Backoff,
+    /// Device id to the task key currently serving it. Prevents a device
+    /// that is both configured and discovered from being connected twice.
+    claims: Mutex<HashMap<String, String>>,
+}
+
+pub struct ShellyAdapter {
+    shared: Arc<Shared>,
+    static_devices: Vec<String>,
+}
+
+impl ShellyAdapter {
+    pub fn new(
+        store: StateStore,
+        options: ShellyOptions,
+        recorder: Option<Arc<Recorder>>,
+        shutdown: Shutdown,
+    ) -> Self {
+        let ctx = SessionContext {
+            store,
+            password: options.password,
+            recorder,
+            timing: options.timing,
+            shutdown,
+            src: format!("casita-{}", std::process::id()),
+        };
+        Self {
+            shared: Arc::new(Shared {
+                ctx,
+                backoff: options.backoff,
+                claims: Mutex::default(),
+            }),
+            static_devices: options.static_devices,
+        }
+    }
+
+    /// Runs until shutdown. `discovered` delivers devices found on the
+    /// network; pass `None` to use only the configured ones.
+    pub async fn run(self, mut discovered: Option<mpsc::Receiver<Discovered>>) {
+        let shutdown = self.shared.ctx.shutdown.clone();
+        let mut tasks = JoinSet::new();
+        // Task key to the channel that tells the task its current address.
+        let mut addresses: HashMap<String, watch::Sender<String>> = HashMap::new();
+
+        let mut start =
+            |key: String, address: String, tasks: &mut JoinSet<()>| match addresses.get(&key) {
+                Some(current) => {
+                    current.send_if_modified(|old| {
+                        let changed = *old != address;
+                        if changed {
+                            info!(device = %key, %address, "shelly address changed");
+                            old.clone_from(&address);
+                        }
+                        changed
+                    });
+                }
+                None => {
+                    debug!(device = %key, %address, "shelly device added");
+                    let (tx, rx) = watch::channel(address);
+                    addresses.insert(key.clone(), tx);
+                    tasks.spawn(device_task(Arc::clone(&self.shared), key, rx));
+                }
+            };
+
+        for address in &self.static_devices {
+            start(format!("static:{address}"), address.clone(), &mut tasks);
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.requested() => break,
+                found = async {
+                    match discovered.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match found {
+                    Some(found) => start(found.name, found.address, &mut tasks),
+                    // Discovery ended; keep serving the devices we know.
+                    None => discovered = None,
+                },
+            }
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+fn mark_unavailable(store: &StateStore, device_id: &str) {
+    let device = EntityId::new(ADAPTER, device_id, "x").device().to_owned();
+    store.set_available_where(
+        |id| id.adapter() == ADAPTER && id.device() == device,
+        false,
+        Timestamp::now(),
+    );
+}
+
+/// Keeps one device connected: session, mark unavailable, back off, repeat.
+async fn device_task(shared: Arc<Shared>, key: String, mut address: watch::Receiver<String>) {
+    let ctx = &shared.ctx;
+    let mut backoff = shared.backoff.clone();
+    loop {
+        let target = address.borrow_and_update().clone();
+        let started = Instant::now();
+        let mut identified: Option<String> = None;
+        let result = run_session(
+            &target,
+            ctx,
+            |meta| {
+                let mut claims = shared.claims.lock().unwrap_or_else(|e| e.into_inner());
+                let owner = claims.entry(meta.id.clone()).or_insert_with(|| key.clone());
+                *owner == key
+            },
+            |meta| identified = Some(meta.id.clone()),
+        )
+        .await;
+
+        if let Some(device_id) = &identified {
+            mark_unavailable(&ctx.store, device_id);
+            let mut claims = shared.claims.lock().unwrap_or_else(|e| e.into_inner());
+            if claims.get(device_id) == Some(&key) {
+                claims.remove(device_id);
+            }
+        }
+        let delay = match result {
+            Ok(()) => return,
+            Err(SessionError::Duplicate(device_id)) => {
+                debug!(device = %device_id, address = %target, "already connected elsewhere");
+                DUPLICATE_RETRY
+            }
+            Err(err) => {
+                if identified.is_some() && started.elapsed() >= STABLE_AFTER {
+                    backoff.reset();
+                }
+                let delay = backoff.next_delay();
+                let device = identified.as_deref().unwrap_or(&key);
+                warn!(device, address = %target, "shelly: {err}; retrying in {delay:.1?}");
+                delay
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = ctx.shutdown.requested() => return,
+            // A new address from discovery is worth trying right away.
+            changed = address.changed() => if changed.is_err() { return },
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}

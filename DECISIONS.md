@@ -62,3 +62,26 @@ Short notes on design choices, newest last.
     while unavailable.
 21. **`--record <dir>` captures raw inbound messages** as JSON lines so real
     payloads can replace the hand-written fixtures.
+22. **Shelly protocol reference is aioshelly.** The official API docs host
+    was not reachable from the build environment, so framing, digest auth and
+    notification handling follow the library Home Assistant uses, and tests
+    use its real device payloads (Gen2, Gen3, Gen4).
+23. **The Shelly client can only send three methods**, all `Shelly.Get*`,
+    listed in one enum. Tests assert the fake device never sees anything else.
+24. **One task per Shelly device, reconnecting forever.** WebSocket ping
+    every 15 s; 40 s without any inbound frame means the device is gone.
+    Entities become unavailable on disconnect and get a full status on
+    reconnect, so missed notifications cannot leave stale state behind.
+25. **Status is kept as the device's JSON and deltas are merged into it.**
+    Entities are derived from it, and only for values the device actually
+    reports (a 1 Mini has no power sensor; a button-mode input has no state).
+26. **`config_changed` triggers a re-sync on the same connection**, so
+    renaming a channel in the Shelly app shows up without a blip.
+27. **mDNS names key the device tasks; a new announcement updates the
+    address.** A device that is both configured and discovered is connected
+    once: sessions claim the device id after `GetDeviceInfo`.
+28. **Digest auth uses no RNG crate.** The client nonce only needs to be
+    unique, so it comes from the standard library's randomly seeded hasher.
+29. **Deferred: Gen1 over MQTT and the inbound WebSocket for sleeping
+    devices.** None are in the house today. Status mapping is independent of
+    the transport, so an inbound endpoint can reuse it.

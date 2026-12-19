@@ -7,10 +7,17 @@
 //! Protocol reference: the aioshelly library (used by Home Assistant) and the
 //! real device payloads in `tests/fixtures`.
 
+mod adapter;
 pub mod auth;
-
+mod connection;
+pub mod discovery;
+#[cfg(feature = "test-util")]
+pub mod fake_device;
 pub mod rpc;
 pub mod status;
+
+pub use adapter::{ShellyAdapter, ShellyOptions};
+pub use discovery::Discovered;
 
 /// Adapter name; the first part of every entity id it owns.
 pub const ADAPTER: &str = "shelly";

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 hub-core.workspace = true
 hub-mqtt.workspace = true
+hub-shelly.workspace = true
 hub-z2m.workspace = true
 
 anyhow.workspace = true

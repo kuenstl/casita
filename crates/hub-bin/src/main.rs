@@ -12,6 +12,7 @@ use hub_core::record::Recorder;
 use hub_core::shutdown::{self, Shutdown};
 use hub_core::store::StateStore;
 use hub_mqtt::MqttClient;
+use hub_shelly::{ShellyAdapter, ShellyOptions};
 use hub_z2m::Z2mAdapter;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -123,6 +124,48 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             "z2m"
         });
         info!(base_topic = %config.z2m.base_topic, "zigbee2mqtt adapter started");
+    }
+
+    if config.shelly.enabled {
+        let options = ShellyOptions {
+            static_devices: config
+                .shelly
+                .devices
+                .iter()
+                .map(|d| d.host.clone())
+                .collect(),
+            password: config
+                .shelly
+                .password
+                .as_ref()
+                .map(|p| p.expose().to_owned()),
+            ..ShellyOptions::default()
+        };
+        let discovered = if config.shelly.mdns {
+            match hub_shelly::discovery::spawn(shutdown.clone()) {
+                Ok(discovered) => Some(discovered),
+                Err(err) => {
+                    // Typical in a container without host networking.
+                    warn!(
+                        "mDNS discovery unavailable ({err}); using configured Shelly devices only"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        info!(
+            mdns = discovered.is_some(),
+            configured = options.static_devices.len(),
+            "shelly adapter started"
+        );
+        let adapter =
+            ShellyAdapter::new(store.clone(), options, recorder.clone(), shutdown.clone());
+        tasks.spawn(async move {
+            adapter.run(discovered).await;
+            "shelly"
+        });
     }
 
     // Every task runs until shutdown; one ending early is a bug worth a

@@ -6,8 +6,9 @@ in SQLite and exposes an HTTP + WebSocket API.
 
 **Status: Phase 1 in progress.** See [PLAN.md](PLAN.md) for the steps and
 [DECISIONS.md](DECISIONS.md) for why things are the way they are. Working so
-far: config, the core state store, the MQTT connection and the Zigbee2MQTT
-adapter. Still to come: Shelly, history, the API and the Docker setup.
+far: config, the core state store, the MQTT connection, the Zigbee2MQTT
+adapter and the Shelly adapter. Still to come: history, the API and the
+Docker setup.
 
 ## Build and run
 
@@ -44,6 +45,22 @@ entities such as `z2m.0x00124b002f8a11d2.humidity`.
 Turn on Zigbee2MQTT's availability feature (`availability: {enabled: true}`
 in its `configuration.yaml`) so the hub learns when a single device drops off.
 Without it, devices count as reachable whenever the bridge is online.
+
+## Shelly
+
+Gen2, Gen3 and Gen4 devices are found via mDNS (`_shelly._tcp`) and followed
+over their WebSocket RPC endpoint (`ws://<ip>/rpc`). Nothing has to be
+configured on the devices. Entities look like
+`shelly.shelly1minig4-aabbccddeeff.switch_0`.
+
+- mDNS needs the hub on the same network segment as the devices; in Docker
+  that means host networking. If discovery cannot work, list devices under
+  `[[shelly.device]]` instead (both can be combined).
+- If the devices have a password, set `CASITA_SHELLY_PASSWORD`.
+- The hub only ever calls `Shelly.GetDeviceInfo`, `Shelly.GetConfig` and
+  `Shelly.GetStatus`.
+
+Not supported yet: Gen1 devices and battery devices that sleep.
 
 ## Recording real payloads
 
