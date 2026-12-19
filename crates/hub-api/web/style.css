@@ -47,12 +47,35 @@ body {
   margin: 0;
   background: var(--wall);
   color: var(--ink);
-  font: 16px/1.45 var(--plain);
+  /* The reader's own text size, whatever they set in the browser. */
+  font: 100%/1.45 var(--plain);
   padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
 }
 
 [hidden] {
   display: none !important;
+}
+
+.skip {
+  position: absolute;
+  z-index: 20;
+  top: 0.5rem;
+  left: 0.5rem;
+  padding: 0.6rem 0.9rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 0.6rem;
+  font-weight: 600;
+  transform: translateY(-200%);
+}
+
+.skip:focus {
+  transform: none;
+}
+
+main:focus {
+  outline: none;
 }
 
 .sr-only {
@@ -215,9 +238,9 @@ main {
 .notice {
   margin: 0 0 1.25rem;
   padding: 0.7rem 0.9rem;
-  border-left: 4px solid var(--lamp);
-  background: var(--surface);
-  border-radius: 0 0.5rem 0.5rem 0;
+  background: color-mix(in srgb, var(--lamp) 16%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--lamp) 55%, var(--line));
+  border-radius: 0.6rem;
 }
 
 .empty {
@@ -261,7 +284,7 @@ button.tile {
   -webkit-tap-highlight-color: transparent;
 }
 
-button.tile:hover:not(:disabled),
+button.tile:hover:not([aria-disabled="true"]),
 .controls button:hover:not(:disabled),
 .row button:hover,
 .ranges button:hover,
@@ -270,8 +293,12 @@ dialog header button:hover {
 }
 
 /* An unreachable switch keeps readable text; the dashed edge says it. */
-button.tile:disabled {
-  opacity: 1;
+button.tile[aria-disabled="true"] {
+  cursor: default;
+}
+
+button.tile[aria-disabled="true"]:active {
+  transform: none;
 }
 
 button.tile:active {
@@ -291,9 +318,13 @@ button.tile:active {
 }
 
 /* Opens the history: say so without a word. */
-.tile.history .what::after {
-  content: " \203A";
-  color: var(--muted);
+.tile .more {
+  margin-left: 0.35em;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 /* Readings of a device that has its own control tile: quieter. */
@@ -524,6 +555,8 @@ input[type="password"] {
 dialog {
   width: min(44rem, calc(100vw - 1.5rem));
   max-height: calc(100vh - 1.5rem);
+  /* What is actually visible on a phone whose address bar comes and goes. */
+  max-height: calc(100dvh - 1.5rem);
   padding: 1.1rem;
   background: var(--surface);
   color: var(--ink);
@@ -582,7 +615,7 @@ dialog h2 {
 
 .plot .tick {
   fill: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
 }
 
@@ -648,6 +681,95 @@ details .scroll {
   background: var(--ink);
   color: var(--wall);
   border-radius: 0.7rem;
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+}
+
+.toast button {
+  display: none;
+  min-height: 2.75rem;
+  padding: 0.4rem 0.8rem;
+  background: none;
+  border: 1px solid currentColor;
+  border-radius: 0.6rem;
+  color: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toast.problem button {
+  display: block;
+}
+
+/* Phone: each command as a small block instead of a table that is cut
+   off at the edge. */
+@media (max-width: 46rem) {
+  .log.stack thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .log.stack tr {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0.1rem 1rem;
+    padding: 0.6rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .log.stack td {
+    padding: 0;
+    border: 0;
+    white-space: normal;
+  }
+
+  /* Device on the left, time on the right, the rest below. */
+  .log.stack td:nth-child(1) {
+    grid-column: 2;
+    grid-row: 1;
+    color: var(--muted);
+  }
+
+  .log.stack td:nth-child(2) {
+    grid-column: 1;
+    grid-row: 1;
+    font-weight: 600;
+  }
+
+  .log.stack td[data-label] {
+    grid-column: 1 / -1;
+  }
+
+  .log.stack td[data-label]::before {
+    content: attr(data-label) ": ";
+    color: var(--muted);
+  }
+}
+
+/* High contrast: the lamp colour is dropped, so say "on" and "here"
+   with the system's own highlight. */
+@media (forced-colors: active) {
+  .tabs a[aria-current] {
+    text-decoration: underline;
+    text-decoration-thickness: 3px;
+    text-underline-offset: 0.35em;
+  }
+
+  .tile.lit {
+    border: 3px solid Highlight;
+  }
+
+  .link::before {
+    background: Highlight;
+  }
+
+  .ranges button[aria-pressed="true"] {
+    border: 3px solid Highlight;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

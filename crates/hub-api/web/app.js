@@ -61,13 +61,23 @@ async function api(path, { method = "GET", body, auth = false } = {}) {
 }
 
 let toastTimer;
-function toast(message) {
+function hideToast() {
+  clearTimeout(toastTimer);
+  $("toast").hidden = true;
+}
+
+/** A short message. Confirmations leave by themselves. */
+function toast(message, { stay = false } = {}) {
   const el = $("toast");
-  el.textContent = message;
+  $("toast-text").textContent = message;
+  el.classList.toggle("problem", stay);
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.hidden = true), 5000);
+  if (!stay) toastTimer = setTimeout(hideToast, 5000);
 }
+
+/** Something went wrong: stays until dismissed or until something works. */
+const problem = (message) => toast(message, { stay: true });
 
 function explain(error) {
   if (error.status === 401) return "The API token is missing or wrong. Check it in Settings.";
@@ -156,16 +166,36 @@ function setPending(id, on) {
 
 async function command(entity, body) {
   if (!token()) {
-    toast("To control devices, add the API token in Settings.");
+    problem("To control devices, add the API token in Settings.");
     return;
   }
   setPending(entity.id, true);
   try {
     await api(`/entities/${entity.id}/command`, { method: "POST", body, auth: true });
+    if ($("toast").classList.contains("problem")) hideToast();
   } catch (error) {
     setPending(entity.id, false);
-    toast(`${entity.name}: ${explain(error)}`);
+    problem(`${entity.name}: ${explain(error)}`);
   }
+}
+
+let positionTimer;
+let positionSend = null;
+
+function sendPositionNow() {
+  clearTimeout(positionTimer);
+  const send = positionSend;
+  positionSend = null;
+  if (send) send();
+}
+
+function sendPositionSoon(entity, position) {
+  clearTimeout(positionTimer);
+  positionSend = () => {
+    state.dragging = null;
+    command(entity, { action: "set_position", position });
+  };
+  positionTimer = setTimeout(sendPositionNow, 700);
 }
 
 // ---------- home view ----------
@@ -207,6 +237,13 @@ function tile(entity) {
     device ? h("span", { class: "device", text: device }) : null,
     h("span", { class: "what", text: what }),
   );
+  if (isNumeric(entity)) {
+    // Marks the tiles that open a history chart.
+    name.lastChild.append(
+      h("svg", { class: "more", viewBox: "0 0 8 12", width: 8, height: 12, "aria-hidden": "true" },
+        h("path", { svg: true, d: "M1.5 1.5 6 6l-4.5 4.5" })),
+    );
+  }
   const valueLine = h(
     "span",
     { class: "value" },
@@ -231,8 +268,13 @@ function tile(entity) {
         role: "switch",
         "aria-label": entity.name,
         "aria-checked": String(isOn(entity)),
-        disabled: !entity.available,
-        onclick: () => command(entity, { action: isOn(entity) ? "turn_off" : "turn_on" }),
+        // Not `disabled`: the keyboard must still be able to land on it
+        // to learn that it is unavailable.
+        "aria-disabled": entity.available ? null : "true",
+        onclick: () =>
+          entity.available
+            ? command(entity, { action: isOn(entity) ? "turn_off" : "turn_on" })
+            : toast(`${entity.name} is not reachable right now.`),
       },
       name,
       valueLine,
@@ -265,16 +307,17 @@ function tile(entity) {
             value: position == null ? 0 : position,
             disabled: !entity.available,
             "aria-valuetext": position == null ? "unknown" : `${position} % open`,
+            // The tile is not redrawn while the slider is in use.
             onpointerdown: () => (state.dragging = entity.id),
-            onpointerup: () => (state.dragging = null),
             onpointercancel: () => (state.dragging = null),
             oninput: (event) => {
+              state.dragging = entity.id;
               event.target.previousElementSibling.textContent = `Position: ${event.target.value} % open`;
             },
-            onchange: (event) => {
-              state.dragging = null;
-              command(entity, { action: "set_position", position: Number(event.target.value) });
-            },
+            // One command for where the slider ends up: arrow keys fire
+            // a change per step, and each command would start the motor.
+            onchange: (event) => sendPositionSoon(entity, Number(event.target.value)),
+            onblur: () => sendPositionNow(),
           }),
         )
       : null;
@@ -686,9 +729,9 @@ async function loadAutomations() {
       {},
       h("td", { text: dayTimeFormat.format(record.at) }),
       h("td", { text: entityName(record.entity) }),
-      h("td", { text: action }),
-      h("td", { text: source }),
-      h("td", { text: RESULT_WORDS[record.result] || record.result, title: record.detail || null }),
+      h("td", { "data-label": "Command", text: action }),
+      h("td", { "data-label": "From", text: source }),
+      h("td", { "data-label": "Result", text: RESULT_WORDS[record.result] || record.result, title: record.detail || null }),
     );
   });
   $("commands").replaceChildren(
@@ -736,7 +779,7 @@ async function refreshPush() {
 
 async function enablePush() {
   if ((await Notification.requestPermission()) !== "granted") {
-    toast("Notifications are blocked for this site. Allow them in the browser settings.");
+    problem("Notifications are blocked for this site. Allow them in the browser settings.");
     return renderSettings();
   }
   const options = { userVisibleOnly: true, applicationServerKey: keyBytes(push.hub.public_key) };
@@ -853,7 +896,7 @@ function showView() {
 $("token-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const value = $("token").value.trim();
-  if (!value) return toast("Enter the token first.");
+  if (!value) return problem("Enter the token first.");
   localStorage.setItem(TOKEN_KEY, value);
   $("token").value = "";
   toast("Token saved in this browser.");
@@ -871,7 +914,7 @@ $("push-toggle").addEventListener("click", async (event) => {
   try {
     await (push.subscription ? disablePush() : enablePush());
   } catch (error) {
-    toast(explain(error));
+    problem(explain(error));
   }
   event.target.disabled = false;
   renderSettings();
@@ -883,11 +926,15 @@ $("push-test").addEventListener("click", async () => {
     toast(push.subscription ? "Test notification sent." : "Test notification added to the list.");
     setTimeout(loadNotifications, 500);
   } catch (error) {
-    toast(explain(error));
+    problem(explain(error));
   }
 });
 
 $("chart-close").addEventListener("click", () => $("chart").close());
+$("toast-close").addEventListener("click", hideToast);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("toast").hidden && !$("chart").open) hideToast();
+});
 $("chart").addEventListener("click", (event) => {
   if (event.target === $("chart")) $("chart").close();
 });

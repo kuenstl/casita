@@ -16,6 +16,7 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
+  <a class="skip" href="#content">Skip to content</a>
   <header class="top">
     <a class="brand" href="#home">casita</a>
     <nav class="tabs" aria-label="Views">
@@ -26,7 +27,7 @@
     <p class="link" id="link" role="status">Connecting</p>
   </header>
 
-  <main>
+  <main id="content" tabindex="-1">
     <section id="view-home" class="view" aria-label="Home">
       <h1 class="sr-only">Home</h1>
       <p class="notice" id="mode" hidden></p>
@@ -38,7 +39,7 @@
       <p class="notice" id="dry-run" hidden>The hub is read-only, so automations only log what they would do. Notifications are still sent.</p>
       <ul class="rules" id="rules"></ul>
       <h2>Command log</h2>
-      <div class="scroll"><table class="log" id="commands"></table></div>
+      <div class="scroll"><table class="log stack" id="commands"></table></div>
     </section>
 
     <section id="view-settings" class="view" aria-label="Settings" hidden>
@@ -86,6 +87,9 @@
     </details>
   </dialog>
 
-  <div class="toast" id="toast" role="alert" hidden></div>
+  <div class="toast" id="toast" role="alert" hidden>
+    <span id="toast-text"></span>
+    <button type="button" id="toast-close">Dismiss</button>
+  </div>
 </body>
 </html>

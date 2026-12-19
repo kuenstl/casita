@@ -271,3 +271,14 @@ Short notes on design choices, newest last.
 82. **Pressable things have an edge with 3:1 contrast** (`--edge`), and an
     unreachable switch keeps full-contrast text behind a dashed edge
     instead of being faded.
+83. **A cover's slider sends one command, after a short pause.** Arrow
+    keys change it step by step, and every command would start the motor
+    (for Somfy a radio command each).
+84. **Problems stay on screen until dismissed; confirmations leave by
+    themselves.** A failed command must not vanish while someone is still
+    reading it.
+85. **An unreachable switch is `aria-disabled`, not `disabled`**, so the
+    keyboard can still land on it and learn why it does nothing.
+86. **Static files carry an ETag and are still not compressed.** The ETag
+    costs a few lines; compression would need a new dependency for 45 KB
+    that the service worker already keeps on the device.
