@@ -9,8 +9,12 @@ publish = false
 
 [workspace.dependencies]
 hub-core = { path = "crates/hub-core" }
+hub-mqtt = { path = "crates/hub-mqtt" }
 
 anyhow = "1"
+bytes = "1"
+# Pinned to 0.25.x on purpose; no TLS because the broker is local.
+rumqttc = { version = "~0.25.1", default-features = false }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
