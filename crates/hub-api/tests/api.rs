@@ -6,12 +6,13 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use futures_util::StreamExt;
-use hub_api::{AppState, router, serve};
+use hub_api::{AppState, PushInfo, router, serve};
 use hub_core::automation::{AutomationBoard, AutomationStatus};
 use hub_core::command::{ActionKind, CommandGate, CommandRouter};
 use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
+use hub_core::notify::EndpointPolicy;
 use hub_core::rooms::{DashboardConfig, RoomConfig, Rooms};
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
@@ -87,6 +88,8 @@ async fn app(name: &str) -> TestApp {
             api_token: None,
             automations: AutomationBoard::default(),
             rooms: Default::default(),
+            notifier: Default::default(),
+            push: None,
             store,
             shutdown,
         },
@@ -593,4 +596,193 @@ async fn rooms_group_the_entities() {
         body,
         json!({"rooms": [{"name": "Bath", "entities": [HUMIDITY]}]})
     );
+}
+
+fn browser_subscription(endpoint: &str) -> Value {
+    json!({
+        "endpoint": endpoint,
+        "expirationTime": null,
+        "keys": {
+            // The browser key of RFC 8291, appendix A.
+            "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+        },
+    })
+}
+
+#[tokio::test]
+async fn push_subscriptions_need_the_token_and_a_known_service() {
+    // Read-only on purpose: notifications do not depend on it.
+    let mut app = app("push").await;
+    let good = browser_subscription("https://fcm.googleapis.com/fcm/send/abc");
+    let subscribe = |app: &TestApp, token: Option<&'static str>, body: Value| {
+        let state = app.state.clone();
+        async move {
+            let app = TestApp {
+                state,
+                trigger: shutdown::channel().0,
+                db: PathBuf::new(),
+            };
+            send(&app, Method::POST, "/push/subscriptions", token, Some(body)).await
+        }
+    };
+
+    let (status, body) = get(&app, "/push/key").await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"enabled": false})));
+    // No token configured at all.
+    let (status, body) = subscribe(&app, Some("s3cret"), good.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "no_token");
+
+    app.state.api_token = Some("s3cret".into());
+    let (status, body) = subscribe(&app, Some("s3cret"), good.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "push_disabled");
+
+    app.state.push = Some(PushInfo {
+        public_key: "BPublicKey".into(),
+        policy: EndpointPolicy::KnownServices,
+    });
+    let (_, body) = get(&app, "/push/key").await;
+    assert_eq!(body, json!({"enabled": true, "public_key": "BPublicKey"}));
+
+    for token in [None, Some("wrong")] {
+        let (status, _) = subscribe(&app, token, good.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    for bad in [
+        browser_subscription("https://192.168.1.1/admin"),
+        browser_subscription("http://fcm.googleapis.com/fcm/send/abc"),
+        json!({"endpoint": "https://fcm.googleapis.com/x", "keys": {"p256dh": "AAAA", "auth": "AAAA"}}),
+        json!({"endpoint": "https://fcm.googleapis.com/x"}),
+    ] {
+        let (status, body) = subscribe(&app, Some("s3cret"), bad.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert_eq!(body["code"], "invalid");
+    }
+    assert!(
+        app.state
+            .history
+            .push_subscriptions()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for _ in 0..2 {
+        let (status, body) = subscribe(&app, Some("s3cret"), good.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let stored = app.state.history.push_subscriptions().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].endpoint,
+        "https://fcm.googleapis.com/fcm/send/abc"
+    );
+    assert_eq!(stored[0].auth, "BTBZMqHH6r4Tts7J_aSIgg");
+
+    let gone = json!({"endpoint": "https://fcm.googleapis.com/fcm/send/abc"});
+    let (status, _) = send(
+        &app,
+        Method::DELETE,
+        "/push/subscriptions",
+        None,
+        Some(gone.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = send(
+        &app,
+        Method::DELETE,
+        "/push/subscriptions",
+        Some("s3cret"),
+        Some(gone.clone()),
+    )
+    .await;
+    assert_eq!(
+        (status, body["removed"].as_bool()),
+        (StatusCode::OK, Some(true))
+    );
+    let (_, body) = send(
+        &app,
+        Method::DELETE,
+        "/push/subscriptions",
+        Some("s3cret"),
+        Some(gone),
+    )
+    .await;
+    assert_eq!(body["removed"], false);
+}
+
+#[tokio::test]
+async fn test_notification_is_raised_and_notifications_are_listed() {
+    let mut app = app("notifications").await;
+    app.state.api_token = Some("s3cret".into());
+    let mut raised = app.state.notifier.subscribe();
+
+    let (status, _) = send(&app, Method::POST, "/push/test", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(raised.try_recv().is_err());
+    let (status, body) = send(&app, Method::POST, "/push/test", Some("s3cret"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let notification = raised.try_recv().unwrap();
+    assert_eq!(notification.source, "api");
+    assert_eq!(body["notification"]["title"], "casita");
+
+    // The list shows what the notification task stored.
+    let (_, body) = get(&app, "/notifications").await;
+    assert_eq!(body, json!({"notifications": []}));
+    app.state
+        .history
+        .write_notification(&notification)
+        .await
+        .unwrap();
+    let (status, body) = get(&app, "/notifications?limit=5").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["notifications"][0]["body"], notification.body);
+    let (status, _) = get(&app, "/notifications?limit=x").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dashboard_files_are_served_with_a_strict_policy() {
+    let app = app("web").await;
+    for (path, mime) in [
+        ("/", "text/html"),
+        ("/app.js", "text/javascript"),
+        ("/style.css", "text/css"),
+        ("/sw.js", "text/javascript"),
+        ("/manifest.webmanifest", "application/manifest+json"),
+        ("/icon.svg", "image/svg+xml"),
+        ("/icon-192.png", "image/png"),
+        ("/icon-512.png", "image/png"),
+        ("/apple-touch-icon.png", "image/png"),
+    ] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = router(app.state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let header = |name: &str| response.headers()[name].to_str().unwrap().to_owned();
+        assert!(header("content-type").starts_with(mime), "{path}");
+        assert_eq!(header("x-content-type-options"), "nosniff");
+        assert_eq!(header("cache-control"), "no-cache");
+        let csp = header("content-security-policy");
+        assert!(csp.contains("default-src 'self'") && csp.contains("script-src 'self'"));
+        assert!(!csp.contains("unsafe"), "{csp}");
+        let body = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        assert!(!body.is_empty(), "{path} is empty");
+        if path == "/" {
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            // Nothing inline and nothing from another origin.
+            assert!(
+                !html.contains("<script>") && !html.contains("style="),
+                "inline code"
+            );
+            assert!(!html.contains("http://") && !html.contains("https://"));
+        }
+        if path.ends_with(".png") {
+            assert!(body.starts_with(b"\x89PNG"), "{path} is not a PNG");
+        }
+    }
+    let (status, _) = get(&app, "/index.html").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

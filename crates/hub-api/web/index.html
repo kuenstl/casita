@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#edf0f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#10171c" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="casita">
+  <title>casita</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#home">casita</a>
+    <nav class="tabs" aria-label="Views">
+      <a href="#home" data-view="home">Home</a>
+      <a href="#automations" data-view="automations">Automations</a>
+      <a href="#settings" data-view="settings">Settings</a>
+    </nav>
+    <p class="link" id="link" role="status">Connecting</p>
+  </header>
+
+  <main>
+    <section id="view-home" class="view" aria-label="Home">
+      <p class="notice" id="mode" hidden></p>
+      <div id="rooms"><p class="empty">Loading devices</p></div>
+    </section>
+
+    <section id="view-automations" class="view" aria-label="Automations" hidden>
+      <h1>Automations</h1>
+      <p class="notice" id="dry-run" hidden>The hub is read-only, so automations only log what they would do. Notifications are still sent.</p>
+      <ul class="rules" id="rules"></ul>
+      <h2>Command log</h2>
+      <div class="scroll"><table class="log" id="commands"></table></div>
+    </section>
+
+    <section id="view-settings" class="view" aria-label="Settings" hidden>
+      <h1>Settings</h1>
+
+      <h2>Access</h2>
+      <p class="hint" id="token-state"></p>
+      <form id="token-form" class="row">
+        <label class="grow">API token
+          <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Value of CASITA_API_TOKEN">
+        </label>
+        <button type="submit" class="primary">Save token</button>
+        <button type="button" id="token-remove">Remove token</button>
+      </form>
+
+      <h2>Notifications</h2>
+      <p class="hint" id="push-state"></p>
+      <div class="row">
+        <button type="button" class="primary" id="push-toggle" hidden></button>
+        <button type="button" id="push-test">Send test notification</button>
+      </div>
+      <ul class="notes" id="notifications"></ul>
+
+      <h2>Hub</h2>
+      <dl class="facts" id="facts"></dl>
+    </section>
+  </main>
+
+  <dialog id="chart" aria-labelledby="chart-title">
+    <header>
+      <div>
+        <h2 id="chart-title"></h2>
+        <p class="now" id="chart-now"></p>
+      </div>
+      <button type="button" id="chart-close" aria-label="Close">Close</button>
+    </header>
+    <div class="ranges" role="group" aria-label="Time range">
+      <button type="button" data-hours="24" aria-pressed="true">24 hours</button>
+      <button type="button" data-hours="168" aria-pressed="false">7 days</button>
+    </div>
+    <div class="plot" id="plot"></div>
+    <details id="chart-table">
+      <summary>Show as table</summary>
+      <div class="scroll"><table class="log" id="chart-rows"></table></div>
+    </details>
+  </dialog>
+
+  <div class="toast" id="toast" role="alert" hidden></div>
+</body>
+</html>
