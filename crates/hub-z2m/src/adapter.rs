@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use hub_core::command::{Command, CommandRequest, CommandRouter, WriteToken};
 use hub_core::entity::{EntityId, Timestamp};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
-use hub_mqtt::{Message, MqttEvent, MqttSubscriber, Subscription};
+use hub_mqtt::{Message, MqttEvent, MqttPublisher, MqttSubscriber, Subscription};
 use serde_json::{Map, Value};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::devices::{Device, parse_devices};
@@ -33,6 +35,8 @@ pub struct Z2mAdapter {
     /// feature. Absent if the feature is off or nothing was received yet.
     availability: HashMap<String, bool>,
     pending: HashMap<String, Map<String, Value>>,
+    /// Present only if the adapter was told to take commands.
+    commands: Option<(mpsc::Receiver<CommandRequest>, Arc<dyn MqttPublisher>)>,
 }
 
 /// Parses `{"state":"online"}` and the legacy plain `online`.
@@ -60,7 +64,56 @@ impl Z2mAdapter {
             bridge_online: false,
             availability: HashMap::new(),
             pending: HashMap::new(),
+            commands: None,
         }
+    }
+
+    /// Lets the adapter take commands for its entities from `router` and
+    /// publish them through `publisher`. Not calling this keeps the adapter
+    /// strictly read-only.
+    pub fn with_commands(
+        mut self,
+        router: &CommandRouter,
+        publisher: Arc<dyn MqttPublisher>,
+    ) -> Self {
+        self.commands = Some((router.register(ADAPTER), publisher));
+        self
+    }
+
+    /// The topic and payload that carry out `command`, or why there is none.
+    pub fn set_message(&self, command: &Command) -> Result<(String, Vec<u8>), String> {
+        let device = self
+            .devices
+            .values()
+            .find(|device| {
+                device
+                    .entities
+                    .iter()
+                    .any(|spec| spec.info.id == command.entity)
+            })
+            .ok_or("the device is no longer known to Zigbee2MQTT")?;
+        let payload = device
+            .entities
+            .iter()
+            .find(|spec| spec.info.id == command.entity)
+            .and_then(|spec| spec.write.as_ref())
+            .and_then(|write| write.payload(command.action))
+            .ok_or_else(|| format!("{} cannot do that", command.entity))?;
+        let topic = format!("{}/{}/set", self.base_topic, device.friendly_name);
+        Ok((topic, payload.to_string().into_bytes()))
+    }
+
+    fn command(
+        &self,
+        publisher: &dyn MqttPublisher,
+        command: &Command,
+        token: &WriteToken,
+    ) -> Result<(), String> {
+        let (topic, payload) = self.set_message(command)?;
+        info!(entity = %command.entity, action = %command.action, %topic, "z2m command");
+        publisher
+            .publish(token, &topic, &payload, false)
+            .map_err(|err| err.to_string())
     }
 
     /// The topic filters this adapter needs.
@@ -72,10 +125,27 @@ impl Z2mAdapter {
     /// driven entirely by the events of the subscription.
     pub async fn run(mut self, mqtt: &dyn MqttSubscriber, shutdown: Shutdown) {
         let mut subscription: Subscription = mqtt.subscribe(&self.filters());
+        let (mut requests, publisher) = match self.commands.take() {
+            Some((requests, publisher)) => (Some(requests), Some(publisher)),
+            None => (None, None),
+        };
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.requested() => break,
+                request = async {
+                    match requests.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match (request, &publisher) {
+                    (Some(request), Some(publisher)) => {
+                        let answer =
+                            self.command(publisher.as_ref(), &request.command, &request.token);
+                        let _ = request.reply.send(answer);
+                    }
+                    _ => requests = None,
+                },
                 event = subscription.recv() => match event {
                     Some(event) => self.handle(event, Timestamp::now()),
                     None => break,

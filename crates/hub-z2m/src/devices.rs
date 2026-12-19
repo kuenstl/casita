@@ -3,11 +3,12 @@
 //! Format reference: Zigbee2MQTT docs, "MQTT topics and messages" and
 //! "Exposes".
 
+use hub_core::command::{Action, ActionKind};
 use hub_core::entity::{
     CoverMotion, DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::ADAPTER;
 
@@ -86,10 +87,94 @@ pub enum Extract {
     },
 }
 
+/// How to command one entity through the device's `/set` topic.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Write {
+    OnOff {
+        property: String,
+        on: Value,
+        off: Value,
+        /// Zigbee2MQTT's switch and light exposes also take `TOGGLE`.
+        toggle: bool,
+    },
+    Cover {
+        state: Option<String>,
+        position: Option<String>,
+    },
+}
+
+impl Write {
+    /// The commands this entity accepts.
+    pub fn commands(&self) -> Vec<ActionKind> {
+        match self {
+            Self::OnOff { toggle, .. } => {
+                let mut commands = vec![ActionKind::TurnOn, ActionKind::TurnOff];
+                if *toggle {
+                    commands.push(ActionKind::Toggle);
+                }
+                commands
+            }
+            Self::Cover { state, position } => {
+                let mut commands = Vec::new();
+                if state.is_some() {
+                    commands.extend([ActionKind::Open, ActionKind::Close, ActionKind::Stop]);
+                }
+                if position.is_some() {
+                    commands.push(ActionKind::SetPosition);
+                }
+                commands
+            }
+        }
+    }
+
+    /// The JSON to publish to `<device>/set`, or `None` if the entity has
+    /// no such command.
+    pub fn payload(&self, action: Action) -> Option<Value> {
+        let (property, value) = match (self, action) {
+            (Self::OnOff { property, on, .. }, Action::TurnOn) => (property, on.clone()),
+            (Self::OnOff { property, off, .. }, Action::TurnOff) => (property, off.clone()),
+            (
+                Self::OnOff {
+                    property,
+                    toggle: true,
+                    ..
+                },
+                Action::Toggle,
+            ) => (property, json!("TOGGLE")),
+            (
+                Self::Cover {
+                    state: Some(state), ..
+                },
+                Action::Open | Action::Close | Action::Stop,
+            ) => {
+                let word = match action {
+                    Action::Open => "OPEN",
+                    Action::Close => "CLOSE",
+                    _ => "STOP",
+                };
+                (state, json!(word))
+            }
+            (
+                Self::Cover {
+                    position: Some(position),
+                    ..
+                },
+                Action::SetPosition { position: percent },
+            ) => (position, json!(percent)),
+            _ => return None,
+        };
+        let mut payload = Map::new();
+        payload.insert(property.clone(), value);
+        Some(Value::Object(payload))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntitySpec {
     pub info: EntityInfo,
     pub extract: Extract,
+    /// `None` for anything that cannot be commanded.
+    pub write: Option<Write>,
 }
 
 /// A usable Zigbee device and the entities it provides.
@@ -190,6 +275,20 @@ impl Builder<'_> {
         unit: Option<&str>,
         extract: Extract,
     ) {
+        self.push_writable(key, kind, label, class, unit, extract, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_writable(
+        &mut self,
+        key: &str,
+        kind: EntityKind,
+        label: &str,
+        class: Option<&str>,
+        unit: Option<&str>,
+        extract: Extract,
+        write: Option<Write>,
+    ) {
         let id = EntityId::new(ADAPTER, &self.device.ieee_address, key);
         if self.entities.iter().any(|e| e.info.id == id) {
             return;
@@ -202,8 +301,10 @@ impl Builder<'_> {
                 device: self.info.clone(),
                 class: class.map(str::to_owned),
                 unit: unit.map(str::to_owned),
+                commands: write.as_ref().map(Write::commands).unwrap_or_default(),
             },
             extract,
+            write,
         });
     }
 
@@ -242,6 +343,12 @@ impl Builder<'_> {
         };
         let property = property.to_owned();
         let suffix = Self::suffix(expose);
+        let write = (state.access & ACCESS_SET != 0).then(|| Write::OnOff {
+            property: property.clone(),
+            on: on.clone(),
+            off: off.clone(),
+            toggle: true,
+        });
         if kind == EntityKind::Light {
             let brightness = Self::feature(expose, "brightness").map(|(f, p)| {
                 (
@@ -255,32 +362,30 @@ impl Builder<'_> {
                 off,
                 brightness,
             };
-            self.push(
-                &property,
-                kind,
-                &format!("Light{suffix}"),
-                None,
-                None,
-                extract,
-            );
+            let label = format!("Light{suffix}");
+            self.push_writable(&property, kind, &label, None, None, extract, write);
         } else {
             let extract = Extract::Switch {
                 property: property.clone(),
                 on,
                 off,
             };
-            self.push(
-                &property,
-                kind,
-                &format!("Switch{suffix}"),
-                None,
-                None,
-                extract,
-            );
+            let label = format!("Switch{suffix}");
+            self.push_writable(&property, kind, &label, None, None, extract, write);
         }
     }
 
     fn cover(&mut self, expose: &RawExpose) {
+        let settable = |name: &str| {
+            Self::feature(expose, name)
+                .filter(|(feature, _)| feature.access & ACCESS_SET != 0)
+                .map(|(_, property)| property.to_owned())
+        };
+        let write = Some(Write::Cover {
+            state: settable("state"),
+            position: settable("position"),
+        })
+        .filter(|write| !write.commands().is_empty());
         let state = Self::feature(expose, "state").map(|(_, p)| p.to_owned());
         let position = Self::feature(expose, "position").map(|(_, p)| p.to_owned());
         if state.is_none() && position.is_none() {
@@ -292,7 +397,7 @@ impl Builder<'_> {
         };
         let label = format!("Cover{}", Self::suffix(expose));
         let extract = Extract::Cover { state, position };
-        self.push(&key, EntityKind::Cover, &label, None, None, extract);
+        self.push_writable(&key, EntityKind::Cover, &label, None, None, extract, write);
     }
 
     fn generic(&mut self, expose: &RawExpose) {
@@ -314,18 +419,25 @@ impl Builder<'_> {
                     return;
                 };
                 if settable {
+                    let write = Write::OnOff {
+                        property: property.clone(),
+                        on: on.clone(),
+                        off: off.clone(),
+                        toggle: false,
+                    };
                     let extract = Extract::Switch {
                         property: property.clone(),
                         on,
                         off,
                     };
-                    self.push(
+                    self.push_writable(
                         &property,
                         EntityKind::Switch,
                         label,
                         Some(name),
                         None,
                         extract,
+                        Some(write),
                     );
                 } else {
                     let extract = Extract::BinarySensor {
@@ -640,5 +752,46 @@ mod tests {
         assert!(parse_devices(b"not json").is_err());
         assert!(parse_devices(b"{}").is_err());
         assert_eq!(parse_devices(b"[]").unwrap(), []);
+    }
+
+    #[test]
+    fn commands_follow_the_set_access_bit() {
+        let devices = parse_devices(DEVICES).unwrap();
+        let spec = |id: &str| {
+            devices
+                .iter()
+                .flat_map(|d| &d.entities)
+                .find(|e| e.info.id.as_str() == id)
+                .unwrap_or_else(|| panic!("no entity {id}"))
+        };
+        let plug = spec("z2m.0x00158d00018255df.state");
+        assert_eq!(plug.info.commands, ActionKind::SWITCH);
+        let write = plug.write.as_ref().unwrap();
+        assert_eq!(
+            write.payload(Action::TurnOff),
+            Some(json!({"state": "OFF"}))
+        );
+        assert_eq!(write.payload(Action::Open), None);
+
+        let blind = spec("z2m.0xa4c138f06a1b2c3d.cover");
+        assert_eq!(
+            blind.info.commands,
+            [
+                ActionKind::Open,
+                ActionKind::Close,
+                ActionKind::Stop,
+                ActionKind::SetPosition
+            ]
+        );
+        let write = blind.write.as_ref().unwrap();
+        assert_eq!(write.payload(Action::Stop), Some(json!({"state": "STOP"})));
+        assert_eq!(
+            write.payload(Action::SetPosition { position: 5 }),
+            Some(json!({"position": 5}))
+        );
+
+        // Sensors expose nothing settable.
+        let humidity = spec("z2m.0x00124b002f8a11d2.humidity");
+        assert!(humidity.info.commands.is_empty() && humidity.write.is_none());
     }
 }
