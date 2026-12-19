@@ -61,6 +61,8 @@ pub struct Config {
     #[serde(default)]
     pub z2m: Z2mConfig,
     #[serde(default)]
+    pub somfy: SomfyConfig,
+    #[serde(default)]
     pub shelly: ShellyConfig,
     #[serde(default)]
     pub history: HistoryConfig,
@@ -126,6 +128,39 @@ pub struct MqttConfig {
     pub client_id: String,
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u16,
+}
+
+/// Somfy RTS shades through an ESPSomfy-RTS bridge on the MQTT broker.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SomfyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The "root topic" set in the bridge's MQTT settings.
+    #[serde(default = "default_somfy_root_topic")]
+    pub root_topic: String,
+}
+
+impl Default for SomfyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            root_topic: default_somfy_root_topic(),
+        }
+    }
+}
+
+fn default_somfy_root_topic() -> String {
+    "somfy".into()
+}
+
+/// A topic prefix must be a plain topic: usable both to subscribe below
+/// it and to publish below it.
+fn is_plain_topic(topic: &str) -> bool {
+    !(topic.is_empty()
+        || topic.starts_with('/')
+        || topic.ends_with('/')
+        || topic.contains(['#', '+']))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -300,13 +335,29 @@ impl Config {
                 return invalid("z2m.enabled requires an [mqtt] section".into());
             }
             let topic = &self.z2m.base_topic;
-            if topic.is_empty()
-                || topic.starts_with('/')
-                || topic.ends_with('/')
-                || topic.contains(['#', '+'])
-            {
+            if !is_plain_topic(topic) {
                 return invalid(format!(
                     "z2m.base_topic {topic:?} must be a plain topic without wildcards or leading/trailing '/'"
+                ));
+            }
+        }
+
+        if self.somfy.enabled {
+            if self.mqtt.is_none() {
+                return invalid("somfy.enabled requires an [mqtt] section".into());
+            }
+            let topic = &self.somfy.root_topic;
+            if !is_plain_topic(topic) {
+                return invalid(format!(
+                    "somfy.root_topic {topic:?} must be a plain topic without wildcards or leading/trailing '/'"
+                ));
+            }
+            // Zigbee2MQTT's adapter reads everything below its base topic
+            // and would take the bridge's topics for Zigbee devices.
+            let z2m = &self.z2m.base_topic;
+            if self.z2m.enabled && (topic == z2m || topic.starts_with(&format!("{z2m}/"))) {
+                return invalid(format!(
+                    "somfy.root_topic {topic:?} must not be inside z2m.base_topic {z2m:?}"
                 ));
             }
         }
@@ -460,6 +511,35 @@ mod tests {
     fn password_without_username_is_rejected() {
         let err = Config::parse("[mqtt]\nhost = \"h\"", |_| Some("pw".into())).unwrap_err();
         assert!(err.to_string().contains("mqtt.username"));
+    }
+
+    #[test]
+    fn somfy_is_off_by_default_and_needs_mqtt() {
+        let config = Config::parse("", |_| None).unwrap();
+        assert!(!config.somfy.enabled);
+        assert_eq!(config.somfy.root_topic, "somfy");
+        assert!(invalid_message("[somfy]\nenabled = true").contains("[mqtt]"));
+
+        let mqtt = "[mqtt]\nhost = \"h\"\n";
+        let config = Config::parse(
+            &format!("{mqtt}[somfy]\nenabled = true\nroot_topic = \"home/shades\""),
+            |_| None,
+        )
+        .unwrap();
+        assert!(config.somfy.enabled);
+        assert_eq!(config.somfy.root_topic, "home/shades");
+        assert!(
+            invalid_message(&format!(
+                "{mqtt}[somfy]\nenabled = true\nroot_topic = \"somfy/\""
+            ))
+            .contains("root_topic")
+        );
+        assert!(
+            invalid_message(&format!(
+                "{mqtt}[z2m]\nenabled = true\n[somfy]\nenabled = true\nroot_topic = \"zigbee2mqtt/somfy\""
+            ))
+            .contains("must not be inside")
+        );
     }
 
     #[test]

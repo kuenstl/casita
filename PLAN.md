@@ -405649,3 +405649,168 @@ Deviations from the plan below:
   as a direct dependency; not done without asking.
 - Failed sends are retried three times (5 s, 30 s, 2 min).
 
+
+# Phase 4 (Matter): parked
+
+Not planned for now. Your Shelly devices speak Matter over the same Wi-Fi
+casita already uses to talk to them directly, with more detail (power,
+energy, calibration) and without an extra Node.js server. Matter becomes
+worth it with a device that offers no other local interface. Nothing was
+built.
+
+# Somfy RTS shades through an ESP32 bridge: plan
+
+Status: **implemented, not yet tried on a real bridge.** Differences from
+the plan as written below:
+
+- A shade is shown once its flip setting is known too, not only name and
+  position: the bridge already applies "flip position" to what it
+  publishes, so a position read before the setting could be upside down.
+- With "flip position" set the bridge publishes and accepts percent open,
+  which the hub passes through; without it the hub converts.
+- More types are left out than the two named: every type that only toggles
+  (firmware types 5, 9, 10, 14, 15, 16).
+- A shade deleted on the bridge is removed from the hub (the bridge clears
+  its retained topics).
+- `somfy.root_topic` must not sit inside `z2m.base_topic`.
+- Fixtures are written from the firmware source, not from a capture.
+
+## What this is
+
+Somfy RTS is a one-way 433.42 MHz radio protocol. casita does not get a
+radio. A small bridge does the radio work and casita talks to it over the
+MQTT broker that is already there:
+
+```
+casita  <-- MQTT (Mosquitto) -->  ESP32 + CC1101, ESPSomfy-RTS firmware  ~~ 433.42 MHz ~~>  motors
+                                                         ^~~~~~~~~~~ your Somfy remote (heard by the bridge)
+```
+
+The bridge runs [ESPSomfy-RTS](https://github.com/rstrouse/ESPSomfy-RTS),
+an existing open firmware. It is paired with each motor as one more
+remote, so the handheld remote keeps working. This is not ESPHome and
+needs no cloud.
+
+## Docs checked
+
+ESPSomfy-RTS README and wiki (hardware guide, integrations page), read
+today from its GitHub repository. Relevant facts:
+
+- Up to 32 shades and 16 groups per bridge.
+- It publishes below a root topic you choose: `<root>/status`
+  (`online` / `offline`, last will), and per shade
+  `<root>/shades/<id>/name`, `shadeType`, `position`, `direction`
+  (-1 up, 0 stopped, 1 down), `target`, `mypos` and more. Topics are
+  published at start and then on change.
+- It listens on `<root>/shades/<id>/direction/set` (-1, 0, 1) and
+  `<root>/shades/<id>/target/set` (0 to 100). The docs ask for QoS 0 and
+  no retain flag on these, otherwise commands are repeated when the bridge
+  reconnects.
+- Position is 0 = open, 100 = closed, unless "flip position" is set for
+  the shade. casita uses 0 = closed, 100 = open (as Shelly does).
+- It also hears the handheld remote and updates its position estimate.
+
+## What you need to buy and do (not code)
+
+1. **Hardware, about 15 to 25 EUR:** an ESP32 board with at least 4 MB
+   flash (for example an ESP32 DevKit / WROOM), a CC1101 module (the wiki
+   recommends the E07-M1101D with SMA antenna), 8 jumper wires, a USB power
+   supply. No soldering needed. Check the motor label says RTS; io motors
+   will not work.
+2. Flash the firmware and join it to your Wi-Fi (wiki: "Installing the
+   Firmware").
+3. In the bridge's web page: add each shade, pair it with its motor (you
+   press the program button on the existing remote once per shade), link
+   the existing remote so its presses are tracked, and set the travel
+   times so positions are right.
+4. In the bridge's MQTT settings: your Pi as broker, a user for it, root
+   topic `somfy`.
+5. `deploy/setup.sh` gets one more Mosquitto user (`somfy`) for the
+   bridge; for an existing setup the README gives the one command to add
+   it.
+
+## Limits you should know before buying
+
+- **No feedback from the motor.** RTS is one-way. Position is the
+  bridge's estimate from run time. It is right when the travel times are
+  set and the bridge hears every remote press; a press it misses, or a
+  shade stopped by an obstacle, leaves the estimate wrong until the next
+  full open or close.
+- **"Available" means the bridge is online**, not that the motor is
+  reachable. casita cannot know whether a motor received a command.
+- **Radio range** depends on where the bridge sits. Put it centrally.
+- I cannot test against real hardware here: the adapter is built against
+  the documented topics and a fake bridge. First contact with your bridge
+  may need a fix, as with the Shelly devices.
+
+## Design
+
+**New crate `hub-somfy`** (adapter name `somfy`), built like `hub-z2m`:
+it gets the subscribe side of the MQTT client and, only when the hub is
+not read-only, the publish side.
+
+- Config:
+
+  ```toml
+  [somfy]
+  enabled = true
+  root_topic = "somfy"   # as set in the bridge
+  ```
+
+  Requires `[mqtt]`, like `[z2m]`.
+- Subscribes to `<root>/status` and `<root>/shades/+/+`.
+- One cover entity per shade: `somfy.<bridge>.shade_<id>`, where
+  `<bridge>` is the root topic, so a second bridge with another root topic
+  would not clash. Name from `<root>/shades/<id>/name`. The entity appears
+  once name and position are known. Shade types garage door (1-button) and
+  dry contact are skipped with a log line; all others are covers.
+- State: `direction` gives opening / closing; when stopped, position 0 is
+  closed (after conversion), 100 open, anything else "stopped" with the
+  position. Position is converted to casita's scale (100 minus the
+  bridge's value); a shade with `flipPosition = true` is passed through
+  unconverted.
+- Availability: broker connected and `<root>/status` is `online`.
+- Commands: open, close, stop and set position, sent as `direction/set`
+  (-1, 1, 0) and `target/set`. Stop is only sent while the bridge reports
+  movement: on an RTS motor at rest the same radio button moves the shade
+  to its favourite position, which nobody expects from "stop". At rest,
+  stop is answered with success and sends nothing.
+- A command counts as accepted once it is handed to the broker; the tile
+  then follows what the bridge reports, as with Zigbee.
+- `read_only = true`: the adapter has no publisher, so nothing can be
+  sent (same mechanism as Zigbee2MQTT).
+- Groups, tilt, favourite ("my") position, sun and wind sensors: not in
+  this step. Say if you use any of them.
+
+**One change in `hub-mqtt`:** `publish` always uses QoS 1 today. The
+bridge wants QoS 0 for commands, so the publisher trait gets a delivery
+parameter (at most once / at least once). Zigbee2MQTT keeps QoS 1.
+
+**Dashboard, automations, rooms:** no change needed; shades are ordinary
+cover entities (`{ entity = "somfy.somfy.shade_1", do = "close" }`).
+
+**Simulator:** gets a pretend bridge with two shades so the dashboard can
+be tried without hardware.
+
+## New dependencies
+
+None.
+
+## Steps (each: fmt, clippy -D warnings, tests, small commits)
+
+1. `hub-mqtt`: delivery parameter on publish; mock broker records it.
+2. `hub-somfy`: topic parsing and state mapping, unit tests with topic
+   fixtures written from the docs (labelled as such).
+3. Adapter with discovery, availability and commands; integration tests
+   against the mock broker (bridge offline, broker restart, read-only,
+   stop at rest, flipped shade).
+4. Config, wiring in `hub-bin`, Mosquitto user in `deploy/`, simulator.
+5. README (hardware list, bridge setup, limits), DECISIONS.
+
+## How it will be checked
+
+- Unit and integration tests in CI, as before.
+- Dashboard run in Chromium against the simulator.
+- Not verifiable here: the real bridge and motors. After your first run
+  I would ask for a `--record` capture of the bridge's topics to replace
+  the fixtures written from the docs.

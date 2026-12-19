@@ -6,7 +6,7 @@ use hub_core::command::CommandGate;
 use hub_core::shutdown;
 use hub_mqtt::mock_broker::MockBroker;
 use hub_mqtt::{
-    Backoff, Message, MqttClient, MqttEvent, MqttOptions, MqttPublisher, MqttSubscriber,
+    Backoff, Delivery, Message, MqttClient, MqttEvent, MqttOptions, MqttPublisher, MqttSubscriber,
     Subscription,
 };
 use tokio::time::timeout;
@@ -230,7 +230,25 @@ async fn publishing_needs_a_write_token() {
     assert!(broker.received().is_empty());
 
     let token = CommandGate::new(false).authorize().unwrap();
-    client.publish(&token, "cmd/x", b"on", false).unwrap();
-    until("the publish arrived", || !broker.received().is_empty()).await;
-    assert_eq!(broker.received(), [("cmd/x".to_owned(), b"on".to_vec())]);
+    client
+        .publish(&token, "cmd/x", b"on", Delivery::AtLeastOnce, false)
+        .unwrap();
+    client
+        .publish(&token, "cmd/y", b"1", Delivery::AtMostOnce, false)
+        .unwrap();
+    until("the publishes arrived", || broker.received().len() == 2).await;
+    assert_eq!(
+        broker.received(),
+        [
+            ("cmd/x".to_owned(), b"on".to_vec()),
+            ("cmd/y".to_owned(), b"1".to_vec())
+        ]
+    );
+    assert_eq!(
+        broker.received_delivery(),
+        [
+            ("cmd/x".to_owned(), 1, false),
+            ("cmd/y".to_owned(), 0, false)
+        ]
+    );
 }

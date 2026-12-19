@@ -227,3 +227,27 @@ Short notes on design choices, newest last.
     dropped; the notification is in the database either way.
 68. **Dashboard checks in a browser are run by hand** (Playwright against
     the simulator), not in CI, to keep CI free of Node.
+69. **Matter is parked.** The Shelly devices here already speak a local
+    WebSocket API with more detail than Matter gives, and nothing else in
+    the house needs Matter. The plan stays in PLAN.md.
+70. **Somfy RTS goes through an ESPSomfy-RTS bridge over MQTT**, not a
+    radio on the Pi: no RTS code, rolling codes or radio driver in the hub,
+    and the bridge is another MQTT client like Zigbee2MQTT.
+71. **MQTT publishes choose their delivery.** Zigbee2MQTT commands stay at
+    least once. Somfy commands are at most once and never retained: a
+    repeated "My" press moves a shade that has already stopped.
+72. **`stop` on a resting Somfy shade is answered with success and sends
+    nothing.** The bridge's stop is the remote's "My" button, which would
+    send the shade to its favourite position. The cost: if the bridge
+    missed that a shade is moving, the hub's stop does nothing.
+73. **A Somfy shade is shown only when name, type, flip setting and
+    position are all known.** Retained topics arrive in any order; showing
+    earlier could record a position upside down and fire automations on it.
+74. **Somfy entity ids use the root topic and the bridge's shade id**
+    (`somfy.<root>.shade_<id>`): stable across renames. All shades of one
+    bridge share the device part, so rooms list shades one by one.
+75. **Toggle-only Somfy types and groups are not shown.** A cover needs up
+    and down; a group has no position of its own.
+76. **Somfy availability is the bridge's status topic** (with its last
+    will) and the broker connection. There is nothing else to go by: RTS
+    motors do not answer.

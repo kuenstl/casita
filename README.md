@@ -1,7 +1,8 @@
 # casita
 
 A small, single-binary home automation hub in Rust. It mirrors Shelly
-(Gen2 and later) and Zigbee2MQTT devices into one state store, keeps a history
+(Gen2 and later) devices, Zigbee2MQTT devices and Somfy RTS shades (through
+an ESP32 bridge) into one state store, keeps a history
 in SQLite, runs automations and serves its own dashboard with push
 notifications.
 
@@ -10,6 +11,9 @@ on real devices or a real phone.** The hub discovers Zigbee2MQTT and Shelly
 devices, mirrors their state, keeps history, serves an API and a dashboard,
 can switch Shelly relays, move Shelly covers and command Zigbee devices,
 runs automations from the config file and sends notifications by Web Push.
+Somfy RTS shades behind an ESPSomfy-RTS bridge are mirrored and moved the
+same way; that part is built against the bridge's firmware source and a
+pretend bridge only.
 With `read_only = true` (the default) it sends nothing to any device.
 See [PLAN.md](PLAN.md) for the plan and [DECISIONS.md](DECISIONS.md) for why
 things are the way they are.
@@ -116,6 +120,65 @@ configured on the devices. Entities look like
 - Shelly lights are mirrored but cannot be commanded yet.
 
 Not supported yet: Gen1 devices and battery devices that sleep.
+
+## Somfy RTS shades
+
+RTS is Somfy's one-way 433.42 MHz radio. The hub does not speak it. An
+[ESPSomfy-RTS](https://github.com/rstrouse/ESPSomfy-RTS) bridge does, and
+the hub talks to the bridge over MQTT. Motors labelled io (io-homecontrol)
+do not work with it.
+
+What you need, about 15 to 25 EUR: an ESP32 board with at least 4 MB flash,
+a CC1101 radio module (the bridge's wiki recommends the E07-M1101D with an
+SMA antenna), 8 jumper wires and a USB power supply.
+
+1. Flash the firmware and join the bridge to your Wi-Fi (its wiki:
+   "Installing the Firmware").
+2. On the bridge's web page add each shade, pair it with its motor, link
+   the existing remote so its presses are tracked, and set the travel times.
+3. In the bridge's MQTT settings enter the Pi as broker, user `somfy` with
+   `SOMFY_MQTT_PASSWORD` from `.env`, and root topic `somfy`. If
+   `deploy/setup.sh` ran before this user existed, add it (the command
+   asks for a password of your choice) and restart Mosquitto:
+
+   ```sh
+   docker compose exec mosquitto mosquitto_passwd /mosquitto/config/passwd somfy
+   docker compose restart mosquitto
+   ```
+
+4. In `casita.toml`:
+
+   ```toml
+   [somfy]
+   enabled = true
+   root_topic = "somfy"
+   ```
+
+Each shade becomes a cover such as `somfy.somfy.shade_1` (the middle part is
+the root topic, the number is the bridge's shade id) with `open`, `close`,
+`stop` and `set_position`. Put a single shade into a room with its full id.
+
+- **Position is the bridge's estimate.** The motor reports nothing back; the
+  bridge counts run time. It is right when the travel times are set and the
+  bridge hears every press of the remote. A missed press, or a shade
+  stopped by an obstacle, leaves it wrong until the next full open or close.
+- **Available means the bridge is online**, not that the motor got the
+  command.
+- Positions are percent open (0 closed, 100 open) like every other cover,
+  whatever the shade's "flip position" setting on the bridge is.
+- `stop` is the remote's "My" button, which sends a resting shade to its
+  favourite position. The hub therefore only passes `stop` on while the
+  bridge reports the shade as moving; at rest it answers `ok` and sends
+  nothing.
+- A shade shows up once the bridge has published its name, type, flip
+  setting and position. If one stays missing, check the bridge's firmware
+  is current and look at the topics with
+  `mosquitto_sub -v -t 'somfy/#'`.
+- Not shown: groups, and shade types that only toggle (one-button garage
+  doors and gates, dry contacts). Not supported: tilt, the favourite
+  position, sun and wind flags.
+- The hub sends commands once (QoS 0, not retained), as the bridge asks. A
+  command sent in the moment the bridge is restarting is lost.
 
 ## API
 
@@ -405,10 +468,10 @@ cargo run -p hub-bin -- --config sim.toml  # with the printed config saved as si
 curl localhost:8080/entities             # or open http://localhost:8080/
 ```
 
-The simulator is an MQTT broker with a pretend Zigbee2MQTT bridge plus one
-fake Shelly Plus 1PM. Humidity rises and falls, and the printed config has
+The simulator is an MQTT broker with a pretend Zigbee2MQTT bridge, a pretend
+ESPSomfy-RTS bridge with two shades, plus one fake Shelly Plus 1PM. Humidity rises and falls, and the printed config has
 two rooms and two automations that switch the Shelly with it and raise a
-notification. The pretend Zigbee plug and blind answer commands. The simulator prints every
+notification. The pretend Zigbee plug and blind and the two Somfy shades answer commands. The simulator prints every
 command it receives (`COMMAND ...`); with `read_only = true` there are none.
 To see real commands, set `read_only = false` and start the hub with
 `CASITA_API_TOKEN=some-long-token-here`.

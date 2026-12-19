@@ -19,6 +19,7 @@ use hub_history::History;
 use hub_mqtt::MqttClient;
 use hub_notify::{Push, VapidKey};
 use hub_shelly::{ShellyAdapter, ShellyOptions};
+use hub_somfy::SomfyAdapter;
 use hub_z2m::Z2mAdapter;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -275,6 +276,21 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             "z2m"
         });
         info!(base_topic = %config.z2m.base_topic, "zigbee2mqtt adapter started");
+    }
+
+    if config.somfy.enabled {
+        let mqtt = mqtt.clone().context("somfy needs an [mqtt] section")?;
+        let mut adapter =
+            SomfyAdapter::new(store.clone(), &config.somfy.root_topic, recorder.clone());
+        if !gate.is_read_only() {
+            adapter = adapter.with_commands(&commands, Arc::new(mqtt.clone()));
+        }
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            adapter.run(&mqtt, shutdown).await;
+            "somfy"
+        });
+        info!(root_topic = %config.somfy.root_topic, "somfy adapter started");
     }
 
     if config.shelly.enabled {

@@ -33,6 +33,8 @@ struct State {
     retained: Mutex<BTreeMap<String, Vec<u8>>>,
     clients: Mutex<HashMap<u64, Client>>,
     received: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Topic, QoS level and retain flag of each publish received.
+    delivery: Mutex<Vec<(String, u8, bool)>>,
     next_id: AtomicU64,
     accepted: AtomicUsize,
     stalled: AtomicBool,
@@ -121,6 +123,11 @@ impl MockBroker {
     }
 
     /// Every message published by a connected client, in order.
+    /// How each received publish was sent: topic, QoS level, retain flag.
+    pub fn received_delivery(&self) -> Vec<(String, u8, bool)> {
+        self.state.delivery.lock().unwrap().clone()
+    }
+
     pub fn received(&self) -> Vec<(String, Vec<u8>)> {
         self.state.received.lock().unwrap().clone()
     }
@@ -254,6 +261,11 @@ fn handle(packet: Packet, id: u64, state: &State, tx: &mpsc::UnboundedSender<Pac
                 .lock()
                 .unwrap()
                 .push((publish.topic.clone(), publish.payload.to_vec()));
+            state.delivery.lock().unwrap().push((
+                publish.topic.clone(),
+                publish.qos as u8,
+                publish.retain,
+            ));
             if publish.qos == QoS::AtLeastOnce {
                 let _ = tx.send(Packet::PubAck(PubAck::new(publish.pkid)));
             }
