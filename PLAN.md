@@ -317,3 +317,182 @@ Nothing else is added. Durations like `"5m"` are parsed by hand.
 
 Real relays and blinds. The first live test should be you switching one
 socket through the API with me reading the logs you send back.
+
+---
+
+# Phase 3 plan: dashboard (PWA) and notifications
+
+Status: **proposed, waiting for OK.** Nothing below is built yet.
+
+## Scope as agreed
+
+- Dashboard as a PWA in plain HTML, CSS and JavaScript, no build step,
+  embedded in the casita binary (still one file to deploy).
+- Devices grouped by rooms from `casita.toml`.
+- History charts for sensors, an automations page with the command log.
+- Notifications by Web Push from the installed PWA.
+- A `notify` action for automations.
+
+Not in this phase: device-offline alerts (not selected), editing automations
+or rooms in the browser (config stays in the file), user accounts.
+
+## What you need on your side
+
+Web Push only works under conditions the hub cannot provide by itself:
+
+1. **HTTPS.** Browsers allow service workers and push only on HTTPS. The
+   simplest way with your setup is `tailscale serve`, which gives the Pi a
+   `https://<pi>.<tailnet>.ts.net` address with a real certificate. The hub
+   keeps serving plain HTTP on port 8080; README will have the command.
+   On the LAN over plain `http://pi:8080` the dashboard works, but without
+   install and without push.
+2. **Outbound internet from the Pi** to the browser vendors' push servers
+   (`fcm.googleapis.com` for Chrome/Android, `web.push.apple.com` for
+   iPhone, `updates.push.services.mozilla.com` for Firefox). Every Web Push
+   goes through them; the content is end-to-end encrypted, they see only
+   that a message of some size was sent. If the internet is down, pushes do
+   not arrive. This is the one part of casita that is not local.
+3. **iPhone:** iOS 16.4 or later, and the dashboard added to the home screen
+   first; Safari gives no push to a normal tab.
+
+## Design
+
+**Serving the app (hub-api).** `GET /` and a handful of static files
+(`app.js`, `style.css`, `sw.js`, `manifest.webmanifest`, icons) compiled in
+with `include_str!` / `include_bytes!`. Strict `Content-Security-Policy`
+(own origin only, no inline script). No CDN, no external font: it must work
+with the internet down.
+
+**Dashboard.** One page, three views:
+
+- *Home:* a section per room; cards per entity. Switch: toggle. Cover:
+  open / stop / close and a position slider when positioning is available.
+  Sensor: value and unit; tap for a history chart (24 h / 7 d, plain SVG,
+  from the existing history endpoint). Unavailable entities are greyed out.
+- *Automations:* rules with enabled / dry-run state, last fired, and the
+  recent command log (`GET /commands`).
+- *Settings:* API token, notifications on/off for this device, test
+  notification, connection state.
+
+Live updates over the existing `/ws` stream, with reconnect. State shown is
+always the device's reported state (no optimistic toggles; a pending command
+shows a spinner until the report arrives or the command fails).
+Light and dark theme following the system. Works on a phone first.
+
+**Auth.** Reading stays open, as today. Anything that writes (commands,
+push subscription, test notification) needs the bearer token. The dashboard
+asks for it once in Settings and keeps it in the browser's local storage.
+Without a token the dashboard is a read-only view.
+
+**Rooms.**
+
+```toml
+[[room]]
+name = "Bathroom"
+members = ["z2m.0x00124b00aabbccdd", "shelly.shelly1pmg4-aabbcc.switch_0"]
+```
+
+A member is a device (`<adapter>.<device>`, all its entities) or a single
+entity id. Order in the file is the order on screen. Everything unassigned
+goes to "Other". New read endpoint `GET /rooms`. Optional
+`hidden = ["..."]` to keep noisy entities (link quality, battery voltage)
+off the dashboard.
+
+**Web Push (new crate `hub-notify`).**
+
+- The hub creates a VAPID key pair on first start and keeps it in the
+  database. `GET /push/key` hands the public key to the dashboard,
+  `POST /push/subscriptions` / `DELETE` store and remove a browser's
+  subscription (table `push_subscriptions`).
+- Sending: payload encrypted per RFC 8291 (`aes128gcm`), authorised per
+  RFC 8292 (VAPID), then an HTTPS POST to the subscription's endpoint.
+  I implement these two RFCs on top of audited primitives and test them
+  against the RFCs' own test vectors, plus a fake push service in the tests
+  that decrypts what the hub sent.
+- Endpoints are accepted only if they are HTTPS and on a known push service
+  host (Google, Apple, Mozilla, Microsoft), so a stolen token cannot make
+  the hub send requests to arbitrary addresses.
+- A subscription the push service reports as gone (404 / 410) is deleted.
+  Other failures are retried a few times with backoff, then logged.
+- Every notification is also written to a `notifications` table and shown
+  in the dashboard (`GET /notifications`), so nothing is lost when push
+  is not set up or the phone is offline.
+
+**Notify action.**
+
+```toml
+[[automation]]
+name = "Humidity warning"
+trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", above = 75, for = "10m" }
+action = [{ notify = "Bathroom humidity is {value} %", title = "casita" }]
+```
+
+`{value}` is the trigger entity's current value, `{name}` its name.
+Notifications are sent even while `read_only = true`: they do not touch any
+device, and it is the easiest way to see that a rule works. They count for
+the loop guard like any other action.
+
+## Decisions I need from you
+
+1. **VAPID private key in the database, not in an env var.** Your rule is
+   "secrets from env vars". This key is generated by the hub itself and must
+   stay the same forever (changing it silently breaks every subscription),
+   so I propose storing it in `casita.db`, which is already private data in
+   the Docker volume. Alternative: `CASITA_VAPID_PRIVATE_KEY` generated by
+   `deploy/setup.sh`. Say which you prefer.
+2. **Contact address.** Push services require a contact (`mailto:` or URL)
+   in every request; Apple rejects obviously fake ones. New required setting
+   `[notifications] contact = "mailto:you@example.com"` when push is used.
+   It is sent to Google/Apple/Mozilla with each push.
+
+## New dependencies (your approval requested)
+
+Web Push needs elliptic-curve crypto and an HTTPS client; neither is in the
+tree today.
+
+| Crate | For |
+| --- | --- |
+| `p256` | ECDH for payload encryption, ECDSA for VAPID |
+| `hkdf` | key derivation (RFC 8291) |
+| `aes-gcm` | payload encryption |
+| `getrandom` | secure random numbers for keys and salts |
+| `reqwest` (rustls, no default features) | HTTPS POST to the push services |
+
+`reqwest` is the heavy one: it brings a TLS stack (`rustls`, certificate
+roots). It reuses `hyper` and `tokio`, which are already there through axum.
+Alternatives: `ureq` (smaller, but blocking, so it would run on a helper
+thread), or the ready-made `web-push` crate (less code of mine, but more and
+older dependencies and less control). Base64 is done by hand (30 lines).
+`sha2` is already a dependency. Exact versions are checked on crates.io when
+I add them; the binary will grow by roughly 2 to 3 MB.
+
+Frontend: no dependencies at all.
+
+## Steps (each: fmt, clippy -D warnings, tests, small commits)
+
+1. Rooms: config, validation, `GET /rooms`.
+2. Static file serving with CSP; app shell, manifest, icons, service worker
+   (offline shell only).
+3. Home view: rooms, cards, live updates, commands with token.
+4. History charts.
+5. Automations view and command log.
+6. `hub-notify`: VAPID keys, RFC 8291 encryption, RFC 8292 header, tests
+   against RFC vectors.
+7. Subscriptions API, sender with retries and cleanup, notifications table,
+   fake push service tests.
+8. Dashboard: enable notifications, test button, notification list;
+   service worker shows pushes and opens the dashboard on tap.
+9. `notify` action in automations.
+10. Simulator support, README (incl. `tailscale serve`, iPhone install),
+    DECISIONS, end-to-end run.
+
+## How it will be checked
+
+- Rust: unit and integration tests as before, in CI.
+- Dashboard: driven in a real browser (Chromium via Playwright) against the
+  hub and simulator in this environment: render, live update, commands,
+  charts, at phone and desktop size, light and dark; screenshots attached to
+  the PR. These browser checks are run by me, not in CI (they would add
+  Node to the CI; say if you want that).
+- Not verifiable here: delivery through the real Google/Apple push servers,
+  installation on your phone, `tailscale serve`. README gets a checklist.
