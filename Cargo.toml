@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 hub-api = { path = "crates/hub-api" }
+hub-automation = { path = "crates/hub-automation" }
 hub-core = { path = "crates/hub-core" }
 hub-history = { path = "crates/hub-history" }
 hub-mqtt = { path = "crates/hub-mqtt" }
@@ -19,6 +20,9 @@ hub-z2m = { path = "crates/hub-z2m" }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bytes = "1"
+# Local time with daylight saving for automations. Reads the system time
+# zone database.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 mdns-sd = "0.23"
 # Pinned to 0.25.x on purpose; no TLS because the broker is local.

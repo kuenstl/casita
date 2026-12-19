@@ -33,6 +33,8 @@ struct State {
     nonce_epoch: AtomicU64,
     legacy_auth: AtomicBool,
     unresponsive: AtomicBool,
+    /// When set, every command is refused with this message.
+    command_error: Mutex<Option<String>>,
 }
 
 /// A nonce a connection was challenged with.
@@ -101,6 +103,7 @@ impl FakeShelly {
             nonce_epoch: AtomicU64::new(0),
             legacy_auth: AtomicBool::new(false),
             unresponsive: AtomicBool::new(false),
+            command_error: Mutex::default(),
         });
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(accept_loop(listener, Arc::clone(&state), stopped));
@@ -182,6 +185,17 @@ impl FakeShelly {
         self.state.nonce_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Makes the device refuse every command with `message` (`None` to
+    /// accept them again), like a relay in overpower protection.
+    pub fn refuse_commands(&self, message: Option<&str>) {
+        *self.state.command_error.lock().unwrap() = message.map(str::to_owned);
+    }
+
+    /// The current value of one status field, e.g. `("switch:0", "output")`.
+    pub fn status(&self, component: &str, field: &str) -> Value {
+        self.state.status.lock().unwrap()[component][field].clone()
+    }
+
     /// Closes everything, like a power cut. Returns the port so the device
     /// can "boot" again with [`FakeShelly::start_with`].
     pub async fn stop(self) -> u16 {
@@ -231,6 +245,8 @@ async fn serve(stream: TcpStream, state: Arc<State>, mut stop: watch::Receiver<b
             }
             message = socket.next() => {
                 let Some(Ok(message)) = message else { break };
+                // A frame that raced with becoming unresponsive is lost too.
+                if state.unresponsive.load(Ordering::SeqCst) { continue }
                 let Message::Text(text) = message else { continue };
                 let Ok(request) = serde_json::from_str::<Value>(text.as_str()) else { continue };
                 let reply = respond(&state, &request, &mut nonce);
@@ -291,9 +307,74 @@ fn respond(state: &State, request: &Value, issued: &mut Option<Issued>) -> Value
         "Shelly.GetDeviceInfo" => reply["result"] = state.info.clone(),
         "Shelly.GetConfig" => reply["result"] = state.config.lock().unwrap().clone(),
         "Shelly.GetStatus" => reply["result"] = Value::Object(state.status.lock().unwrap().clone()),
-        _ => reply["error"] = json!({"code": 404, "message": "No handler for method"}),
+        _ => match command(state, method, &request["params"]) {
+            Ok(result) => reply["result"] = result,
+            Err((code, message)) => reply["error"] = json!({"code": code, "message": message}),
+        },
     }
     reply
+}
+
+/// Executes `Switch.*` and `Cover.*` the way a device does: the status
+/// changes and the change is announced with `NotifyStatus`.
+fn command(state: &State, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    let Some((kind, verb)) = method.split_once('.') else {
+        return Err((404, "No handler for method".into()));
+    };
+    let component = format!("{}:{}", kind.to_ascii_lowercase(), params["id"]);
+    let current = state.status.lock().unwrap().get(&component).cloned();
+    let known = matches!(method, "Switch.Set" | "Switch.Toggle")
+        || matches!(
+            method,
+            "Cover.Open" | "Cover.Close" | "Cover.Stop" | "Cover.GoToPosition"
+        );
+    if !known {
+        return Err((404, "No handler for method".into()));
+    }
+    let Some(current) = current else {
+        return Err((
+            -105,
+            format!("Argument 'id', value {} not found!", params["id"]),
+        ));
+    };
+    if let Some(message) = state.command_error.lock().unwrap().clone() {
+        return Err((-1, message));
+    }
+    let (delta, result) = match (kind, verb) {
+        ("Switch", "Set") => {
+            let Some(on) = params["on"].as_bool() else {
+                return Err((-103, "Missing required argument 'on'!".into()));
+            };
+            (json!({"output": on}), json!({"was_on": current["output"]}))
+        }
+        ("Switch", _) => {
+            let was_on = current["output"].as_bool().unwrap_or(false);
+            (json!({"output": !was_on}), json!({"was_on": was_on}))
+        }
+        ("Cover", "Open") => (json!({"state": "open", "current_pos": 100}), Value::Null),
+        ("Cover", "Close") => (json!({"state": "closed", "current_pos": 0}), Value::Null),
+        ("Cover", "Stop") => (json!({"state": "stopped"}), Value::Null),
+        _ => {
+            if current["pos_control"] != json!(true) {
+                return Err((-1, "Cover is not calibrated".into()));
+            }
+            let Some(pos) = params["pos"].as_u64().filter(|pos| *pos <= 100) else {
+                return Err((-105, "Argument 'pos' is invalid".into()));
+            };
+            let motion = match pos {
+                0 => "closed",
+                100 => "open",
+                _ => "stopped",
+            };
+            (json!({"state": motion, "current_pos": pos}), Value::Null)
+        }
+    };
+    let mut patch = Map::new();
+    patch.insert(component, delta);
+    merge(&mut state.status.lock().unwrap(), &patch);
+    patch.insert("ts".into(), json!(1_707_326_950.0));
+    state.notify("NotifyStatus", Value::Object(patch));
+    Ok(result)
 }
 
 /// Checks an `auth` object the way the documentation describes: firmware

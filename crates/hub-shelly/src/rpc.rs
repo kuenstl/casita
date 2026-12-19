@@ -1,11 +1,9 @@
 //! JSON-RPC frames as spoken on a Shelly's `/rpc` WebSocket.
 
+use hub_core::command::{Action, WriteToken};
 use serde_json::{Value, json};
 
-/// Every RPC method this crate is able to send. All of them only read.
-///
-/// A method that changes a device must not be added here without also
-/// requiring a `hub_core::command::WriteToken` to send it.
+/// The RPC methods that only read. Anyone may send them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     GetDeviceInfo,
@@ -25,10 +23,70 @@ impl Method {
     }
 }
 
+/// The component a command acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Switch { id: u64 },
+    Cover { id: u64 },
+}
+
+/// One RPC call, ready to send. A call that reads is made from a
+/// [`Method`]; a call that changes the device can only be made with
+/// [`Call::write`], which demands a [`WriteToken`]. The fields are private
+/// so there is no third way.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    method: &'static str,
+    params: Option<Value>,
+}
+
+impl From<Method> for Call {
+    fn from(method: Method) -> Self {
+        Self {
+            method: method.as_str(),
+            params: None,
+        }
+    }
+}
+
+impl Call {
+    /// The call that performs `action` on `target`, or `None` if the
+    /// component has no such action.
+    pub fn write(_proof: &WriteToken, target: Target, action: Action) -> Option<Self> {
+        let (method, params) = match (target, action) {
+            (Target::Switch { id }, Action::TurnOn) => {
+                ("Switch.Set", json!({"id": id, "on": true}))
+            }
+            (Target::Switch { id }, Action::TurnOff) => {
+                ("Switch.Set", json!({"id": id, "on": false}))
+            }
+            (Target::Switch { id }, Action::Toggle) => ("Switch.Toggle", json!({"id": id})),
+            (Target::Cover { id }, Action::Open) => ("Cover.Open", json!({"id": id})),
+            (Target::Cover { id }, Action::Close) => ("Cover.Close", json!({"id": id})),
+            (Target::Cover { id }, Action::Stop) => ("Cover.Stop", json!({"id": id})),
+            (Target::Cover { id }, Action::SetPosition { position }) => {
+                ("Cover.GoToPosition", json!({"id": id, "pos": position}))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            method,
+            params: Some(params),
+        })
+    }
+
+    pub fn method(&self) -> &'static str {
+        self.method
+    }
+}
+
 /// Builds a request frame. The `src` is what the device addresses its
 /// notifications to, so it must be present on the first request.
-pub fn request(id: u64, src: &str, method: Method, auth: Option<Value>) -> String {
-    let mut frame = json!({ "id": id, "src": src, "method": method.as_str() });
+pub fn request(id: u64, src: &str, call: &Call, auth: Option<Value>) -> String {
+    let mut frame = json!({ "id": id, "src": src, "method": call.method });
+    if let Some(params) = &call.params {
+        frame["params"] = params.clone();
+    }
     if let Some(auth) = auth {
         frame["auth"] = auth;
     }
@@ -115,7 +173,7 @@ mod tests {
     #[test]
     fn request_shape() {
         let plain: Value =
-            serde_json::from_str(&request(7, "casita-1", Method::GetStatus, None)).unwrap();
+            serde_json::from_str(&request(7, "casita-1", &Method::GetStatus.into(), None)).unwrap();
         assert_eq!(
             plain,
             json!({"id": 7, "src": "casita-1", "method": "Shelly.GetStatus"})
@@ -123,7 +181,7 @@ mod tests {
         let with_auth: Value = serde_json::from_str(&request(
             8,
             "casita-1",
-            Method::GetConfig,
+            &Method::GetConfig.into(),
             Some(json!({"nc": "00000001"})),
         ))
         .unwrap();
@@ -174,5 +232,46 @@ mod tests {
         );
         assert_eq!(parse_frame("{}").unwrap(), Frame::Other);
         assert!(parse_frame("garbage").is_err());
+    }
+
+    #[test]
+    fn write_calls_need_a_token_and_fit_their_component() {
+        use hub_core::command::CommandGate;
+        let token = CommandGate::new(false).authorize().unwrap();
+        let frame = |target, action| -> Value {
+            let call = Call::write(&token, target, action).unwrap();
+            serde_json::from_str(&request(1, "c", &call, None)).unwrap()
+        };
+        assert_eq!(
+            frame(Target::Switch { id: 0 }, Action::TurnOn),
+            json!({"id": 1, "src": "c", "method": "Switch.Set", "params": {"id": 0, "on": true}})
+        );
+        assert_eq!(
+            frame(Target::Switch { id: 1 }, Action::Toggle)["method"],
+            "Switch.Toggle"
+        );
+        assert_eq!(
+            frame(
+                Target::Cover { id: 0 },
+                Action::SetPosition { position: 40 }
+            ),
+            json!({"id": 1, "src": "c", "method": "Cover.GoToPosition",
+                   "params": {"id": 0, "pos": 40}})
+        );
+        for (action, method) in [
+            (Action::Open, "Cover.Open"),
+            (Action::Close, "Cover.Close"),
+            (Action::Stop, "Cover.Stop"),
+        ] {
+            assert_eq!(frame(Target::Cover { id: 2 }, action)["method"], method);
+        }
+        assert_eq!(
+            Call::write(&token, Target::Switch { id: 0 }, Action::Open),
+            None
+        );
+        assert_eq!(
+            Call::write(&token, Target::Cover { id: 0 }, Action::TurnOn),
+            None
+        );
     }
 }

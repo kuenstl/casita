@@ -286,6 +286,7 @@ mod tests {
             },
             class: None,
             unit: None,
+            commands: Vec::new(),
         }
     }
 

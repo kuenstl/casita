@@ -162,3 +162,158 @@ sensors, your Shelly models).
 - `docker build` of the image; `docker compose config` validation.
 - Not verifiable here: real devices, mDNS on your LAN, the Pi itself. README
   gets a short checklist for you to run on the Pi.
+
+---
+
+# Phase 2 plan: commands and automations
+
+Status: **implemented** (approved 2026-12-19, `jiff` included). Checked with
+unit and integration tests and an end-to-end run against the simulator in
+both modes; not yet tried on real devices.
+
+Deviations from the plan as written below:
+
+- An automation action is checked against the entity's *kind* at startup,
+  not its command list (restored entities have none until their adapter is
+  back).
+- API status codes gained 503 `no_adapter`.
+- A request with a missing or wrong token is not written to the audit log.
+- Added after review: `hysteresis` on threshold triggers, and a threshold
+  already passed at startup fires (the plan said it would not).
+
+## Scope as agreed
+
+- Commands for: Shelly switches (1PM Gen4 sockets), Shelly covers (2PM in
+  cover mode, blinds) and Zigbee devices through Zigbee2MQTT.
+- Automation triggers: state change and time of day. No sun events, no
+  button events yet (the trigger type is an enum, so they can be added).
+- Automations live in `casita.toml` as `[[automation]]`, applied on restart.
+- Write endpoints need a bearer token from `CASITA_API_TOKEN`; reads stay open.
+
+You wrote "2PM Gen5". The adapter does not care about the generation (any
+Gen2+ device speaks the same RPC), so this needs no special handling; I only
+need a `--record` capture or `Shelly.GetStatus` output of that device to add
+it as a fixture.
+
+Shelly lights (`Light.Set`) are left out: you did not select them. The action
+type has room for them.
+
+## Design
+
+**Commands (hub-core).** `Command { entity, action }` with
+`Action = TurnOn | TurnOff | Toggle | Open | Close | Stop | SetPosition(0..=100)`.
+A `CommandRouter` is the only way to send one:
+
+1. look up the entity; reject unknown, unavailable, or wrong kind
+   (`open` on a switch);
+2. `CommandGate::authorize()`; with `read_only = true` this fails here and
+   no adapter code runs;
+3. hand command + `WriteToken` to the owning adapter over a channel and wait
+   for its answer with a timeout (5 s).
+
+State is never set optimistically. The store changes only when the device
+reports its new state, exactly as in Phase 1. A command's result says
+"accepted by the device", not "state changed".
+
+**Shelly.** The RPC `Method` enum gains `Switch.Set`, `Switch.Toggle`,
+`Cover.Open`, `Cover.Close`, `Cover.Stop`, `Cover.GoToPosition`. These
+variants can only be constructed with a `&WriteToken`; the three `Get*`
+methods stay token-free. The session task takes commands from a channel
+between notifications. `GoToPosition` is refused locally when the cover
+reports it is not calibrated (`pos_control = false`). Parameters are checked
+against the official docs before coding.
+
+**Zigbee2MQTT.** Publish to `<base>/<friendly_name>/set` through the existing
+`MqttPublisher` (which already requires the token). Only exposes whose
+`access` has the "set" bit become commandable; payloads use the expose's own
+`value_on` / `value_off` / property name. Your two humidity sensors expose
+nothing settable, so this path is tested against the mock broker only until
+you own a Zigbee actuator. I will say so in the README.
+
+**API.** `POST /entities/{id}/command` with `{"action":"turn_on"}` or
+`{"action":"set_position","position":40}`. Requires
+`Authorization: Bearer <CASITA_API_TOKEN>` (constant-time compare).
+Answers: 200 accepted, 401 no/wrong token, 403 hub is read-only,
+404 unknown entity, 409 unavailable, 422 action does not fit the entity,
+502 device refused, 504 no answer. Entities gain a `commands` list so a
+client knows what each accepts. With `read_only = false` and no token set
+the hub refuses to start.
+
+**Automations (new crate `hub-automation`).**
+
+```toml
+[[automation]]
+name = "Bathroom fan on"
+trigger = { entity = "z2m.0x00124b00aabbccdd.humidity", above = 70, for = "5m" }
+action = [{ entity = "shelly.shelly1pmg4-aabbcc.switch_0", do = "turn_on" }]
+
+[[automation]]
+name = "Blinds down at night"
+trigger = { at = "21:30", days = ["mon", "tue", "wed", "thu", "fri"] }
+condition = [{ entity = "shelly.shelly2pm-ddeeff.cover_0", state = "open" }]
+action = [{ entity = "shelly.shelly2pm-ddeeff.cover_0", do = "close" }]
+```
+
+- State trigger: `to` / `from` for on/off and cover states, `above` / `below`
+  for numbers, optional `for` (must hold that long; restarts when it stops
+  holding). Fires on the edge, not on every report. A state that is already
+  true at startup does not fire. An entity becoming unavailable cancels a
+  pending `for`.
+- Time trigger: `at = "HH:MM"` local time, optional `days`. Missed times
+  (hub was down) are not replayed.
+- Conditions: all must hold; entity state/threshold, or a time window
+  (`after` / `before`).
+- Actions: commands in order, each optionally with `delay = "30s"`. A failed
+  action is logged and the rest still run.
+- Guard: an automation that fires more than 20 times in a minute is disabled
+  until restart, with an error log (protects relays from a feedback loop).
+- **Dry run:** with `read_only = true` automations are evaluated and log
+  "would run …" but send nothing. This lets you check rules next to Home
+  Assistant before going live.
+- Config errors (bad syntax, unknown action, action that cannot fit the
+  entity kind) stop the hub at startup. Unknown entity ids only warn, since
+  devices can appear later.
+- `GET /automations` lists each rule with last fired time and whether it is
+  disabled.
+
+**Audit.** Every command attempt (API or automation, sent, refused or dry
+run) is logged and written to a new `commands` table with source, entity,
+action and result; `GET /commands?limit=` reads it. Same retention as history.
+
+**Going live.** `read_only` stays the single switch. README gets a short
+checklist: dry-run first, then set `read_only = false` and
+`CASITA_API_TOKEN`. Two hubs commanding the same device do not conflict at
+protocol level, but automations for the same thing should exist in only one
+of casita and Home Assistant.
+
+## New dependency (your approval requested)
+
+- **`jiff`** for local time with daylight saving (time-of-day triggers and
+  windows). It reads the system time zone database; I will check that the
+  distroless image ships one and otherwise enable jiff's bundled copy. New
+  config: `timezone = "Europe/Vienna"` (default: system zone).
+  Alternative: `chrono` + `chrono-tz` (two crates, larger). Without any such
+  crate only UTC times would be possible, which breaks twice a year.
+
+Nothing else is added. Durations like `"5m"` are parsed by hand.
+
+## Steps (each: fmt, clippy -D warnings, tests, small commits)
+
+1. hub-core: `Command`, `Action`, `CommandRouter`, per-entity `commands`; tests
+   incl. read-only refusal before any adapter is reached.
+2. hub-shelly: mutating methods behind the token, command channel, fake
+   device answers `Switch.*` / `Cover.*`; tests for success, device error,
+   timeout, uncalibrated cover, and that read-only sends nothing.
+3. hub-z2m: settable exposes, `/set` publishing; mock-broker tests.
+4. hub-api: token auth, `POST …/command`, status codes.
+5. Audit table and `GET /commands`.
+6. hub-automation: config parsing + validation, state triggers with `for`,
+   conditions, actions, loop guard, dry run; tested with a fake clock.
+7. Time triggers and windows with `jiff`; DST tests.
+8. Wiring in hub-bin, `GET /automations`, simulator support, README,
+   DECISIONS, end-to-end run against the simulator in both modes.
+
+## Not verifiable here
+
+Real relays and blinds. The first live test should be you switching one
+socket through the API with me reading the logs you send back.

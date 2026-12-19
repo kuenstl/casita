@@ -1,11 +1,14 @@
 //! Shelly Gen2+ adapter: finds devices via mDNS or config, connects to each
 //! device's WebSocket RPC endpoint and mirrors its status into the hub.
 //!
-//! Read-only: the only RPC methods this crate can send are the ones in
-//! [`rpc::Method`], all of which only read.
+//! Reading needs no permission: [`rpc::Method`] lists the read methods.
+//! A call that changes a device can only be built with a
+//! `hub_core::command::WriteToken` (see [`rpc::Call::write`]), and commands
+//! only arrive if the adapter was given a router with `with_commands`.
 //!
-//! Protocol reference: the aioshelly library (used by Home Assistant) and the
-//! real device payloads in `tests/fixtures`.
+//! Protocol reference: the official Shelly Gen2+ API docs, with the
+//! aioshelly library as a second opinion, and the real device payloads in
+//! `tests/fixtures`.
 
 mod adapter;
 pub mod auth;

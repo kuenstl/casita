@@ -1,16 +1,19 @@
 //! SQLite history of state changes, plus the last known state of every
-//! entity so the hub has something to show right after a restart.
+//! entity so the hub has something to show right after a restart, and the
+//! audit log of command attempts.
 
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use hub_core::command::{Command, CommandRecord};
 use hub_core::entity::{Entity, EntityId, EntityInfo, EntityState, Timestamp};
 use hub_core::shutdown::Shutdown;
 use hub_core::store::{Change, Event, StateStore};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -40,6 +43,17 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (entity_id, ts)
     ) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS history_ts ON history (ts)",
+    // Audit log: one row per command attempt, sent or not.
+    "CREATE TABLE IF NOT EXISTS commands (
+        seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts        INTEGER NOT NULL,
+        source    TEXT    NOT NULL,
+        entity_id TEXT    NOT NULL,
+        action    TEXT    NOT NULL,
+        result    TEXT    NOT NULL,
+        detail    TEXT
+    )",
+    "CREATE INDEX IF NOT EXISTS commands_ts ON commands (ts)",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -159,13 +173,74 @@ impl History {
         Ok(points)
     }
 
-    /// Deletes history older than `cutoff`. Returns the number of rows.
+    /// Deletes history and audit rows older than `cutoff`. Returns the
+    /// number of rows.
     pub async fn purge_before(&self, cutoff: Timestamp) -> Result<u64, HistoryError> {
-        let done = sqlx::query("DELETE FROM history WHERE ts < ?")
-            .bind(cutoff.millis())
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected())
+        let mut rows = 0;
+        for statement in [
+            "DELETE FROM history WHERE ts < ?",
+            "DELETE FROM commands WHERE ts < ?",
+        ] {
+            let done = sqlx::query(statement)
+                .bind(cutoff.millis())
+                .execute(&self.pool)
+                .await?;
+            rows += done.rows_affected();
+        }
+        Ok(rows)
+    }
+
+    /// Appends one command attempt to the audit log.
+    pub async fn write_command(&self, record: &CommandRecord) -> Result<(), HistoryError> {
+        sqlx::query(
+            "INSERT INTO commands (ts, source, entity_id, action, result, detail)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(record.at.millis())
+        .bind(&record.source)
+        .bind(record.command.entity.as_str())
+        .bind(to_json(&record.command.action))
+        .bind(&record.result)
+        .bind(&record.detail)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The most recent command attempts, newest first.
+    pub async fn commands(&self, limit: Option<u32>) -> Result<Vec<CommandRecord>, HistoryError> {
+        let limit = limit.unwrap_or(100).clamp(1, MAX_LIMIT);
+        let rows = sqlx::query(
+            "SELECT ts, source, entity_id, action, result, detail FROM commands
+             ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let entity: String = row.try_get("entity_id")?;
+            let action: String = row.try_get("action")?;
+            let (Ok(entity), Ok(action)) =
+                (EntityId::parse(&entity), serde_json::from_str(&action))
+            else {
+                continue;
+            };
+            records.push(CommandRecord {
+                at: Timestamp(row.try_get("ts")?),
+                source: row.try_get("source")?,
+                command: Command { entity, action },
+                result: row.try_get("result")?,
+                detail: row.try_get("detail")?,
+            });
+        }
+        Ok(records)
+    }
+
+    async fn audit(&self, record: &CommandRecord) {
+        if let Err(err) = self.write_command(record).await {
+            error!("audit log: write failed: {err}");
+        }
     }
 
     /// Writes a batch of events in one transaction.
@@ -224,18 +299,20 @@ impl History {
     }
 
     /// Starts the task that records every change on the store's bus and
-    /// enforces retention. The subscription is taken before this returns,
+    /// every command attempt on `audit`, and enforces retention. The subscription is taken before this returns,
     /// so nothing that happens afterwards is missed. On shutdown it writes
     /// what is still queued, then stops.
     pub fn spawn_writer(
         &self,
         store: &StateStore,
+        audit: Option<broadcast::Receiver<CommandRecord>>,
         retention: Duration,
         shutdown: Shutdown,
     ) -> JoinHandle<()> {
         let history = self.clone();
         let store = store.clone();
         let mut events = store.subscribe();
+        let mut audit = audit;
         tokio::spawn(async move {
             let mut batch: Vec<Event> = Vec::new();
             let mut flush = tokio::time::interval(FLUSH_INTERVAL);
@@ -248,7 +325,25 @@ impl History {
                         while let Ok(event) = events.try_recv() {
                             batch.push(event);
                         }
+                        while let Some(Ok(record)) = audit.as_mut().map(|rx| rx.try_recv()) {
+                            history.audit(&record).await;
+                        }
                         stop = true;
+                    }
+                    record = async {
+                        match audit.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match record {
+                            Ok(record) => history.audit(&record).await,
+                            Err(RecvError::Lagged(missed)) => {
+                                warn!(missed, "audit log fell behind");
+                            }
+                            Err(RecvError::Closed) => audit = None,
+                        }
+                        continue;
                     }
                     event = events.recv() => match event {
                         Ok(event) => {
@@ -339,6 +434,7 @@ mod tests {
             },
             class: Some("humidity".into()),
             unit: Some("%".into()),
+            commands: Vec::new(),
         }
     }
 
@@ -535,7 +631,7 @@ mod tests {
         let history = History::open(&db.0).await.unwrap();
         let store = StateStore::default();
         let (trigger, shutdown) = shutdown::channel();
-        let writer = history.spawn_writer(&store, Duration::from_secs(86_400), shutdown);
+        let writer = history.spawn_writer(&store, None, Duration::from_secs(86_400), shutdown);
 
         let humidity = info("humidity");
         store.upsert(humidity.clone());
@@ -577,7 +673,7 @@ mod tests {
 
         let (trigger, shutdown) = shutdown::channel();
         // The purge runs once right at start, then hourly.
-        let writer = history.spawn_writer(&store, Duration::from_secs(86_400), shutdown);
+        let writer = history.spawn_writer(&store, None, Duration::from_secs(86_400), shutdown);
         let purged = async {
             loop {
                 let points = history
@@ -608,5 +704,55 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(mode, "wal");
+    }
+
+    #[tokio::test]
+    async fn command_attempts_are_logged_and_purged() {
+        use hub_core::command::{Action, CommandGate, CommandRouter};
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let store = StateStore::default();
+        let router = CommandRouter::new(store.clone(), CommandGate::new(true));
+        let (trigger, shutdown) = shutdown::channel();
+        let writer = history.spawn_writer(
+            &store,
+            Some(router.audit()),
+            Duration::from_secs(86_400),
+            shutdown,
+        );
+
+        let command = |action| Command {
+            entity: EntityId::new("test", "dev1", "blind"),
+            action,
+        };
+        let _ = router.dry_run("automation:Night", command(Action::Close));
+        let _ = router
+            .send("api", command(Action::SetPosition { position: 40 }))
+            .await;
+        trigger.trigger();
+        writer.await.unwrap();
+
+        let records = history.commands(None).await.unwrap();
+        assert_eq!(records.len(), 2);
+        // Newest first; both failed because the entity does not exist.
+        assert_eq!(records[0].source, "api");
+        assert_eq!(
+            records[0].command.action,
+            Action::SetPosition { position: 40 }
+        );
+        assert_eq!(records[0].result, "unknown_entity");
+        assert!(
+            records[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("unknown entity")
+        );
+        assert_eq!(records[1].source, "automation:Night");
+        assert_eq!(history.commands(Some(1)).await.unwrap().len(), 1);
+
+        let later = Timestamp(Timestamp::now().millis() + 1000);
+        assert_eq!(history.purge_before(later).await.unwrap(), 2);
+        assert!(history.commands(None).await.unwrap().is_empty());
     }
 }

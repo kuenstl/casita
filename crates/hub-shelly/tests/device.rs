@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hub_core::backoff::Backoff;
-use hub_core::entity::{Entity, EntityId, EntityState, SensorValue};
+use hub_core::command::{Action, ActionKind, Command, CommandError, CommandGate, CommandRouter};
+use hub_core::entity::{CoverMotion, Entity, EntityId, EntityState, SensorValue};
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
 use hub_shelly::fake_device::FakeShelly;
@@ -15,6 +16,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const SWITCH: &str = "shelly.shellyplus1pm-aabbccddeeff.switch_0";
+const COVER: &str = "shelly.shelly2pmg3-aabbccddeeff.cover_0";
 const POWER: &str = "shelly.shellyplus1pm-aabbccddeeff.switch_0_power";
 
 fn fixture(name: &str) -> Value {
@@ -50,18 +52,34 @@ fn options(devices: &[String], password: Option<&str>) -> ShellyOptions {
 
 struct Hub {
     store: StateStore,
+    router: CommandRouter,
     trigger: ShutdownTrigger,
     task: JoinHandle<()>,
 }
 
 impl Hub {
     fn start(options: ShellyOptions, discovered: Option<mpsc::Receiver<Discovered>>) -> Self {
+        Self::start_gated(options, discovered, false)
+    }
+
+    fn start_gated(
+        options: ShellyOptions,
+        discovered: Option<mpsc::Receiver<Discovered>>,
+        read_only: bool,
+    ) -> Self {
         let store = StateStore::default();
         let (trigger, shutdown) = shutdown::channel();
-        let adapter = ShellyAdapter::new(store.clone(), options, None, shutdown);
+        let router = CommandRouter::with_timeout(
+            store.clone(),
+            CommandGate::new(read_only),
+            Duration::from_millis(1500),
+        );
+        let adapter =
+            ShellyAdapter::new(store.clone(), options, None, shutdown).with_commands(&router);
         let task = tokio::spawn(adapter.run(discovered));
         Self {
             store,
+            router,
             trigger,
             task,
         }
@@ -84,6 +102,21 @@ impl Hub {
             Some(EntityState::Sensor {
                 value: SensorValue::Number(n),
             }) => Some(*n),
+            _ => None,
+        }
+    }
+
+    async fn send(&self, entity: &str, action: Action) -> Result<(), CommandError> {
+        let command = Command {
+            entity: EntityId::parse(entity).unwrap(),
+            action,
+        };
+        self.router.send("test", command).await
+    }
+
+    fn cover(&self) -> Option<(CoverMotion, Option<u8>)> {
+        match self.entity(COVER)?.state {
+            Some(EntityState::Cover { motion, position }) => Some((motion, position)),
             _ => None,
         }
     }
@@ -451,5 +484,216 @@ async fn unreachable_address_keeps_retrying_quietly() {
     })
     .await;
     drop(device);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn switch_commands_reach_the_device_and_come_back_as_state() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    assert_eq!(
+        hub.entity(SWITCH).unwrap().info.commands,
+        ActionKind::SWITCH
+    );
+    assert!(hub.entity(POWER).unwrap().info.commands.is_empty());
+
+    hub.send(SWITCH, Action::TurnOn).await.unwrap();
+    assert_eq!(device.status("switch:0", "output"), json!(true));
+    until("the device reported on", || {
+        hub.switch() == Some((true, true))
+    })
+    .await;
+
+    hub.send(SWITCH, Action::Toggle).await.unwrap();
+    until("the device reported off", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    hub.send(SWITCH, Action::TurnOff).await.unwrap();
+    let calls = device.calls();
+    assert_eq!(
+        calls[calls.len() - 3..],
+        ["Switch.Set", "Switch.Toggle", "Switch.Set"]
+    );
+    assert_eq!(device.accepted_count(), 1);
+
+    // Sensors take no commands, and neither do switches take cover ones.
+    assert_eq!(
+        hub.send(POWER, Action::TurnOn).await.unwrap_err().code(),
+        "unsupported"
+    );
+    assert_eq!(
+        hub.send(SWITCH, Action::Open).await.unwrap_err().code(),
+        "unsupported"
+    );
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn commands_work_with_digest_auth() {
+    let device = plus1pm(0, Some("secret")).await;
+    let hub = Hub::start(options(&[device.address()], Some("secret")), None);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+    hub.send(SWITCH, Action::TurnOn).await.unwrap();
+    // Also right after the nonce expired.
+    device.expire_nonces();
+    hub.send(SWITCH, Action::TurnOff).await.unwrap();
+    assert_eq!(device.status("switch:0", "output"), json!(false));
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn read_only_hub_sends_no_command() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start_gated(options(&[device.address()], None), None, true);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+
+    for action in [Action::TurnOn, Action::Toggle] {
+        assert_eq!(
+            hub.send(SWITCH, action).await.unwrap_err().code(),
+            "read_only"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_only_read_calls(&device);
+    assert_eq!(device.status("switch:0", "output"), json!(false));
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn a_device_refusal_is_reported_and_keeps_the_session() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+
+    device.refuse_commands(Some("Overpower protection"));
+    assert_eq!(
+        hub.send(SWITCH, Action::TurnOn).await,
+        Err(CommandError::Rejected("Overpower protection".into()))
+    );
+    device.refuse_commands(None);
+    hub.send(SWITCH, Action::TurnOn).await.unwrap();
+    assert_eq!(device.accepted_count(), 1, "no reconnect");
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn a_hung_device_times_out_and_an_offline_one_is_unavailable() {
+    let device = plus1pm(0, None).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+
+    device.set_unresponsive(true);
+    let err = hub.send(SWITCH, Action::TurnOn).await.unwrap_err();
+    assert!(
+        matches!(err.code(), "timeout" | "rejected" | "unavailable"),
+        "{err}"
+    );
+    until("the switch is unavailable", || {
+        hub.switch() == Some((false, false))
+    })
+    .await;
+    assert_eq!(
+        hub.send(SWITCH, Action::TurnOn).await.unwrap_err().code(),
+        "unavailable"
+    );
+    assert_eq!(device.status("switch:0", "output"), json!(false));
+    hub.stop().await;
+}
+
+async fn cover_device(calibrated: bool) -> FakeShelly {
+    let mut status = fixture("2pmg3/status.json");
+    status["cover:0"]["pos_control"] = json!(calibrated);
+    let mut info = fixture("plus1pm/device_info.json");
+    info["id"] = json!("shelly2pmg3-aabbccddeeff");
+    FakeShelly::start_with(0, info, json!({}), status, None).await
+}
+
+#[tokio::test]
+async fn cover_commands() {
+    let device = cover_device(true).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the cover is mirrored", || {
+        hub.cover() == Some((CoverMotion::Open, Some(100)))
+    })
+    .await;
+    assert_eq!(
+        hub.entity(COVER).unwrap().info.commands,
+        [
+            ActionKind::Open,
+            ActionKind::Close,
+            ActionKind::Stop,
+            ActionKind::SetPosition
+        ]
+    );
+
+    hub.send(COVER, Action::Close).await.unwrap();
+    until("the cover closed", || {
+        hub.cover() == Some((CoverMotion::Closed, Some(0)))
+    })
+    .await;
+    hub.send(COVER, Action::SetPosition { position: 40 })
+        .await
+        .unwrap();
+    until("the cover is at 40", || {
+        hub.cover() == Some((CoverMotion::Stopped, Some(40)))
+    })
+    .await;
+    hub.send(COVER, Action::Open).await.unwrap();
+    hub.send(COVER, Action::Stop).await.unwrap();
+    let calls = device.calls();
+    assert_eq!(
+        calls[calls.len() - 4..],
+        [
+            "Cover.Close",
+            "Cover.GoToPosition",
+            "Cover.Open",
+            "Cover.Stop"
+        ]
+    );
+    assert_eq!(
+        hub.send(COVER, Action::SetPosition { position: 101 })
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid"
+    );
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn an_uncalibrated_cover_cannot_be_positioned() {
+    let device = cover_device(false).await;
+    let hub = Hub::start(options(&[device.address()], None), None);
+    until("the cover is mirrored", || hub.cover().is_some()).await;
+
+    assert_eq!(
+        hub.send(COVER, Action::SetPosition { position: 40 })
+            .await
+            .unwrap_err()
+            .code(),
+        "unsupported"
+    );
+    hub.send(COVER, Action::Close).await.unwrap();
+    assert!(!device.calls().iter().any(|c| c == "Cover.GoToPosition"));
+
+    // Calibrated while the hub runs: positioning works without a restart.
+    device.update_status(json!({"cover:0": {"pos_control": true, "current_pos": 0}}));
+    until("set_position is offered", || {
+        hub.entity(COVER)
+            .is_some_and(|e| e.info.commands.contains(&ActionKind::SetPosition))
+    })
+    .await;
+    hub.send(COVER, Action::SetPosition { position: 40 })
+        .await
+        .unwrap();
+    until("the cover is at 40", || {
+        hub.cover() == Some((CoverMotion::Stopped, Some(40)))
+    })
+    .await;
     hub.stop().await;
 }

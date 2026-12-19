@@ -1,20 +1,29 @@
-//! HTTP + WebSocket API. Read-only: there is no route that changes anything.
+//! HTTP + WebSocket API.
 //!
 //! - `GET /health`
 //! - `GET /entities`
 //! - `GET /entities/{id}`
 //! - `GET /entities/{id}/history?from=<ms>&to=<ms>&limit=<n>`
+//! - `GET /commands?limit=<n>` — the audit log, newest first
+//! - `GET /automations` — each rule and when it last fired
 //! - `GET /ws` — a snapshot, then every change as it happens
+//! - `POST /entities/{id}/command` — the one route that changes anything.
+//!   It needs the bearer token and goes through the `CommandRouter`, which
+//!   refuses everything while the hub is read-only.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use hub_core::automation::AutomationBoard;
+use hub_core::command::{Action, Command, CommandError, CommandRouter};
 use hub_core::entity::{Entity, EntityId, Timestamp};
 use hub_core::shutdown::Shutdown;
 use hub_core::store::{Event, StateStore};
@@ -34,7 +43,11 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct AppState {
     pub store: StateStore,
     pub history: History,
-    pub read_only: bool,
+    pub commands: CommandRouter,
+    pub automations: AutomationBoard,
+    /// The bearer token that authorizes commands. Without one, no command
+    /// is accepted.
+    pub api_token: Option<Arc<str>>,
     pub shutdown: Shutdown,
 }
 
@@ -44,6 +57,9 @@ pub fn router(state: AppState) -> Router {
         .route("/entities", get(list_entities))
         .route("/entities/{id}", get(get_entity))
         .route("/entities/{id}/history", get(get_history))
+        .route("/entities/{id}/command", post(post_command))
+        .route("/commands", get(list_commands))
+        .route("/automations", get(list_automations))
         .route("/ws", get(websocket))
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .with_state(state)
@@ -60,13 +76,41 @@ pub async fn serve(listener: TcpListener, state: AppState) -> std::io::Result<()
 #[derive(Debug)]
 enum ApiError {
     BadRequest(String),
+    Unauthorized,
     NotFound(String),
+    /// A status and a short code that clients can match on.
+    Command(StatusCode, &'static str, String),
     Internal,
+}
+
+impl From<CommandError> for ApiError {
+    fn from(err: CommandError) -> Self {
+        let status = match &err {
+            CommandError::UnknownEntity(_) => StatusCode::NOT_FOUND,
+            CommandError::Invalid(_) | CommandError::Unsupported { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            CommandError::Unavailable(_) => StatusCode::CONFLICT,
+            CommandError::ReadOnly(_) => StatusCode::FORBIDDEN,
+            CommandError::NoAdapter(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CommandError::Rejected(_) => StatusCode::BAD_GATEWAY,
+            CommandError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        };
+        Self::Command(status, err.code(), err.to_string())
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
+            Self::Command(status, code, message) => {
+                let body = json!({ "error": message, "code": code });
+                return (status, Json(body)).into_response();
+            }
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "a valid bearer token is required".into(),
+            ),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),
@@ -84,7 +128,8 @@ async fn health(State(app): State<AppState>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "read_only": app.read_only,
+        "read_only": app.commands.is_read_only(),
+        "automations": app.automations.list().len(),
         "entities": entities.len(),
         "available": entities.iter().filter(|e| e.available).count(),
     }))
@@ -139,6 +184,69 @@ async fn get_history(
         return Err(ApiError::NotFound(format!("unknown entity {id}")));
     }
     Ok(Json(json!({ "entity_id": id, "points": points })))
+}
+
+/// Compares without stopping at the first difference, so the time taken
+/// says nothing about how much of a guessed token was right.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(expected) = &app.api_token else {
+        // No token configured. The hub only starts that way when it is
+        // read-only, so say that rather than ask for a token that cannot exist.
+        return Err(CommandError::ReadOnly(hub_core::command::ReadOnly).into());
+    };
+    let given = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(ApiError::Unauthorized)?;
+    if same_bytes(given.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError::Unauthorized)
+    }
+}
+
+async fn post_command(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<Action>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&app, &headers)?;
+    let entity = parse_id(&id)?;
+    let Json(action) =
+        body.map_err(|err| ApiError::Command(err.status(), "invalid", err.body_text()))?;
+    let command = Command { entity, action };
+    app.commands.send("api", command.clone()).await?;
+    Ok(Json(json!({ "status": "accepted", "command": command })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CommandsParams {
+    limit: Option<u32>,
+}
+
+async fn list_commands(
+    State(app): State<AppState>,
+    params: Result<Query<CommandsParams>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Query(params) = params.map_err(|err| ApiError::BadRequest(err.body_text()))?;
+    let commands = app.history.commands(params.limit).await.map_err(|err| {
+        warn!("audit log query failed: {err}");
+        ApiError::Internal
+    })?;
+    Ok(Json(json!({ "commands": commands })))
+}
+
+async fn list_automations(State(app): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "dry_run": app.commands.is_read_only(),
+        "automations": app.automations.list(),
+    }))
 }
 
 async fn websocket(State(app): State<AppState>, upgrade: WebSocketUpgrade) -> Response {

@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use hub_core::command::{CommandRequest, WriteToken};
 use hub_core::entity::Timestamp;
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
 use serde_json::{Map, Value};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -18,7 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::ADAPTER;
 use crate::auth::{self, Challenge};
-use crate::rpc::{Frame, Method, RpcError, parse_frame, request};
+use crate::rpc::{Call, Frame, Method, RpcError, parse_frame, request};
 use crate::status::{DeviceMeta, EntitySpec, build_entities, merge};
 
 #[derive(Debug, Clone)]
@@ -144,17 +146,17 @@ impl Connection<'_> {
             .map_err(|err| SessionError::Socket(err.to_string()))
     }
 
-    async fn call_once(&mut self, method: Method) -> Result<Result<Value, RpcError>, SessionError> {
+    async fn call_once(&mut self, call: &Call) -> Result<Result<Value, RpcError>, SessionError> {
         let id = self.next_id;
         self.next_id += 1;
         let auth = self.auth.as_mut().map(|a| a.next(auth::random_cnonce()));
-        self.send(Message::text(request(id, &self.ctx.src, method, auth)))
+        self.send(Message::text(request(id, &self.ctx.src, call, auth)))
             .await?;
         let deadline = Instant::now() + self.ctx.timing.call_timeout;
         loop {
             let frame = timeout_at(deadline, self.read())
                 .await
-                .map_err(|_| SessionError::CallTimeout(method.as_str()))??;
+                .map_err(|_| SessionError::CallTimeout(call.method()))??;
             match frame {
                 Some(Frame::Response { id: got, result }) if got == id => return Ok(result),
                 Some(Frame::Notification { method, params }) => self.backlog.push((method, params)),
@@ -163,14 +165,15 @@ impl Connection<'_> {
         }
     }
 
-    /// Calls a read method, answering the digest challenge if the device
+    /// Calls a method, answering the digest challenge if the device
     /// asks for one. A challenge marked `stale` only means the nonce
     /// expired, so it is answered again instead of blaming the password.
-    async fn call(&mut self, method: Method) -> Result<Value, SessionError> {
+    async fn call(&mut self, call: impl Into<Call>) -> Result<Value, SessionError> {
+        let call = call.into();
         let mut answered = false;
         let mut stale_left = MAX_STALE_RETRIES;
         loop {
-            match self.call_once(method).await? {
+            match self.call_once(&call).await? {
                 Ok(result) => return Ok(result),
                 Err(error) if error.is_unauthorized() => {
                     let Some(password) = &self.ctx.password else {
@@ -250,16 +253,52 @@ impl Mirror {
         }
     }
 
+    fn refresh_commands(&mut self, store: &StateStore) {
+        for spec in &mut self.entities {
+            if spec.refresh_commands(&self.status) {
+                store.upsert(spec.info.clone());
+            }
+        }
+    }
+
+    /// Sends one command to the device. An `Err` inside the `Ok` is the
+    /// device's or our own refusal and leaves the session intact.
+    async fn command(
+        &self,
+        connection: &mut Connection<'_>,
+        request: &CommandRequest,
+    ) -> Result<Result<(), String>, SessionError> {
+        let command = &request.command;
+        let token: &WriteToken = &request.token;
+        let call = self
+            .entities
+            .iter()
+            .find(|spec| spec.info.id == command.entity)
+            .and_then(|spec| spec.target)
+            .and_then(|target| Call::write(token, target, command.action));
+        let Some(call) = call else {
+            return Ok(Err(format!("{} cannot do that", command.entity)));
+        };
+        info!(device = %self.meta.id, entity = %command.entity, action = %command.action, "shelly command");
+        match connection.call(call).await {
+            Ok(_) => Ok(Ok(())),
+            Err(SessionError::Rpc(error)) => Ok(Err(error.message)),
+            Err(other) => Err(other),
+        }
+    }
+
     /// Returns true if the device says its configuration changed and a
     /// fresh sync is needed.
     fn notification(&mut self, method: &str, params: Value, store: &StateStore) -> bool {
         match (method, params) {
             ("NotifyStatus", Value::Object(delta)) => {
                 merge(&mut self.status, &delta);
+                self.refresh_commands(store);
                 self.publish(store);
             }
             ("NotifyFullStatus", Value::Object(status)) => {
                 self.status = status;
+                self.refresh_commands(store);
                 self.publish(store);
             }
             ("NotifyEvent", params) => {
@@ -274,7 +313,8 @@ impl Mirror {
     }
 }
 
-/// Runs one session. `claim` is called once the device has identified
+/// Runs one session. Commands arriving on `commands` are sent to the
+/// device between notifications. `claim` is called once the device has identified
 /// itself; returning false means another session already serves it.
 ///
 /// Returns `Ok(())` only on shutdown; every other end is an error the
@@ -282,6 +322,7 @@ impl Mirror {
 pub async fn run_session(
     address: &str,
     ctx: &SessionContext,
+    commands: &mut mpsc::Receiver<CommandRequest>,
     claim: impl FnOnce(&DeviceMeta) -> bool,
     on_identified: impl FnOnce(&DeviceMeta),
 ) -> Result<(), SessionError> {
@@ -343,6 +384,22 @@ pub async fn run_session(
             frame = connection.read() => {
                 if let Some(Frame::Notification { method, params }) = frame? {
                     connection.backlog.push((method, params));
+                }
+            }
+            Some(request) = commands.recv() => {
+                // The caller stopped waiting (timeout): a command must not
+                // run later than whoever asked for it was told.
+                if request.reply.is_closed() {
+                    continue;
+                }
+                match mirror.command(&mut connection, &request).await {
+                    Ok(answer) => {
+                        let _ = request.reply.send(answer);
+                    }
+                    Err(err) => {
+                        let _ = request.reply.send(Err(err.to_string()));
+                        return Err(err);
+                    }
                 }
             }
         }
