@@ -49,6 +49,12 @@ async fn main() {
     .await;
 
     broker.publish("zigbee2mqtt/kitchen plug", r#"{"state":"OFF"}"#, true);
+    broker.publish(
+        "zigbee2mqtt/living blind",
+        r#"{"state":"OPEN","position":100}"#,
+        true,
+    );
+    let (mut plug_on, mut blind) = (false, 100u64);
     println!(
         "# simulator running; use this as casita.toml:\n\
          read_only = true\n\
@@ -58,10 +64,16 @@ async fn main() {
          [[shelly.device]]\nhost = \"{}\"\n\
          [[automation]]\nname = \"Fan on when humid\"\n\
          trigger = {{ entity = \"z2m.0x00124b002f8a11d2.humidity\", above = 58, for = \"4s\" }}\n\
-         action = [{{ entity = \"shelly.shellyplus1pm-aabbccddeeff.switch_0\", do = \"turn_on\" }}]\n\
+         action = [\n  {{ entity = \"shelly.shellyplus1pm-aabbccddeeff.switch_0\", do = \"turn_on\" }},\n  \
+         {{ notify = \"Bathroom humidity is {{value}} %, fan switched on\" }},\n]\n\
          [[automation]]\nname = \"Fan off when dry\"\n\
          trigger = {{ entity = \"z2m.0x00124b002f8a11d2.humidity\", below = 56 }}\n\
-         action = [{{ entity = \"shelly.shellyplus1pm-aabbccddeeff.switch_0\", do = \"turn_off\" }}]",
+         action = [{{ entity = \"shelly.shellyplus1pm-aabbccddeeff.switch_0\", do = \"turn_off\" }}]\n\
+         [dashboard]\nhidden = [\"*.linkquality\"]\n\
+         [[room]]\nname = \"Bathroom\"\n\
+         members = [\"z2m.0x00124b002f8a11d2\", \"shelly.shellyplus1pm-aabbccddeeff\"]\n\
+         [[room]]\nname = \"Living room\"\n\
+         members = [\"z2m.0xa4c138f06a1b2c3d\", \"z2m.0x00158d00018255df\"]",
         broker.port(),
         shelly.address()
     );
@@ -87,6 +99,32 @@ async fn main() {
                 "COMMAND via MQTT: {topic} {}",
                 String::from_utf8_lossy(payload)
             );
+            // Do what the device would, and report the new state.
+            let request: Value = serde_json::from_slice(payload).unwrap_or_default();
+            match topic.as_str() {
+                "zigbee2mqtt/kitchen plug/set" => {
+                    plug_on = match request["state"].as_str() {
+                        Some("ON") => true,
+                        Some("OFF") => false,
+                        _ => !plug_on,
+                    };
+                    let state = if plug_on { "ON" } else { "OFF" };
+                    let report = json!({ "state": state });
+                    broker.publish("zigbee2mqtt/kitchen plug", report.to_string(), true);
+                }
+                "zigbee2mqtt/living blind/set" => {
+                    blind = match (request["state"].as_str(), request["position"].as_u64()) {
+                        (_, Some(position)) => position.min(100),
+                        (Some("OPEN"), _) => 100,
+                        (Some("CLOSE"), _) => 0,
+                        _ => blind,
+                    };
+                    let state = if blind == 0 { "CLOSE" } else { "OPEN" };
+                    let report = json!({ "state": state, "position": blind });
+                    broker.publish("zigbee2mqtt/living blind", report.to_string(), true);
+                }
+                _ => {}
+            }
         }
         seen_publishes = published.len();
         let calls = shelly.calls();

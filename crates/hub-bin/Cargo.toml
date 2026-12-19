@@ -15,6 +15,7 @@ hub-automation.workspace = true
 hub-core.workspace = true
 hub-history.workspace = true
 hub-mqtt.workspace = true
+hub-notify.workspace = true
 hub-shelly.workspace = true
 hub-z2m.workspace = true
 
