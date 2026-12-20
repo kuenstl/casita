@@ -290,3 +290,9 @@ Short notes on design choices, newest last.
     stay as they are. The hub's own notifications (device-offline alerts, the test
     notification) are German too, written straight into the code; error
     details from devices and config errors in the log stay English.
+88. **Icons are drawn in the dashboard's own files.** About twenty small
+    outline drawings (SVG paths in `app.js`, three in `index.html`), no
+    icon font and no icon library: nothing to download or keep up to
+    date. A tile's icon says what kind of thing it is (plug, lamp, blind,
+    temperature, …); it is decoration next to the name, hidden from
+    screen readers, and never the only label.

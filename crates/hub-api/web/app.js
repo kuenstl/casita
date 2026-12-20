@@ -260,6 +260,58 @@ function nameOf(entity) {
   return device ? `${device} ${what}` : what;
 }
 
+// Drawn on a 24 grid, as outlines; the stroke comes from the style sheet.
+const ICONS = {
+  plug: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
+  bulb: "M9.5 18h5M10.5 21h3M12 3a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.3 1.1 2.2h5c0-.9.4-1.6 1.1-2.2A6 6 0 0 0 12 3z",
+  blind: "M3 4h18M6 4v16h12V4M6 9h12M6 14h12M12 14v3",
+  thermometer: "M10 14.5V5a2 2 0 0 1 4 0v9.5a4 4 0 1 1-4 0zM12 9v8",
+  drop: "M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z",
+  bolt: "M13 3 5 13.5h6L10 21l9-10.5h-6z",
+  meter: "M4.5 17a9 9 0 1 1 15 0M12 14l4-5M11 14a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
+  wave: "M2 12c2.5-7 5-7 7.5 0s5 7 7.5 0 3.5-5 5-3",
+  flow: "M3 8h14M13 4l4 4-4 4M21 16H7M11 12l-4 4 4 4",
+  battery: "M3 8h15v8H3zM21 11v2M6.5 11v2M10 11v2",
+  door: "M7 21V4h10v17M4 21h16M14 12v1.5",
+  signal: "M5 20v-3M10 20v-7M15 20V9M20 20V4",
+  sun: "M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4",
+  walk: "M11 5a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0M12 9l-3 3v3M12 9v5l3 3v4M12 14l-2 3-2 3M12 10l3 2h2",
+  dot: "M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M10.5 12a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0",
+};
+
+const SENSOR_ICONS = {
+  temperature: "thermometer",
+  humidity: "drop",
+  power: "bolt",
+  energy: "meter",
+  voltage: "wave",
+  current: "flow",
+  battery: "battery",
+  battery_low: "battery",
+  contact: "door",
+  door: "door",
+  linkquality: "signal",
+  illuminance: "sun",
+  occupancy: "walk",
+  motion: "walk",
+};
+
+function iconFor(entity) {
+  if (entity.kind === "switch") return "plug";
+  if (entity.kind === "light") return "bulb";
+  if (entity.kind === "cover") return "blind";
+  const key = entity.id.slice(entity.id.lastIndexOf(".") + 1).replace(/^[a-z]+_\d+_/, "");
+  return SENSOR_ICONS[entity.class] || SENSOR_ICONS[key] || "dot";
+}
+
+function icon(name) {
+  return h(
+    "svg",
+    { class: "icon", viewBox: "0 0 24 24", width: 24, height: 24, "aria-hidden": "true" },
+    h("path", { svg: true, d: ICONS[name] }),
+  );
+}
+
 function tile(entity) {
   let { value, unit } = reading(entity);
   // Nothing to show and no way to get it: say that once.
@@ -280,11 +332,20 @@ function tile(entity) {
     device ? h("span", { class: "device", text: device }) : null,
     h("span", { class: "what", text: what }),
   );
+  name.prepend(icon(iconFor(entity)));
   if (isNumeric(entity)) {
-    // Marks the tiles that open a history chart.
-    name.lastChild.append(
-      h("svg", { class: "more", viewBox: "0 0 8 12", width: 8, height: 12, "aria-hidden": "true" },
-        h("path", { svg: true, d: "M1.5 1.5 6 6l-4.5 4.5" })),
+    // Marks the tiles that open a history chart. It stays with the last
+    // word, so it never lands on a line of its own.
+    const cut = what.lastIndexOf(" ") + 1;
+    name.lastChild.replaceChildren(
+      what.slice(0, cut),
+      h(
+        "span",
+        { class: "keep" },
+        what.slice(cut),
+        h("svg", { class: "more", viewBox: "0 0 8 12", width: 8, height: 12, "aria-hidden": "true" },
+          h("path", { svg: true, d: "M1.5 1.5 6 6l-4.5 4.5" })),
+      ),
     );
   }
   const valueLine = h(
