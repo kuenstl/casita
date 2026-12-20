@@ -282,3 +282,10 @@ Short notes on design choices, newest last.
 86. **Static files carry an ETag and are still not compressed.** The ETag
     costs a few lines; compression would need a new dependency for 45 KB
     that the service worker already keeps on the device.
+87. **The dashboard is German, in the files themselves.** One household,
+    one language: no translation layer and no language switch. Dates and
+    numbers use the German locale. The hub still names things in English
+    (`power`, `Humidity`, the room `Other`), so the dashboard translates a
+    short list of those words for display; ids, the API and the config
+    stay as they are. Texts the hub writes itself (alerts, error details)
+    are still English.

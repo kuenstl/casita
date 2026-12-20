@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="de">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -16,50 +16,50 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <a class="skip" href="#content">Skip to content</a>
+  <a class="skip" href="#content">Zum Inhalt springen</a>
   <header class="top">
     <a class="brand" href="#home">casita</a>
-    <nav class="tabs" aria-label="Views">
-      <a href="#home" data-view="home">Home</a>
-      <a href="#automations" data-view="automations">Automations</a>
-      <a href="#settings" data-view="settings">Settings</a>
+    <nav class="tabs" aria-label="Ansichten">
+      <a href="#home" data-view="home">Zuhause</a>
+      <a href="#automations" data-view="automations">Automationen</a>
+      <a href="#settings" data-view="settings">Einstellungen</a>
     </nav>
-    <p class="link" id="link" role="status">Connecting</p>
+    <p class="link" id="link" role="status">Verbinde</p>
   </header>
 
   <main id="content" tabindex="-1">
-    <section id="view-home" class="view" aria-label="Home">
-      <h1 class="sr-only">Home</h1>
+    <section id="view-home" class="view" aria-label="Zuhause">
+      <h1 class="sr-only">Zuhause</h1>
       <p class="notice" id="mode" hidden></p>
-      <div id="rooms"><p class="empty">Loading devices</p></div>
+      <div id="rooms"><p class="empty">Geräte werden geladen</p></div>
     </section>
 
-    <section id="view-automations" class="view" aria-label="Automations" hidden>
-      <h1>Automations</h1>
-      <p class="notice" id="dry-run" hidden>The hub is read-only, so automations only log what they would do. Notifications are still sent.</p>
+    <section id="view-automations" class="view" aria-label="Automationen" hidden>
+      <h1>Automationen</h1>
+      <p class="notice" id="dry-run" hidden>Der Hub ist im Nur-Lese-Modus: Automationen protokollieren nur, was sie tun würden. Benachrichtigungen werden trotzdem gesendet.</p>
       <ul class="rules" id="rules"></ul>
-      <h2>Command log</h2>
+      <h2>Befehlsprotokoll</h2>
       <div class="scroll"><table class="log stack" id="commands"></table></div>
     </section>
 
-    <section id="view-settings" class="view" aria-label="Settings" hidden>
-      <h1>Settings</h1>
+    <section id="view-settings" class="view" aria-label="Einstellungen" hidden>
+      <h1>Einstellungen</h1>
 
-      <h2>Access</h2>
+      <h2>Zugriff</h2>
       <p class="hint" id="token-state"></p>
       <form id="token-form" class="row">
-        <label class="grow">API token
-          <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Value of CASITA_API_TOKEN">
+        <label class="grow">API-Token
+          <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Wert von CASITA_API_TOKEN">
         </label>
-        <button type="submit" class="primary">Save token</button>
-        <button type="button" id="token-remove">Remove token</button>
+        <button type="submit" class="primary">Token speichern</button>
+        <button type="button" id="token-remove">Token entfernen</button>
       </form>
 
-      <h2>Notifications</h2>
+      <h2>Benachrichtigungen</h2>
       <p class="hint" id="push-state"></p>
       <div class="row">
         <button type="button" class="primary" id="push-toggle" hidden></button>
-        <button type="button" id="push-test">Send test notification</button>
+        <button type="button" id="push-test">Testbenachrichtigung senden</button>
       </div>
       <ul class="notes" id="notifications"></ul>
 
@@ -74,22 +74,22 @@
         <h2 id="chart-title"></h2>
         <p class="now" id="chart-now"></p>
       </div>
-      <button type="button" id="chart-close" aria-label="Close">Close</button>
+      <button type="button" id="chart-close" aria-label="Schließen">Schließen</button>
     </header>
-    <div class="ranges" role="group" aria-label="Time range">
-      <button type="button" data-hours="24" aria-pressed="true">24 hours</button>
-      <button type="button" data-hours="168" aria-pressed="false">7 days</button>
+    <div class="ranges" role="group" aria-label="Zeitraum">
+      <button type="button" data-hours="24" aria-pressed="true">24 Stunden</button>
+      <button type="button" data-hours="168" aria-pressed="false">7 Tage</button>
     </div>
     <div class="plot" id="plot"></div>
     <details id="chart-table">
-      <summary>Show as table</summary>
+      <summary>Als Tabelle anzeigen</summary>
       <div class="scroll"><table class="log" id="chart-rows"></table></div>
     </details>
   </dialog>
 
   <div class="toast" id="toast" role="alert" hidden>
     <span id="toast-text"></span>
-    <button type="button" id="toast-close">Dismiss</button>
+    <button type="button" id="toast-close">Schließen</button>
   </div>
 </body>
 </html>

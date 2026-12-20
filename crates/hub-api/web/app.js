@@ -4,6 +4,7 @@
 
 const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = "casita.token";
+const LOCALE = "de";
 const SVG = "http://www.w3.org/2000/svg";
 
 const state = {
@@ -39,7 +40,7 @@ const token = () => localStorage.getItem(TOKEN_KEY) || "";
 
 class ApiError extends Error {
   constructor(status, body) {
-    super((body && body.error) || `The hub answered ${status}`);
+    super((body && body.error) || `Der Hub hat mit ${status} geantwortet`);
     this.status = status;
     this.code = body && body.code;
   }
@@ -53,7 +54,7 @@ async function api(path, { method = "GET", body, auth = false } = {}) {
   try {
     response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   } catch {
-    throw new Error("The hub cannot be reached");
+    throw new Error("Der Hub ist nicht erreichbar");
   }
   const data = await response.json().catch(() => null);
   if (!response.ok) throw new ApiError(response.status, data);
@@ -80,62 +81,62 @@ function toast(message, { stay = false } = {}) {
 const problem = (message) => toast(message, { stay: true });
 
 function explain(error) {
-  if (error.status === 401) return "The API token is missing or wrong. Check it in Settings.";
-  if (error.code === "read_only") return "The hub is read-only, so it sends no commands.";
-  if (error.code === "unavailable") return "The device is not reachable right now.";
-  if (error.code === "timeout") return "The device did not answer in time.";
+  if (error.status === 401) return "Das API-Token fehlt oder ist falsch. Bitte in den Einstellungen prüfen.";
+  if (error.code === "read_only") return "Der Hub ist im Nur-Lese-Modus und sendet keine Befehle.";
+  if (error.code === "unavailable") return "Das Gerät ist gerade nicht erreichbar.";
+  if (error.code === "timeout") return "Das Gerät hat nicht rechtzeitig geantwortet.";
   return error.message;
 }
 
-const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
-const dayTimeFormat = new Intl.DateTimeFormat(undefined, {
+const timeFormat = new Intl.DateTimeFormat(LOCALE, { hour: "2-digit", minute: "2-digit" });
+const dayTimeFormat = new Intl.DateTimeFormat(LOCALE, {
   weekday: "short",
   day: "numeric",
   month: "short",
   hour: "2-digit",
   minute: "2-digit",
 });
-const dayFormat = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric" });
+const dayFormat = new Intl.DateTimeFormat(LOCALE, { weekday: "short", day: "numeric" });
 
 function ago(ms) {
-  if (!ms) return "never";
+  if (!ms) return "nie";
   const seconds = Math.max(0, (Date.now() - ms) / 1000);
-  if (seconds < 60) return "just now";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
+  if (seconds < 60) return "gerade eben";
+  if (seconds < 3600) return `vor ${Math.floor(seconds / 60)} Min.`;
+  if (seconds < 86400) return `vor ${Math.floor(seconds / 3600)} Std.`;
   return dayTimeFormat.format(ms);
 }
 
 function number(value) {
   const digits = Math.abs(value) >= 100 ? 0 : 1;
-  return value.toLocaleString(undefined, { maximumFractionDigits: digits });
+  return value.toLocaleString(LOCALE, { maximumFractionDigits: digits });
 }
 
 const ACTION_WORDS = {
-  turn_on: "Turn on",
-  turn_off: "Turn off",
-  toggle: "Toggle",
-  open: "Open",
-  close: "Close",
-  stop: "Stop",
-  set_position: "Set position",
+  turn_on: "Einschalten",
+  turn_off: "Ausschalten",
+  toggle: "Umschalten",
+  open: "Öffnen",
+  close: "Schließen",
+  stop: "Stopp",
+  set_position: "Position setzen",
 };
 
 /** What an entity's state reads as: { value, unit } */
 function reading(entity) {
   const s = entity.state;
-  if (!s) return { value: "No reading yet" };
+  if (!s) return { value: "Noch kein Messwert" };
   switch (s.kind) {
     case "switch":
     case "light":
-      return { value: s.on ? "On" : "Off" };
+      return { value: s.on ? "Ein" : "Aus" };
     case "binary_sensor":
-      return { value: s.on ? "Yes" : "No" };
+      return { value: s.on ? "Ja" : "Nein" };
     case "cover": {
-      const words = { open: "Open", closed: "Closed", opening: "Opening", closing: "Closing", stopped: "Stopped" };
+      const words = { open: "Offen", closed: "Geschlossen", opening: "Öffnet", closing: "Schließt", stopped: "Angehalten" };
       const settled = s.motion === "stopped" || s.motion === "open";
       const partly = settled && s.position != null && s.position > 0 && s.position < 100;
-      return { value: partly ? `${s.position} % open` : words[s.motion] };
+      return { value: partly ? `${s.position} % offen` : words[s.motion] };
     }
     case "sensor":
       return typeof s.value === "number"
@@ -166,7 +167,7 @@ function setPending(id, on) {
 
 async function command(entity, body) {
   if (!token()) {
-    problem("To control devices, add the API token in Settings.");
+    problem("Zum Steuern der Geräte das API-Token in den Einstellungen eintragen.");
     return;
   }
   setPending(entity.id, true);
@@ -175,7 +176,7 @@ async function command(entity, body) {
     if ($("toast").classList.contains("problem")) hideToast();
   } catch (error) {
     setPending(entity.id, false);
-    problem(`${entity.name}: ${explain(error)}`);
+    problem(`${nameOf(entity)}: ${explain(error)}`);
   }
 }
 
@@ -212,16 +213,58 @@ function label(entity) {
   const name = entity.name;
   if (device && name.length > device.length && name.toLowerCase().startsWith(device.toLowerCase())) {
     const what = name.slice(device.length).trim();
-    if (what) return { device, what: what[0].toUpperCase() + what.slice(1) };
+    if (what) return { device, what: german(what) };
   }
   return { what: name };
+}
+
+// The hub names measurements in English ("power", "Humidity", "Switch 1").
+const WORDS = {
+  action: "Aktion",
+  battery: "Batterie",
+  "battery low": "Batterie schwach",
+  contact: "Kontakt",
+  cover: "Rollladen",
+  current: "Strom",
+  energy: "Energie",
+  humidity: "Luftfeuchtigkeit",
+  illuminance: "Helligkeit",
+  input: "Eingang",
+  light: "Licht",
+  linkquality: "Signalqualität",
+  motion: "Bewegung",
+  occupancy: "Anwesenheit",
+  power: "Leistung",
+  pressure: "Luftdruck",
+  switch: "Schalter",
+  temperature: "Temperatur",
+  voltage: "Spannung",
+};
+
+function german(what) {
+  const whole = WORDS[what.toLowerCase()];
+  if (whole) return whole;
+  // "Switch Kitchen 0 power": the first and the last word are the hub's.
+  const words = what.split(" ");
+  for (const i of new Set([0, words.length - 1])) {
+    const known = WORDS[words[i].toLowerCase()];
+    if (known) words[i] = known;
+  }
+  const text = words.join(" ");
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+/** The entity's name as shown: device first, then what it is. */
+function nameOf(entity) {
+  const { device, what } = label(entity);
+  return device ? `${device} ${what}` : what;
 }
 
 function tile(entity) {
   let { value, unit } = reading(entity);
   // Nothing to show and no way to get it: say that once.
   const silent = !entity.available && !entity.state;
-  if (silent) value = "Unavailable";
+  if (silent) value = "Nicht verfügbar";
   const pending = state.pending.has(entity.id);
   const classes = ["tile", entity.kind];
   if (isDetail(entity)) classes.push("detail");
@@ -252,11 +295,11 @@ function tile(entity) {
   );
   const status = entity.available
     ? pending
-      ? h("span", { class: "status", text: "Waiting for the device" })
+      ? h("span", { class: "status", text: "Warte auf das Gerät" })
       : null
     : silent
       ? null
-      : h("span", { class: "status", text: "Unavailable" });
+      : h("span", { class: "status", text: "Nicht verfügbar" });
   const attrs = { class: classes.join(" "), "data-id": entity.id };
 
   if (entity.kind === "switch" && can(entity, "toggle")) {
@@ -266,7 +309,7 @@ function tile(entity) {
         ...attrs,
         type: "button",
         role: "switch",
-        "aria-label": entity.name,
+        "aria-label": nameOf(entity),
         "aria-checked": String(isOn(entity)),
         // Not `disabled`: the keyboard must still be able to land on it
         // to learn that it is unavailable.
@@ -274,7 +317,7 @@ function tile(entity) {
         onclick: () =>
           entity.available
             ? command(entity, { action: isOn(entity) ? "turn_off" : "turn_on" })
-            : toast(`${entity.name} is not reachable right now.`),
+            : toast(`${nameOf(entity)} ist gerade nicht erreichbar.`),
       },
       name,
       valueLine,
@@ -288,7 +331,7 @@ function tile(entity) {
         ? h("button", {
             type: "button",
             text: label,
-            "aria-label": `${label} ${entity.name}`,
+            "aria-label": `${nameOf(entity)}: ${label}`,
             disabled: !entity.available,
             onclick: () => command(entity, { action }),
           })
@@ -298,7 +341,7 @@ function tile(entity) {
       ? h(
           "label",
           { class: "slider" },
-          h("span", { text: position == null ? "Position" : `Position: ${position} % open` }),
+          h("span", { text: position == null ? "Position" : `Position: ${position} % offen` }),
           h("input", {
             type: "range",
             min: 0,
@@ -306,13 +349,13 @@ function tile(entity) {
             step: 5,
             value: position == null ? 0 : position,
             disabled: !entity.available,
-            "aria-valuetext": position == null ? "unknown" : `${position} % open`,
+            "aria-valuetext": position == null ? "unbekannt" : `${position} % offen`,
             // The tile is not redrawn while the slider is in use.
             onpointerdown: () => (state.dragging = entity.id),
             onpointercancel: () => (state.dragging = null),
             oninput: (event) => {
               state.dragging = entity.id;
-              event.target.previousElementSibling.textContent = `Position: ${event.target.value} % open`;
+              event.target.previousElementSibling.textContent = `Position: ${event.target.value} % offen`;
             },
             // One command for where the slider ends up: arrow keys fire
             // a change per step, and each command would start the motor.
@@ -327,7 +370,7 @@ function tile(entity) {
       name,
       valueLine,
       status,
-      h("div", { class: "controls" }, button("open", "Open"), button("stop", "Stop"), button("close", "Close")),
+      h("div", { class: "controls" }, button("open", "Öffnen"), button("stop", "Stopp"), button("close", "Schließen")),
       slider,
     );
   }
@@ -339,7 +382,7 @@ function tile(entity) {
         ...attrs,
         class: `${attrs.class} history`,
         type: "button",
-        "aria-label": `${entity.name}: ${value}${unit ? ` ${unit}` : ""}. Show history`,
+        "aria-label": `${nameOf(entity)}: ${value}${unit ? ` ${unit}` : ""}. Verlauf anzeigen`,
         onclick: () => openChart(entity.id),
       },
       name,
@@ -373,7 +416,7 @@ function byDevice(a, b) {
   const [ca, cb] = [state.controlled.has(da), state.controlled.has(db)];
   if (ca !== cb) return ca ? -1 : 1;
   if (da !== db) return da.localeCompare(db);
-  return ORDER[a.kind] - ORDER[b.kind] || a.name.localeCompare(b.name);
+  return ORDER[a.kind] - ORDER[b.kind] || a.name.localeCompare(b.name, LOCALE);
 }
 
 function renderRooms() {
@@ -382,7 +425,7 @@ function renderRooms() {
     container.replaceChildren(
       h("p", {
         class: "empty",
-        text: state.online ? "No devices yet. They appear here as soon as the hub finds them." : "Loading devices",
+        text: state.online ? "Noch keine Geräte. Sie erscheinen hier, sobald der Hub sie findet." : "Geräte werden geladen",
       }),
     );
     return;
@@ -399,10 +442,10 @@ function renderRooms() {
       return h(
         "section",
         { class: "room" },
-        h("h2", { class: "room-name", text: room.name }),
+        h("h2", { class: "room-name", text: room.name === "Other" ? "Sonstiges" : room.name }),
         entities.length
           ? h("div", { class: "tiles" }, ...entities.map(tile))
-          : h("p", { class: "empty", text: "Nothing here yet. Check the room's members in casita.toml." }),
+          : h("p", { class: "empty", text: "Hier ist noch nichts. Die Zuordnung des Raums in casita.toml prüfen." }),
       );
     }),
   );
@@ -426,7 +469,7 @@ function loadRoomsSoon() {
 function setOnline(online) {
   state.online = online;
   const link = $("link");
-  link.textContent = online ? "Live" : "Reconnecting";
+  link.textContent = online ? "Verbunden" : "Verbinde neu";
   link.classList.toggle("off", !online);
 }
 
@@ -475,7 +518,7 @@ async function loadHealth() {
   }
   const mode = $("mode");
   mode.hidden = !state.health.read_only;
-  mode.textContent = "The hub is read-only: you can watch, but it sends no commands.";
+  mode.textContent = "Der Hub ist im Nur-Lese-Modus: Er zeigt alles an, sendet aber keine Befehle.";
   renderSettings();
 }
 
@@ -500,11 +543,11 @@ function chartEntityChanged(entity) {
 async function loadChart() {
   const entity = state.entities.get(chart.id);
   if (!entity) return;
-  $("chart-title").textContent = entity.name;
+  $("chart-title").textContent = nameOf(entity);
   const request = ++chart.request;
   const to = Date.now();
   const from = to - chart.hours * 3600 * 1000;
-  $("plot").replaceChildren(h("p", { class: "empty", text: "Loading history" }));
+  $("plot").replaceChildren(h("p", { class: "empty", text: "Verlauf wird geladen" }));
   let data;
   try {
     data = await api(`/entities/${chart.id}/history?from=${from}&to=${to}&limit=10000`);
@@ -538,8 +581,8 @@ function drawChart() {
   const unit = entity.unit ? ` ${entity.unit}` : "";
   const current = reading(entity);
   $("chart-now").textContent = entity.available
-    ? `Now ${current.value}${unit}`
-    : `Unavailable. Last reading ${current.value}${unit}`;
+    ? `Jetzt ${current.value}${unit}`
+    : `Nicht verfügbar. Letzter Messwert ${current.value}${unit}`;
 
   const plot = $("plot");
   const to = Date.now();
@@ -555,8 +598,8 @@ function drawChart() {
       h("p", {
         class: "empty",
         text: values.length
-          ? "Only one reading in this period. The line appears once the value changes."
-          : "No readings in this period.",
+          ? "Nur ein Messwert in diesem Zeitraum. Die Linie erscheint, sobald sich der Wert ändert."
+          : "Keine Messwerte in diesem Zeitraum.",
       }),
     );
     return;
@@ -580,7 +623,7 @@ function drawChart() {
   const x = (t) => pad.left + ((t - from) / (to - from)) * (width - pad.left - pad.right);
   const y = (v) => pad.top + (1 - (v - low) / (high - low)) * (height - pad.top - pad.bottom);
 
-  const svg = h("svg", { viewBox: `0 0 ${width} ${height}`, width, height, role: "img", "aria-label": `${entity.name} over the last ${chart.hours === 24 ? "24 hours" : "7 days"}` });
+  const svg = h("svg", { viewBox: `0 0 ${width} ${height}`, width, height, role: "img", "aria-label": `${nameOf(entity)} in den letzten ${chart.hours === 24 ? "24 Stunden" : "7 Tagen"}` });
   for (const value of axis.values) {
     svg.append(
       h("line", { svg: true, class: "grid", x1: pad.left, x2: width - pad.right, y1: y(value), y2: y(value) }),
@@ -592,7 +635,7 @@ function drawChart() {
   for (let i = 0; i <= xTicks; i++) {
     const t = from + ((to - from) * i) / xTicks;
     const anchor = i === 0 ? "start" : i === xTicks ? "end" : "middle";
-    const label = i === xTicks ? "now" : byDay ? dayFormat.format(t) : timeFormat.format(t);
+    const label = i === xTicks ? "jetzt" : byDay ? dayFormat.format(t) : timeFormat.format(t);
     svg.append(h("text", { svg: true, class: "tick", x: x(t), y: height - 6, "text-anchor": anchor, text: label }));
   }
 
@@ -661,7 +704,7 @@ function fillTable(values, unit) {
   const step = Math.ceil(values.length / 60) || 1;
   const rows = values.filter((_, i) => (values.length - 1 - i) % step === 0).reverse();
   $("chart-rows").replaceChildren(
-    h("thead", {}, h("tr", {}, h("th", { text: "Time" }), h("th", { text: "Reading" }))),
+    h("thead", {}, h("tr", {}, h("th", { text: "Zeit" }), h("th", { text: "Messwert" }))),
     h(
       "tbody",
       {},
@@ -674,20 +717,20 @@ function fillTable(values, unit) {
 
 function entityName(id) {
   const entity = state.entities.get(id);
-  return entity ? entity.name : id;
+  return entity ? nameOf(entity) : id;
 }
 
 const RESULT_WORDS = {
-  ok: "Sent",
-  dry_run: "Dry run",
-  read_only: "Refused: read-only",
-  unavailable: "Device unavailable",
-  timeout: "No answer",
-  rejected: "Device refused",
-  unsupported: "Not supported",
-  unknown_entity: "Unknown device",
-  no_adapter: "No connection",
-  invalid: "Invalid",
+  ok: "Gesendet",
+  dry_run: "Probelauf",
+  read_only: "Abgelehnt: Nur-Lese-Modus",
+  unavailable: "Gerät nicht verfügbar",
+  timeout: "Keine Antwort",
+  rejected: "Vom Gerät abgelehnt",
+  unsupported: "Nicht unterstützt",
+  unknown_entity: "Unbekanntes Gerät",
+  no_adapter: "Keine Verbindung",
+  invalid: "Ungültig",
 };
 
 async function loadAutomations() {
@@ -707,36 +750,36 @@ async function loadAutomations() {
       h("span", {
         text: rule.enabled
           ? rule.fired
-            ? `Last ran ${ago(rule.last_fired)}, ${rule.fired} ${rule.fired === 1 ? "time" : "times"} since the hub started`
-            : "Has not run since the hub started"
-          : `Off: ${rule.disabled_reason || "disabled"}`,
+            ? `Zuletzt ausgeführt ${ago(rule.last_fired)}, ${rule.fired}-mal seit dem Start des Hubs`
+            : "Seit dem Start des Hubs nicht ausgeführt"
+          : `Aus: ${rule.disabled_reason || "deaktiviert"}`,
       }),
     ),
   );
   $("rules").replaceChildren(
     ...(rules.length
       ? rules
-      : [h("li", { class: "empty", text: "No automations yet. Add [[automation]] blocks to casita.toml." })]),
+      : [h("li", { class: "empty", text: "Noch keine Automationen. [[automation]]-Blöcke in casita.toml anlegen." })]),
   );
 
   const rows = commands.commands.map((record) => {
     const action = record.action === "set_position"
-      ? `Set position ${record.position} %`
+      ? `Position ${record.position} %`
       : ACTION_WORDS[record.action] || record.action;
-    const source = record.source.startsWith("automation:") ? record.source.slice(11) : "Dashboard or API";
+    const source = record.source.startsWith("automation:") ? record.source.slice(11) : "Dashboard oder API";
     return h(
       "tr",
       {},
       h("td", { text: dayTimeFormat.format(record.at) }),
       h("td", { text: entityName(record.entity) }),
-      h("td", { "data-label": "Command", text: action }),
-      h("td", { "data-label": "From", text: source }),
-      h("td", { "data-label": "Result", text: RESULT_WORDS[record.result] || record.result, title: record.detail || null }),
+      h("td", { "data-label": "Befehl", text: action }),
+      h("td", { "data-label": "Von", text: source }),
+      h("td", { "data-label": "Ergebnis", text: RESULT_WORDS[record.result] || record.result, title: record.detail || null }),
     );
   });
   $("commands").replaceChildren(
-    h("thead", {}, h("tr", {}, ...["Time", "Device", "Command", "From", "Result"].map((text) => h("th", { text })))),
-    h("tbody", {}, ...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 5, class: "empty", text: "No commands yet." }))])),
+    h("thead", {}, h("tr", {}, ...["Zeit", "Gerät", "Befehl", "Von", "Ergebnis"].map((text) => h("th", { text })))),
+    h("tbody", {}, ...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 5, class: "empty", text: "Noch keine Befehle." }))])),
   );
 }
 
@@ -779,7 +822,7 @@ async function refreshPush() {
 
 async function enablePush() {
   if ((await Notification.requestPermission()) !== "granted") {
-    problem("Notifications are blocked for this site. Allow them in the browser settings.");
+    problem("Benachrichtigungen sind für diese Seite blockiert. Bitte in den Browser-Einstellungen erlauben.");
     return renderSettings();
   }
   const options = { userVisibleOnly: true, applicationServerKey: keyBytes(push.hub.public_key) };
@@ -799,7 +842,7 @@ async function enablePush() {
     throw error;
   }
   push.subscription = subscription;
-  toast("Notifications are on for this device.");
+  toast("Benachrichtigungen sind für dieses Gerät eingeschaltet.");
 }
 
 async function disablePush() {
@@ -807,31 +850,31 @@ async function disablePush() {
   await push.subscription.unsubscribe();
   push.subscription = null;
   await api("/push/subscriptions", { method: "DELETE", body: { endpoint }, auth: true }).catch(() => {});
-  toast("Notifications are off for this device.");
+  toast("Benachrichtigungen sind für dieses Gerät ausgeschaltet.");
 }
 
 function pushStatus() {
   const toggle = $("push-toggle");
   toggle.hidden = true;
-  if (!push.hub) return "Checking";
+  if (!push.hub) return "Wird geprüft";
   if (!push.hub.enabled) {
-    return "Push is not set up on the hub (CASITA_VAPID_PRIVATE_KEY). Notifications are listed here, but not sent to your devices.";
+    return "Push ist auf dem Hub nicht eingerichtet (CASITA_VAPID_PRIVATE_KEY). Benachrichtigungen werden hier aufgelistet, aber nicht an deine Geräte gesendet.";
   }
   if (!window.isSecureContext) {
-    return "Browsers only allow push over HTTPS. Open the dashboard through its https address (for example with tailscale serve).";
+    return "Browser erlauben Push nur über HTTPS. Das Dashboard über seine https-Adresse öffnen (zum Beispiel mit tailscale serve).";
   }
   if (!push.supported || !push.registration) {
-    return "This browser cannot receive push here. On an iPhone or iPad, add the dashboard to the Home Screen first and open it from there.";
+    return "Dieser Browser kann hier keine Push-Nachrichten empfangen. Auf iPhone oder iPad das Dashboard zuerst zum Home-Bildschirm hinzufügen und von dort öffnen.";
   }
   if (Notification.permission === "denied") {
-    return "Notifications are blocked for this site. Allow them in the browser settings.";
+    return "Benachrichtigungen sind für diese Seite blockiert. Bitte in den Browser-Einstellungen erlauben.";
   }
-  if (!token()) return "Add the API token above to turn on notifications for this device.";
+  if (!token()) return "Oben das API-Token eintragen, um Benachrichtigungen für dieses Gerät einzuschalten.";
   toggle.hidden = false;
-  toggle.textContent = push.subscription ? "Turn off notifications" : "Turn on notifications";
+  toggle.textContent = push.subscription ? "Benachrichtigungen ausschalten" : "Benachrichtigungen einschalten";
   return push.subscription
-    ? "This device receives notifications from the hub."
-    : "This device does not receive notifications yet.";
+    ? "Dieses Gerät erhält Benachrichtigungen vom Hub."
+    : "Dieses Gerät erhält noch keine Benachrichtigungen.";
 }
 
 async function loadNotifications() {
@@ -851,14 +894,14 @@ async function loadNotifications() {
     ),
   );
   $("notifications").replaceChildren(
-    ...(items.length ? items : [h("li", { class: "empty", text: "No notifications yet." })]),
+    ...(items.length ? items : [h("li", { class: "empty", text: "Noch keine Benachrichtigungen." })]),
   );
 }
 
 function renderSettings() {
   $("token-state").textContent = token()
-    ? "A token is saved in this browser. It can control devices and manage notifications."
-    : "Without a token this dashboard only shows. The token is kept in this browser only.";
+    ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern und Benachrichtigungen verwalten."
+    : "Ohne Token zeigt das Dashboard nur an. Das Token wird nur in diesem Browser gespeichert.";
   $("token-remove").hidden = !token();
   $("push-state").textContent = pushStatus();
   $("push-test").hidden = !token();
@@ -866,12 +909,12 @@ function renderSettings() {
   const facts = health
     ? [
         ["Version", health.version],
-        ["Mode", health.read_only ? "Read-only" : "Commands allowed"],
-        ["Devices", `${health.available} of ${health.entities} values available`],
-        ["Automations", String(health.automations)],
-        ["Connection", state.online ? "Live" : "Reconnecting"],
+        ["Modus", health.read_only ? "Nur lesen" : "Befehle erlaubt"],
+        ["Geräte", `${health.available} von ${health.entities} Werten verfügbar`],
+        ["Automationen", String(health.automations)],
+        ["Verbindung", state.online ? "Verbunden" : "Verbinde neu"],
       ]
-    : [["Connection", "Reconnecting"]];
+    : [["Verbindung", "Verbinde neu"]];
   $("facts").replaceChildren(...facts.flatMap(([term, value]) => [h("dt", { text: term }), h("dd", { text: value })]));
 }
 
@@ -896,16 +939,16 @@ function showView() {
 $("token-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const value = $("token").value.trim();
-  if (!value) return problem("Enter the token first.");
+  if (!value) return problem("Bitte zuerst das Token eingeben.");
   localStorage.setItem(TOKEN_KEY, value);
   $("token").value = "";
-  toast("Token saved in this browser.");
+  toast("Token in diesem Browser gespeichert.");
   refreshPush();
 });
 
 $("token-remove").addEventListener("click", () => {
   localStorage.removeItem(TOKEN_KEY);
-  toast("Token removed from this browser.");
+  toast("Token aus diesem Browser entfernt.");
   renderSettings();
 });
 
@@ -923,7 +966,7 @@ $("push-toggle").addEventListener("click", async (event) => {
 $("push-test").addEventListener("click", async () => {
   try {
     await api("/push/test", { method: "POST", auth: true });
-    toast(push.subscription ? "Test notification sent." : "Test notification added to the list.");
+    toast(push.subscription ? "Testbenachrichtigung gesendet." : "Testbenachrichtigung zur Liste hinzugefügt.");
     setTimeout(loadNotifications, 500);
   } catch (error) {
     problem(explain(error));
