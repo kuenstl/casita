@@ -1,7 +1,8 @@
 {
   "name": "casita",
   "short_name": "casita",
-  "description": "Home dashboard",
+  "description": "Dashboard für das Zuhause",
+  "lang": "de",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -271,3 +271,28 @@ Short notes on design choices, newest last.
 82. **Pressable things have an edge with 3:1 contrast** (`--edge`), and an
     unreachable switch keeps full-contrast text behind a dashed edge
     instead of being faded.
+83. **A cover's slider sends one command, after a short pause.** Arrow
+    keys change it step by step, and every command would start the motor
+    (for Somfy a radio command each).
+84. **Problems stay on screen until dismissed; confirmations leave by
+    themselves.** A failed command must not vanish while someone is still
+    reading it.
+85. **An unreachable switch is `aria-disabled`, not `disabled`**, so the
+    keyboard can still land on it and learn why it does nothing.
+86. **Static files carry an ETag and are still not compressed.** The ETag
+    costs a few lines; compression would need a new dependency for 45 KB
+    that the service worker already keeps on the device.
+87. **The dashboard is German, in the files themselves.** One household,
+    one language: no translation layer and no language switch. Dates and
+    numbers use the German locale. The hub still names things in English
+    (`power`, `Humidity`, the room `Other`), so the dashboard translates a
+    short list of those words for display; ids, the API and the config
+    stay as they are. The hub's own notifications (device-offline alerts, the test
+    notification) are German too, written straight into the code; error
+    details from devices and config errors in the log stay English.
+88. **Icons are drawn in the dashboard's own files.** About twenty small
+    outline drawings (SVG paths in `app.js`, three in `index.html`), no
+    icon font and no icon library: nothing to download or keep up to
+    date. A tile's icon says what kind of thing it is (plug, lamp, blind,
+    temperature, …); it is decoration next to the name, hidden from
+    screen readers, and never the only label.
