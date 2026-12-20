@@ -356,3 +356,17 @@ Short notes on design choices, newest last.
     per camera. An automation on `camera.<id>.person` can do anything else.
 103. **The camera password comes from `CASITA_CAMERA_PASSWORD`**, one for
     all cameras; the user name may differ per camera in the file.
+104. **Cameras without a web interface are followed over the app protocol
+    (DHIP on port 37777).** Chosen by the user after finding port 80
+    closed on the P5D-5F-PV. Dahua does not document it; two open
+    projects are the reference. Only the newer JSON framing is spoken,
+    not the older binary login (DVRIP), until a real camera shows which
+    it needs.
+105. **No picture over the app protocol.** Neither reference shows a way
+    to fetch a still; the notification goes out as text. Cutting a frame
+    from the video stream would need a video decoder, which is a
+    dependency to decide on separately.
+106. **`--check-camera` exists because this cannot be tested from
+    here.** It logs in, asks for the model (a read) and prints events for
+    a minute, so the first contact with a real camera gives something to
+    look at instead of a silent tile.

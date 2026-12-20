@@ -15,6 +15,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use crate::dhip::{self, DhipError, Session, Step};
 use crate::digest::Challenge;
 use crate::events::{Event, EventParser};
 
@@ -46,6 +47,24 @@ pub enum CameraError {
     NoPicture,
     #[error("the camera did not answer in time")]
     Timeout,
+    #[error(transparent)]
+    Dhip(#[from] DhipError),
+}
+
+impl CameraError {
+    fn is_refusal(&self) -> bool {
+        matches!(self, Self::Refused | Self::Dhip(DhipError::Refused(_)))
+    }
+}
+
+/// How the hub talks to a camera.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Protocol {
+    /// The camera's web interface (port 80): events and pictures.
+    #[default]
+    Http,
+    /// The app protocol (port 37777): events only.
+    Dhip,
 }
 
 fn unreachable(err: reqwest::Error) -> CameraError {
@@ -171,6 +190,7 @@ pub struct CameraSpec {
     pub name: String,
     pub host: String,
     pub user: String,
+    pub protocol: Protocol,
     /// Whether a person raises a notification.
     pub notify: bool,
 }
@@ -224,8 +244,72 @@ impl Sensor {
     }
 }
 
+/// Where a camera's events come from, once connected.
+enum Source {
+    Http {
+        response: reqwest::Response,
+        parser: EventParser,
+    },
+    Dhip(Box<Session>),
+}
+
+enum Incoming {
+    /// What arrived, as recorded, with the events found in it.
+    Parts(Vec<(String, Vec<Event>)>),
+    Deadline,
+    Closed,
+}
+
+impl Source {
+    async fn next(&mut self, deadline: Option<Instant>) -> Incoming {
+        match self {
+            Self::Http { response, parser } => {
+                tokio::select! {
+                    chunk = response.chunk() => match chunk {
+                        Ok(Some(bytes)) => Incoming::Parts(
+                            parser
+                                .push(&bytes)
+                                .into_iter()
+                                .map(|part| {
+                                    let events = Event::parse(&part).into_iter().collect();
+                                    (part, events)
+                                })
+                                .collect(),
+                        ),
+                        Ok(None) => Incoming::Closed,
+                        Err(err) => {
+                            debug!(err = %err.without_url(), "the event stream broke");
+                            Incoming::Closed
+                        }
+                    },
+                    () = async {
+                        match deadline {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Incoming::Deadline,
+                }
+            }
+            Self::Dhip(session) => match session.next(deadline).await {
+                Ok(Step::Messages(messages)) => Incoming::Parts(
+                    messages
+                        .into_iter()
+                        .map(|(text, message)| (text, Event::from_notification(&message)))
+                        .collect(),
+                ),
+                Ok(Step::Deadline) => Incoming::Deadline,
+                Err(err) => {
+                    debug!(%err, "the connection to the camera broke");
+                    Incoming::Closed
+                }
+            },
+        }
+    }
+}
+
 struct Follower {
     spec: CameraSpec,
+    password: String,
     camera: Camera,
     store: StateStore,
     notifier: Notifier,
@@ -248,20 +332,19 @@ impl Follower {
         }
     }
 
-    fn handle(&mut self, text: &str) {
+    fn handle(&mut self, text: &str, events: Vec<Event>) {
         if let Some(recorder) = &self.recorder {
             recorder.record(ADAPTER, &self.spec.id, text.as_bytes());
         }
-        let Some(event) = Event::parse(text) else {
-            // Heartbeats, and anything not understood.
-            return;
-        };
-        debug!(camera = %self.spec.name, code = %event.code, action = %event.action, "camera event");
-        let hold = self.timing.pulse_hold;
-        if event.is_motion() {
-            self.motion.apply(&self.store, &event.action, hold);
-        } else if event.is_person() && self.person.apply(&self.store, &event.action, hold) {
-            self.notify(event.index);
+        // Heartbeats and answers carry no event.
+        for event in events {
+            debug!(camera = %self.spec.name, code = %event.code, action = %event.action, "camera event");
+            let hold = self.timing.pulse_hold;
+            if event.is_motion() {
+                self.motion.apply(&self.store, &event.action, hold);
+            } else if event.is_person() && self.person.apply(&self.store, &event.action, hold) {
+                self.notify(event.index);
+            }
         }
     }
 
@@ -279,6 +362,12 @@ impl Follower {
             return;
         }
         self.last_notified = Some(now);
+        if self.spec.protocol == Protocol::Dhip {
+            // The app protocol hands out no pictures.
+            self.notifier
+                .send(ADAPTER, "Person erkannt", &self.spec.name);
+            return;
+        }
         let (camera, notifier, name) = (
             self.camera.clone(),
             self.notifier.clone(),
@@ -297,15 +386,40 @@ impl Follower {
         });
     }
 
+    async fn connect(&self) -> Result<Source, CameraError> {
+        match self.spec.protocol {
+            Protocol::Http => {
+                let response = self.camera.events().await?;
+                let boundary = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map_or_else(|| EventParser::boundary_of(""), EventParser::boundary_of);
+                let parser = EventParser::new(&boundary);
+                Ok(Source::Http { response, parser })
+            }
+            Protocol::Dhip => {
+                let timeouts = dhip::Timeouts {
+                    connect: CONNECT_TIMEOUT.min(self.timing.silence_limit),
+                    answer: SNAPSHOT_TIMEOUT.min(self.timing.silence_limit),
+                    keepalive: self.timing.silence_limit / 4,
+                    silence: self.timing.silence_limit,
+                };
+                let mut session =
+                    Session::connect(&self.spec.host, &self.spec.user, &self.password, timeouts)
+                        .await?;
+                session.attach_events().await?;
+                Ok(Source::Dhip(Box::new(session)))
+            }
+        }
+    }
+
     /// Follows one connection until it ends. `Ok` means it was up.
     async fn follow(&mut self, shutdown: &Shutdown) -> Result<(), CameraError> {
-        let mut response = self.camera.events().await?;
-        let boundary = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map_or_else(|| EventParser::boundary_of(""), EventParser::boundary_of);
-        let mut parser = EventParser::new(&boundary);
+        let mut source = tokio::select! {
+            () = shutdown.requested() => return Ok(()),
+            source = self.connect() => source?,
+        };
         if self.silent {
             info!(camera = %self.spec.name, "camera answers again");
         } else {
@@ -322,30 +436,19 @@ impl Follower {
                 .into_iter()
                 .flatten()
                 .min();
-            tokio::select! {
+            let incoming = tokio::select! {
                 biased;
                 () = shutdown.requested() => return Ok(()),
-                chunk = response.chunk() => match chunk {
-                    Ok(Some(bytes)) => {
-                        for part in parser.push(&bytes) {
-                            self.handle(&part);
-                        }
+                incoming = source.next(off_at) => incoming,
+            };
+            match incoming {
+                Incoming::Parts(parts) => {
+                    for (text, events) in parts {
+                        self.handle(&text, events);
                     }
-                    Ok(None) => {
-                        debug!(camera = %self.spec.name, "the camera closed the event stream");
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        debug!(camera = %self.spec.name, err = %err.without_url(), "the event stream broke");
-                        return Ok(());
-                    }
-                },
-                () = async {
-                    match off_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                }
+                Incoming::Closed => return Ok(()),
+                Incoming::Deadline => {
                     let now = Instant::now();
                     for sensor in [&mut self.person, &mut self.motion] {
                         if sensor.off_at.is_some_and(|at| at <= now) {
@@ -384,7 +487,7 @@ impl Follower {
                         warn!(camera = %self.spec.name, %err, "cannot follow the camera");
                     }
                     self.silent = true;
-                    if matches!(err, CameraError::Refused) {
+                    if err.is_refusal() {
                         self.timing.refused_pause
                     } else {
                         backoff.next_delay()
@@ -432,6 +535,7 @@ impl CameraAdapter {
             .iter()
             .map(|spec| {
                 Ok(Follower {
+                    password: options.password.clone(),
                     camera: Camera::with_silence_limit(
                         &spec.host,
                         &spec.user,

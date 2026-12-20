@@ -747,3 +747,22 @@ tried on the Dahua P5D-5F-PV, whose local interface is unconfirmed.
   event code it sends for a person (`--record`), which channel number the
   right lens has, and that the picture shows in the notification on the
   phone.
+
+### Cameras that only speak the app protocol
+
+Status: **implemented**, checked against two pretend cameras only.
+
+- Found at home: the P5D-5F-PV has no web interface (80 closed, no ONVIF);
+  only 37777 (app protocol) and 554 (video) are open, and DMSS has no
+  switch for it.
+- `protocol = "app"` speaks DHIP on 37777: login in two rounds (MD5 of
+  user, realm, password and the camera's random number), then
+  `eventManager.attach`, `global.keepAlive` every 5 seconds, events as
+  `client.notifyEventStream`. Sources: `vto.py` of the Home Assistant
+  Dahua integration and DahuaConsole, read 2026-12-20.
+- `casita --check-camera [user@]host` logs in and prints the events for a
+  minute, to try on the real camera before configuring anything.
+- Unknown until tried: whether this camera accepts DHIP on 37777 or only
+  the older binary login (DVRIP), and which event it sends for a person.
+- Open: a picture. Not available over this protocol as far as known;
+  would need a frame from the RTSP stream and a video decoder.
