@@ -43,6 +43,7 @@ services:
     environment:
       CASITA_MQTT_PASSWORD: ${CASITA_MQTT_PASSWORD:?run deploy/setup.sh first}
       CASITA_SHELLY_PASSWORD: ${CASITA_SHELLY_PASSWORD:-}
+      CASITA_RADIO_PIN: ${CASITA_RADIO_PIN:-}
       CASITA_API_TOKEN: ${CASITA_API_TOKEN:-}
       CASITA_VAPID_PRIVATE_KEY: ${CASITA_VAPID_PRIVATE_KEY:-}
       # Local time for automations.

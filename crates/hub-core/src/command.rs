@@ -68,6 +68,7 @@ pub enum ActionKind {
     Close,
     Stop,
     SetPosition,
+    Play,
 }
 
 impl ActionKind {
@@ -82,6 +83,7 @@ impl ActionKind {
             Self::Close => "close",
             Self::Stop => "stop",
             Self::SetPosition => "set_position",
+            Self::Play => "play",
         }
     }
 }
@@ -100,6 +102,22 @@ pub enum Action {
     SetPosition {
         position: u8,
     },
+    /// Switch a radio on and, where given, pick a saved station (its
+    /// number as on the radio, from 1) and set the volume in percent.
+    Play {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<u8>,
+    },
+}
+
+/// The numbers an action may carry, as written in the config file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionParts {
+    pub position: Option<u8>,
+    pub preset: Option<u8>,
+    pub volume: Option<u8>,
 }
 
 impl Action {
@@ -112,16 +130,26 @@ impl Action {
             Self::Close => ActionKind::Close,
             Self::Stop => ActionKind::Stop,
             Self::SetPosition { .. } => ActionKind::SetPosition,
+            Self::Play { .. } => ActionKind::Play,
         }
     }
 
-    /// Builds an action from its kind and an optional position, as written
-    /// in the config file.
-    pub fn from_parts(kind: ActionKind, position: Option<u8>) -> Result<Self, InvalidAction> {
+    /// Builds an action from its kind and the numbers given with it, as
+    /// written in the config file.
+    pub fn from_parts(kind: ActionKind, parts: ActionParts) -> Result<Self, InvalidAction> {
+        let ActionParts {
+            position,
+            preset,
+            volume,
+        } = parts;
+        if kind != ActionKind::Play && (preset.is_some() || volume.is_some()) {
+            return Err(InvalidAction::PlayPartsUnexpected(kind));
+        }
         let action = match (kind, position) {
             (ActionKind::SetPosition, Some(position)) => Self::SetPosition { position },
             (ActionKind::SetPosition, None) => return Err(InvalidAction::PositionMissing),
             (_, Some(_)) => return Err(InvalidAction::PositionUnexpected(kind)),
+            (ActionKind::Play, None) => Self::Play { preset, volume },
             (ActionKind::TurnOn, None) => Self::TurnOn,
             (ActionKind::TurnOff, None) => Self::TurnOff,
             (ActionKind::Toggle, None) => Self::Toggle,
@@ -138,6 +166,14 @@ impl Action {
             Self::SetPosition { position } if position > 100 => {
                 Err(InvalidAction::PositionOutOfRange(position))
             }
+            Self::Play {
+                preset: Some(preset),
+                ..
+            } if !(1..=99).contains(&preset) => Err(InvalidAction::PresetOutOfRange(preset)),
+            Self::Play {
+                volume: Some(volume),
+                ..
+            } if volume > 100 => Err(InvalidAction::VolumeOutOfRange(volume)),
             _ => Ok(()),
         }
     }
@@ -147,6 +183,16 @@ impl std::fmt::Display for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SetPosition { position } => write!(f, "set_position {position}"),
+            Self::Play { preset, volume } => {
+                f.write_str("play")?;
+                if let Some(preset) = preset {
+                    write!(f, " preset {preset}")?;
+                }
+                if let Some(volume) = volume {
+                    write!(f, " volume {volume}")?;
+                }
+                Ok(())
+            }
             other => f.write_str(other.kind().as_str()),
         }
     }
@@ -160,6 +206,12 @@ pub enum InvalidAction {
     PositionMissing,
     #[error("{} takes no position", .0.as_str())]
     PositionUnexpected(ActionKind),
+    #[error("preset {0} is out of range (1 to 99)")]
+    PresetOutOfRange(u8),
+    #[error("volume {0} is out of range (0 to 100)")]
+    VolumeOutOfRange(u8),
+    #[error("{} takes no preset or volume", .0.as_str())]
+    PlayPartsUnexpected(ActionKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,22 +472,85 @@ mod tests {
         }
     }
 
+    fn position(position: u8) -> ActionParts {
+        ActionParts {
+            position: Some(position),
+            ..ActionParts::default()
+        }
+    }
+
+    #[test]
+    fn play_carries_an_optional_preset_and_volume() {
+        let parts = |preset, volume| ActionParts {
+            position: None,
+            preset,
+            volume,
+        };
+        assert_eq!(
+            Action::from_parts(ActionKind::Play, parts(Some(2), Some(100))),
+            Ok(Action::Play {
+                preset: Some(2),
+                volume: Some(100)
+            })
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::Play, ActionParts::default()),
+            Ok(Action::Play {
+                preset: None,
+                volume: None
+            })
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::Play, parts(Some(0), None)),
+            Err(InvalidAction::PresetOutOfRange(0))
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::Play, parts(None, Some(101))),
+            Err(InvalidAction::VolumeOutOfRange(101))
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::Play, position(5)),
+            Err(InvalidAction::PositionUnexpected(ActionKind::Play))
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::TurnOn, parts(None, Some(50))),
+            Err(InvalidAction::PlayPartsUnexpected(ActionKind::TurnOn))
+        );
+
+        let play = Action::Play {
+            preset: Some(2),
+            volume: None,
+        };
+        assert_eq!(play.to_string(), "play preset 2");
+        assert_eq!(
+            serde_json::to_value(play).unwrap(),
+            json!({"action": "play", "preset": 2})
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(json!({"action": "play", "volume": 80})).unwrap(),
+            Action::Play {
+                preset: None,
+                volume: Some(80)
+            }
+        );
+    }
+
     #[test]
     fn actions_from_config_parts() {
         assert_eq!(
-            Action::from_parts(ActionKind::Close, None),
+            Action::from_parts(ActionKind::Close, ActionParts::default()),
             Ok(Action::Close)
         );
         assert_eq!(
-            Action::from_parts(ActionKind::SetPosition, Some(101)),
+            Action::from_parts(ActionKind::SetPosition, position(101)),
             Err(InvalidAction::PositionOutOfRange(101))
         );
         assert_eq!(
-            Action::from_parts(ActionKind::SetPosition, None),
+            Action::from_parts(ActionKind::SetPosition, ActionParts::default()),
             Err(InvalidAction::PositionMissing)
         );
         assert_eq!(
-            Action::from_parts(ActionKind::TurnOn, Some(1)),
+            Action::from_parts(ActionKind::TurnOn, position(1)),
             Err(InvalidAction::PositionUnexpected(ActionKind::TurnOn))
         );
     }

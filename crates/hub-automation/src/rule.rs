@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use hub_core::command::{Action, ActionKind, Command};
+use hub_core::command::{Action, ActionKind, ActionParts, Command};
 use hub_core::entity::{CoverMotion, EntityId, EntityKind, EntityState, SensorValue};
 use jiff::civil::Weekday;
 use serde::Deserialize;
@@ -338,6 +338,8 @@ struct RawStep {
     #[serde(rename = "do")]
     action: Option<ActionKind>,
     position: Option<u8>,
+    preset: Option<u8>,
+    volume: Option<u8>,
     notify: Option<String>,
     title: Option<String>,
     delay: Option<String>,
@@ -477,8 +479,8 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
         .map_or(Ok(Duration::ZERO), |delay| duration("delay", delay))?;
     let action = match (raw.notify, raw.entity, raw.action) {
         (Some(message), None, None) => {
-            if raw.position.is_some() {
-                return Err("a notify action has no position".into());
+            if raw.position.is_some() || raw.preset.is_some() || raw.volume.is_some() {
+                return Err("a notify action has no position, preset or volume".into());
             }
             let title = raw.title.unwrap_or_else(|| DEFAULT_TITLE.to_owned());
             if message.trim().is_empty() || title.trim().is_empty() {
@@ -494,7 +496,15 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
             }
             StepAction::Command(Command {
                 entity: entity(&target)?,
-                action: Action::from_parts(kind, raw.position).map_err(|err| err.to_string())?,
+                action: Action::from_parts(
+                    kind,
+                    ActionParts {
+                        position: raw.position,
+                        preset: raw.preset,
+                        volume: raw.volume,
+                    },
+                )
+                .map_err(|err| err.to_string())?,
             })
         }
         _ => {
@@ -625,6 +635,7 @@ mod tests {
             action = [
                 { entity = "shelly.blind.cover_0", do = "set_position", position = 20 },
                 { entity = "shelly.plug.switch_0", do = "turn_off", delay = "30s" },
+                { entity = "radio.kitchen.power", do = "play", preset = 1, volume = 100 },
             ]
             "#,
         ))
@@ -653,6 +664,13 @@ mod tests {
             Action::SetPosition { position: 20 }
         );
         assert_eq!(rule.steps[1].delay, Duration::from_secs(30));
+        assert_eq!(
+            rule.steps[2].command().unwrap().action,
+            Action::Play {
+                preset: Some(1),
+                volume: Some(100)
+            }
+        );
     }
 
     #[test]
@@ -733,6 +751,16 @@ mod tests {
                 ok_trigger,
                 r#"{ entity = "a.b.c", do = "turn_on", position = 3 }"#,
                 "no position",
+            ),
+            (
+                ok_trigger,
+                r#"{ entity = "a.b.c", do = "turn_on", volume = 50 }"#,
+                "no preset or volume",
+            ),
+            (
+                ok_trigger,
+                r#"{ entity = "a.b.c", do = "play", volume = 150 }"#,
+                "out of range",
             ),
             (
                 ok_trigger,

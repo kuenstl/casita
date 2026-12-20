@@ -120,6 +120,7 @@ const ACTION_WORDS = {
   close: "Schließen",
   stop: "Stopp",
   set_position: "Position setzen",
+  play: "Radio einschalten",
 };
 
 /** What an entity's state reads as: { value, unit } */
@@ -131,6 +132,7 @@ function reading(entity) {
     case "light":
       return { value: s.on ? "Ein" : "Aus" };
     case "binary_sensor":
+      if (ALARMS.has(classOf(entity))) return { value: s.on ? "Alarm" : "Kein Alarm" };
       return { value: s.on ? "Ja" : "Nein" };
     case "cover": {
       const words = { open: "Offen", closed: "Geschlossen", opening: "Öffnet", closing: "Schließt", stopped: "Angehalten" };
@@ -148,6 +150,14 @@ function reading(entity) {
 }
 
 const isOn = (entity) => Boolean(entity.state && entity.state.on);
+
+// Yes/no sensors whose "yes" means danger.
+const ALARMS = new Set(["smoke", "gas", "carbon_monoxide", "water_leak"]);
+/** What a sensor measures: its class, or else the last part of its id. */
+const classOf = (entity) =>
+  entity.class || entity.id.slice(entity.id.lastIndexOf(".") + 1).replace(/^[a-z]+_\d+_/, "");
+const isAlarm = (entity) =>
+  entity.kind === "binary_sensor" && entity.available && isOn(entity) && ALARMS.has(classOf(entity));
 const can = (entity, action) => (entity.commands || []).includes(action);
 const isNumeric = (entity) => entity.kind === "sensor" && entity.state && typeof entity.state.value === "number";
 
@@ -223,6 +233,12 @@ const WORDS = {
   action: "Aktion",
   battery: "Batterie",
   "battery low": "Batterie schwach",
+  "carbon monoxide": "Kohlenmonoxid",
+  fault: "Störung",
+  gas: "Gas",
+  smoke: "Rauch",
+  tamper: "Sabotage",
+  "water leak": "Wasserleck",
   contact: "Kontakt",
   cover: "Rollladen",
   current: "Strom",
@@ -236,6 +252,8 @@ const WORDS = {
   occupancy: "Anwesenheit",
   power: "Leistung",
   pressure: "Luftdruck",
+  rain: "Regen",
+  "rain next hour": "Regen nächste Stunde",
   switch: "Schalter",
   temperature: "Temperatur",
   voltage: "Spannung",
@@ -276,6 +294,9 @@ const ICONS = {
   signal: "M5 20v-3M10 20v-7M15 20V9M20 20V4",
   sun: "M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4",
   walk: "M11 5a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0M12 9l-3 3v3M12 9v5l3 3v4M12 14l-2 3-2 3M12 10l3 2h2",
+  radio: "M4 9h16v11H4zM7 9l9-5M6.5 14.5a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M15 13h2M15 16h2",
+  rain: "M7 15a4 4 0 0 1-.5-8 5.5 5.5 0 0 1 10.6 1.2A3.5 3.5 0 0 1 17 15zM8.5 18l-1 2.5M12.5 18l-1 2.5M16.5 18l-1 2.5",
+  flame: "M12 3c1 3.2 5 5.6 5 10.2a5 5 0 0 1-10 0c0-2 .9-3.6 2-4.7.3 1.6 1 2.4 2 2.6-.5-3 .2-5.7 1-8.1z",
   dot: "M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M10.5 12a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0",
 };
 
@@ -294,14 +315,20 @@ const SENSOR_ICONS = {
   illuminance: "sun",
   occupancy: "walk",
   motion: "walk",
+  smoke: "flame",
+  rain: "rain",
+  rain_next_hour: "rain",
+  gas: "flame",
+  carbon_monoxide: "flame",
+  water_leak: "drop",
 };
 
 function iconFor(entity) {
+  if (entity.class === "radio") return "radio";
   if (entity.kind === "switch") return "plug";
   if (entity.kind === "light") return "bulb";
   if (entity.kind === "cover") return "blind";
-  const key = entity.id.slice(entity.id.lastIndexOf(".") + 1).replace(/^[a-z]+_\d+_/, "");
-  return SENSOR_ICONS[entity.class] || SENSOR_ICONS[key] || "dot";
+  return SENSOR_ICONS[classOf(entity)] || "dot";
 }
 
 function icon(name) {
@@ -324,6 +351,7 @@ function tile(entity) {
   if (!entity.state) classes.push("blank");
   if (isOn(entity) && entity.kind !== "binary_sensor") classes.push("lit");
   if (pending) classes.push("pending");
+  if (isAlarm(entity)) classes.push("alarm");
 
   const { device, what } = label(entity);
   const name = h(
@@ -466,7 +494,17 @@ function renderTile(id) {
   const fresh = tile(entity);
   old.replaceWith(fresh);
   if (focused >= 0) controls(fresh)[focused]?.focus();
+  showAlarms();
   return true;
+}
+
+/** Names every sensor in alarm at the top of the home view. */
+function showAlarms() {
+  const names = [...state.entities.values()].filter(isAlarm).map(nameOf).sort().join(", ");
+  const text = names && `Alarm: ${names}`;
+  // Only touch it on a change, so a screen reader announces it once.
+  if ($("alarm").textContent !== text) $("alarm").textContent = text;
+  $("alarm").hidden = !names;
 }
 
 const ORDER = { switch: 0, light: 0, cover: 1, binary_sensor: 2, sensor: 3 };
@@ -481,6 +519,7 @@ function byDevice(a, b) {
 }
 
 function renderRooms() {
+  showAlarms();
   const container = $("rooms");
   if (!state.rooms.length) {
     container.replaceChildren(
@@ -824,9 +863,12 @@ async function loadAutomations() {
   );
 
   const rows = commands.commands.map((record) => {
-    const action = record.action === "set_position"
-      ? `Position ${record.position} %`
-      : ACTION_WORDS[record.action] || record.action;
+    let action = ACTION_WORDS[record.action] || record.action;
+    if (record.action === "set_position") action = `Position ${record.position} %`;
+    if (record.action === "play") {
+      if (record.preset != null) action += `, Sender ${record.preset}`;
+      if (record.volume != null) action += `, Lautstärke ${record.volume} %`;
+    }
     const source = record.source.startsWith("automation:") ? record.source.slice(11) : "Dashboard oder API";
     return h(
       "tr",

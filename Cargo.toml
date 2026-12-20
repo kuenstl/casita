@@ -15,8 +15,10 @@ hub-core = { path = "crates/hub-core" }
 hub-history = { path = "crates/hub-history" }
 hub-mqtt = { path = "crates/hub-mqtt" }
 hub-notify = { path = "crates/hub-notify" }
+hub-radio = { path = "crates/hub-radio" }
 hub-shelly = { path = "crates/hub-shelly" }
 hub-somfy = { path = "crates/hub-somfy" }
+hub-weather = { path = "crates/hub-weather" }
 hub-z2m = { path = "crates/hub-z2m" }
 
 anyhow = "1"
@@ -27,6 +29,8 @@ bytes = "1"
 jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 mdns-sd = "0.23"
+# HTTPS to the push services and the weather service.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # Pinned to 0.25.x on purpose; no TLS because the broker is local.
 rumqttc = { version = "~0.25.1", default-features = false }
 serde_json = "1"

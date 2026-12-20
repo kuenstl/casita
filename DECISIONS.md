@@ -296,3 +296,38 @@ Short notes on design choices, newest last.
     date. A tile's icon says what kind of thing it is (plug, lamp, blind,
     temperature, …); it is decoration next to the name, hidden from
     screen readers, and never the only label.
+89. **Danger has one colour, and the hub is not the alarm.** A yes/no
+    sensor for smoke, gas, carbon monoxide or a water leak reads "Alarm"
+    on a red tile and is named in a banner at the top of the home view.
+    That is a display: the detector's own siren is what wakes people, and
+    a push notification depends on the Pi, the network and the phone.
+90. **Rain comes from GeoSphere Austria's nowcast, as two plain sensors.**
+    User's choice over Open-Meteo. It is a forecast for a square kilometre
+    in 15-minute steps, so the hub offers "now" (as mm/h) and "the next
+    hour" (mm) and leaves the limits to the automation. Wind was left out
+    on request.
+91. **A weather answer older than 30 minutes makes the sensors
+    unavailable.** An awning must not stay out because the internet is
+    down and the last answer said "dry"; unavailable triggers nothing and
+    shows up in the device-offline alert instead.
+92. **`reqwest` is shared, not added.** The weather adapter uses the HTTP
+    client that Web Push already brought in; times in the answer are read
+    by a few lines of our own code instead of a date library.
+93. **Internet radios are driven over FSAPI, from unofficial notes.**
+    Frontier Silicon publishes no description of the interface the UNDOK
+    app uses; the community's notes are the only source. The adapter uses
+    six nodes of it and reads the small XML answers by hand rather than
+    adding an XML library. Until it has met a real radio it is checked
+    against a pretend one only.
+94. **`play` is a command of its own, not a louder `turn_on`.** The tile
+    switches the radio on as it was left; only an automation (or the API)
+    says "preset 1 at full volume". Tying volume to `turn_on` would make
+    an evening tap on the tile as loud as the smoke alarm.
+95. **`play` is done when the radio is on and has the volume.** A radio
+    waking from standby refuses station selection for a few seconds, and
+    commands time out after five. So the hub answers once power and volume
+    are set and selects the station right after, logging a warning if the
+    radio still refuses.
+96. **The radio PIN comes from `CASITA_RADIO_PIN`, default 1234.** It is a
+    credential, so it is not in the config file; it is sent unencrypted
+    in every request, as the app does, and is kept out of error messages.
