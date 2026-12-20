@@ -198,6 +198,7 @@ impl Rig {
                 notify,
             }],
             password: password.into(),
+            ffmpeg: String::new(),
             fast: true,
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None).unwrap();

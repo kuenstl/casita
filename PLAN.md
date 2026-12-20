@@ -764,5 +764,9 @@ Status: **implemented**, checked against two pretend cameras only.
   minute, to try on the real camera before configuring anything.
 - Unknown until tried: whether this camera accepts DHIP on 37777 or only
   the older binary login (DVRIP), and which event it sends for a person.
-- Open: a picture. Not available over this protocol as far as known;
-  would need a frame from the RTSP stream and a video decoder.
+- Picture: one frame from the RTSP main stream
+  (`/cam/realmonitor?channel=N&subtype=0`, port 554), taken by running
+  `ffmpeg` once per detected person. The Docker image carries a static
+  `ffmpeg` copied from `mwader/static-ffmpeg`. Checked with the real
+  `ffmpeg` against a real RTSP server with a password; the image itself
+  could not be built here.

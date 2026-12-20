@@ -40,6 +40,8 @@ struct Fake {
     /// An event that is sent in the same breath as the answer to the
     /// subscription.
     early: Option<Value>,
+    /// The program to cut pictures with; none is installed otherwise.
+    ffmpeg: Option<String>,
     logins: u32,
     refused: u32,
     attached: u32,
@@ -175,6 +177,10 @@ impl Rig {
     async fn start(password: &str, fake: Fake) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap().to_string();
+        let ffmpeg = fake
+            .ffmpeg
+            .clone()
+            .unwrap_or_else(|| "/nonexistent/ffmpeg".into());
         let fake = Arc::new(Mutex::new(fake));
         let (say, _) = broadcast::channel(16);
         let server = {
@@ -198,6 +204,7 @@ impl Rig {
                 notify: true,
             }],
             password: password.into(),
+            ffmpeg,
             fast: true,
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None).unwrap();
@@ -290,6 +297,49 @@ async fn a_person_turns_the_sensor_on_and_notifies_without_a_picture() {
         .await;
     assert_eq!(rig.fake.lock().unwrap().logins, 1);
     rig.stop().await;
+}
+
+/// A stand-in for ffmpeg: notes how it was called and prints a JPEG.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_picture_is_cut_from_the_video_stream() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("casita-ffmpeg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (program, called) = (dir.join("ffmpeg"), dir.join("called"));
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\nprintf '\\377\\330\\377\\340pretend'\n",
+            called.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake = Fake {
+        ffmpeg: Some(program.display().to_string()),
+        ..Fake::default()
+    };
+    let mut rig = Rig::connected(fake).await;
+    // The second lens.
+    rig.events(json!([{ "Action": "Start", "Code": "SmartMotionHuman", "Index": 1 }]));
+    let note = rig.note().await;
+    assert_eq!(
+        note.picture_data.as_deref(),
+        Some(&b"\xff\xd8\xff\xe0pretend"[..])
+    );
+    let called = std::fs::read_to_string(&called).unwrap();
+    assert!(
+        called.contains(
+            "rtsp://admin:correct%20horse@127.0.0.1:554/cam/realmonitor?channel=2&subtype=0"
+        ),
+        "{called}"
+    );
+    assert!(called.contains("-rtsp_transport tcp") && called.contains("-frames:v 1"));
+    rig.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

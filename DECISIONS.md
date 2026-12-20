@@ -362,10 +362,22 @@ Short notes on design choices, newest last.
     projects are the reference. Only the newer JSON framing is spoken,
     not the older binary login (DVRIP), until a real camera shows which
     it needs.
-105. **No picture over the app protocol.** Neither reference shows a way
-    to fetch a still; the notification goes out as text. Cutting a frame
-    from the video stream would need a video decoder, which is a
-    dependency to decide on separately.
+105. **Pictures for app-protocol cameras come from the video stream, by
+    running `ffmpeg`.** Neither reference shows a way to fetch a still
+    over DHIP, and decoding H.264/H.265 in Rust would mean a large
+    dependency. The user agreed to `ffmpeg` as an external program: the
+    hub starts it once per detected person for one frame and stops it
+    after 12 seconds at the latest. No Rust dependency is added (tokio's
+    `process` feature only). Without `ffmpeg` the text still goes.
+107. **The Docker image takes a static `ffmpeg` from
+    `mwader/static-ffmpeg:7.1.1`.** The runtime image is distroless, so
+    there is no package manager to install one with. This is a third
+    party's build, pinned by version; it makes the image larger.
+108. **The RTSP password is in `ffmpeg`'s command line.** `ffmpeg` takes
+    the login only as part of the address. Inside the container nobody
+    else can list processes; on a shared machine it could be read while
+    the picture is taken. `ffmpeg`'s messages are stripped of it before
+    they are logged.
 106. **`--check-camera` exists because this cannot be tested from
     here.** It logs in, asks for the model (a read) and prints events for
     a minute, so the first contact with a real camera gives something to

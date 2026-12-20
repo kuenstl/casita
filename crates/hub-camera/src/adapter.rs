@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 use crate::dhip::{self, DhipError, Session, Step};
 use crate::digest::Challenge;
 use crate::events::{Event, EventParser};
+use crate::still::{StillError, VideoStream};
 
 const ADAPTER: &str = "camera";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -179,6 +180,8 @@ impl Camera {
 pub struct CameraOptions {
     pub cameras: Vec<CameraSpec>,
     pub password: String,
+    /// The program that cuts a picture from video; `ffmpeg` when empty.
+    pub ffmpeg: String,
     /// Shortens every wait; for tests.
     #[doc(hidden)]
     pub fast: bool,
@@ -310,6 +313,9 @@ impl Source {
 struct Follower {
     spec: CameraSpec,
     password: String,
+    video: VideoStream,
+    /// Whether the missing ffmpeg has been mentioned.
+    no_ffmpeg_said: Arc<std::sync::atomic::AtomicBool>,
     camera: Camera,
     store: StateStore,
     notifier: Notifier,
@@ -363,9 +369,29 @@ impl Follower {
         }
         self.last_notified = Some(now);
         if self.spec.protocol == Protocol::Dhip {
-            // The app protocol hands out no pictures.
-            self.notifier
-                .send(ADAPTER, "Person erkannt", &self.spec.name);
+            // The app protocol hands out no pictures; the video does.
+            let (video, notifier, name) = (
+                self.video.clone(),
+                self.notifier.clone(),
+                self.spec.name.clone(),
+            );
+            let said = Arc::clone(&self.no_ffmpeg_said);
+            tokio::spawn(async move {
+                match video.still(index + 1).await {
+                    Ok(jpeg) => {
+                        notifier.send_with_picture(ADAPTER, "Person erkannt", &name, jpeg);
+                        return;
+                    }
+                    Err(StillError::NotInstalled) => {
+                        use std::sync::atomic::Ordering;
+                        if !said.swap(true, Ordering::Relaxed) {
+                            warn!(camera = %name, "person detected; notifications go without a picture because ffmpeg is not installed");
+                        }
+                    }
+                    Err(err) => warn!(camera = %name, %err, "person detected, but no picture"),
+                }
+                notifier.send(ADAPTER, "Person erkannt", &name);
+            });
             return;
         }
         let (camera, notifier, name) = (
@@ -536,6 +562,17 @@ impl CameraAdapter {
             .map(|spec| {
                 Ok(Follower {
                     password: options.password.clone(),
+                    video: VideoStream::new(
+                        if options.ffmpeg.is_empty() {
+                            "ffmpeg"
+                        } else {
+                            &options.ffmpeg
+                        },
+                        &spec.host,
+                        &spec.user,
+                        &options.password,
+                    ),
+                    no_ffmpeg_said: Arc::default(),
                     camera: Camera::with_silence_limit(
                         &spec.host,
                         &spec.user,

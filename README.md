@@ -382,10 +382,16 @@ Walk past the camera while it runs. Lines marked "counts as a person" are
 what raises the notification; if a person shows up as a different event,
 the line below it shows what the camera calls it.
 
-- **No picture this way.** The app protocol as far as it is known hands
-  out events, not stills; the notification is text only. A picture would
-  have to be cut from the video stream (port 554), which needs a video
-  decoder on the Pi.
+- **The picture is cut from the video stream.** The app protocol hands
+  out events, not stills. When a person is detected the hub runs `ffmpeg`
+  once to take one frame from `rtsp://<camera>:554` (the main stream,
+  scaled to 1280 wide). That takes two to three seconds, so the picture
+  is that much later than the event. The Docker image brings `ffmpeg`
+  along; without Docker, install it (`sudo apt install ffmpeg`). Without
+  it the notification goes out as text.
+- While `ffmpeg` runs, the camera's address with the password is in its
+  command line, visible to anyone who can list processes on the Pi (inside
+  the container: nobody else). It is kept out of the hub's log.
 - **Dahua does not describe this protocol.** It follows two open projects
   that speak it (the Home Assistant Dahua integration and DahuaConsole)
   and has met a pretend camera only. A firmware update can change it.
