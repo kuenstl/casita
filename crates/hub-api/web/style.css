@@ -13,6 +13,7 @@
   --edge: #77848e;
   --lamp: #f5b921;
   --lamp-ink: #2b2206;
+  --alarm: #b3261e;
   --focus: #0b62a4;
   --series: #1f6fb5;
   --shade: rgba(24, 36, 44, 0.45);
@@ -441,6 +442,20 @@ button.tile:active {
   color: var(--lamp-ink);
 }
 
+/* Smoke, gas, water: the one colour that means danger. */
+.tile.alarm,
+.notice.alarm {
+  background: var(--alarm);
+  border-color: var(--alarm);
+  color: #fff;
+  font-weight: 650;
+}
+
+.tile.alarm .device,
+.tile.alarm .icon {
+  color: #fff;
+}
+
 .tile.away {
   background: none;
   border-style: dashed;
@@ -818,6 +833,11 @@ details .scroll {
     text-decoration: underline;
     text-decoration-thickness: 3px;
     text-underline-offset: 0.35em;
+  }
+
+  .tile.alarm,
+  .notice.alarm {
+    border: 3px solid Mark;
   }
 
   .tile.lit {

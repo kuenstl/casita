@@ -296,3 +296,8 @@ Short notes on design choices, newest last.
     date. A tile's icon says what kind of thing it is (plug, lamp, blind,
     temperature, …); it is decoration next to the name, hidden from
     screen readers, and never the only label.
+89. **Danger has one colour, and the hub is not the alarm.** A yes/no
+    sensor for smoke, gas, carbon monoxide or a water leak reads "Alarm"
+    on a red tile and is named in a banner at the top of the home view.
+    That is a display: the detector's own siren is what wakes people, and
+    a push notification depends on the Pi, the network and the phone.
