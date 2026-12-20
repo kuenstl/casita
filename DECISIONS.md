@@ -331,3 +331,28 @@ Short notes on design choices, newest last.
 96. **The radio PIN comes from `CASITA_RADIO_PIN`, default 1234.** It is a
     credential, so it is not in the config file; it is sent unencrypted
     in every request, as the app does, and is kept out of error messages.
+97. **A notification can carry one JPEG, kept in SQLite.** The newest 50
+    pictures are kept and go with the history's retention. Anything that is
+    not a JPEG or is over 4 MiB is dropped and the text still goes.
+98. **`/pictures/<id>` needs no token.** A phone showing a push
+    notification fetches the picture without any way to send one. The id
+    is 128 random bits, handed out only inside the (encrypted) push
+    message and the token-protected notification list.
+99. **Cameras are followed over Dahua's HTTP event stream, from another
+    project's source.** Dahua's description was not reachable; the Home
+    Assistant Dahua integration is the reference. The hub listens for
+    "a human" events and fetches a still picture; it never writes to the
+    camera, so the adapter needs no command gate and runs read-only.
+100. **MD5 is written out in the camera crate instead of adding a
+    dependency.** Cameras ask for HTTP digest login with MD5. It is 60
+    lines checked against the RFC's test values, used for that login only.
+    SHA-256 digest, which newer firmware may ask for, uses the `sha2`
+    crate already present.
+101. **A refused camera password is retried every 10 minutes only.**
+    Cameras lock an account after a few failed logins, which would also
+    lock the owner out of the app.
+102. **The person notification is in German and fixed**, like the offline
+    alerts: "Person erkannt" and the camera's name, at most one a minute
+    per camera. An automation on `camera.<id>.person` can do anything else.
+103. **The camera password comes from `CASITA_CAMERA_PASSWORD`**, one for
+    all cameras; the user name may differ per camera in the file.

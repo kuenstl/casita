@@ -16,7 +16,9 @@ same way; that part is built against the bridge's firmware source and a
 pretend bridge only.
 It can also read a rain forecast for one place (GeoSphere Austria) and
 switch internet radios that the UNDOK app controls; the radio part has met
-a pretend radio only.
+a pretend radio only. It can follow a Dahua camera and send a notification
+with a picture when the camera sees a person; that part is built from
+another project's source and has met a pretend camera only.
 With `read_only = true` (the default) it sends nothing to any device.
 See [PLAN.md](PLAN.md) for the plan and [DECISIONS.md](DECISIONS.md) for why
 things are the way they are.
@@ -44,6 +46,7 @@ Secrets are read from the environment, never from the file:
 | `CASITA_MQTT_PASSWORD` | Password for `mqtt.username` |
 | `CASITA_SHELLY_PASSWORD` | Password of the Shelly devices (user is always `admin`) |
 | `CASITA_RADIO_PIN` | PIN of the internet radios, if it is not the factory 1234 |
+| `CASITA_CAMERA_PASSWORD` | Password of the cameras' account; required with `[[camera]]` |
 | `CASITA_API_TOKEN` | Bearer token for commands and for managing notifications; required when `read_only = false`, at least 16 characters |
 | `CASITA_VAPID_PRIVATE_KEY` | Turns on push notifications. Create it once with `casita --generate-vapid-key` and keep it; see [Notifications](#notifications) |
 
@@ -319,6 +322,76 @@ action = [
 - This is a loud extra for a smoke alarm, not the alarm: it needs the Pi,
   the Wi-Fi, the radio and, for an internet station, the internet.
 
+## Cameras
+
+The hub can follow a Dahua camera on the home network and tell you, with a
+picture, when the camera sees a person. The camera does the recognising
+(its "smart motion detection" for humans, or a tripwire or area rule set
+off by a human); the hub listens to the camera's event stream and fetches
+a still picture when it happens. It does not show live video and does not
+record.
+
+**This has not met a real camera.** Dahua's own description of the
+interface was not reachable while this was written; it follows what the
+[Home Assistant Dahua integration](https://github.com/rroller/dahua) does
+and is checked against a pretend camera. Before relying on it, check at
+home, in this order:
+
+1. Open `http://<camera address>/` in a browser on the home network and
+   log in. A battery or cloud-only model has no such page, and then none
+   of this works.
+2. In the camera's settings, switch on what should count: smart motion
+   detection with "Human" ticked, or an IVS rule (tripwire, intrusion) with
+   "Human" as target. What DMSS reports as a person is the same setting.
+3. Run the hub with `--record <dir>` and walk past the camera. Every event
+   the camera sends lands in `<dir>/camera.jsonl`, which shows what the
+   camera calls a person if no notification comes.
+
+```toml
+[[camera]]
+name = "Haustür"
+id = "door"              # optional; entities become camera.door.person and .motion
+host = "192.168.1.70"    # give the camera a fixed address in your router
+# user = "admin"
+# notify = true          # false: sensors only, no notification
+```
+
+The password comes from `CASITA_CAMERA_PASSWORD` (one for all cameras).
+Better than the admin account: create a user on the camera that may only
+view, and use that.
+
+Each camera becomes two sensors, here `camera.door.person` and
+`camera.door.motion`, which automations can use like any other ("light on
+while a person is at the door"). When a person appears, a notification
+"Person erkannt" with the camera's name and a picture is raised: it is
+listed under Settings in the dashboard, and sent by Web Push if that is
+set up (see [Notifications](#notifications)).
+
+- **At most one notification a minute per camera.** Someone walking in and
+  out of view is one visit.
+- **The picture is taken when the event arrives**, a moment after the
+  camera decided; a fast walker may already be at the edge.
+- **On the phone the picture shows inside the notification on Android
+  (Chrome).** The phone fetches it from the hub when the notification
+  arrives, so the phone must reach the hub at that moment (at home, or
+  through Tailscale). Otherwise the text arrives without the picture, and
+  the picture is in the dashboard. iPhones show the text only.
+- **Pictures are served at `/pictures/<id>` without the token**, because a
+  phone showing a notification cannot send one. The id is 32 random
+  characters and is only handed out in the notification itself. The hub
+  keeps the newest 50 pictures and deletes them with the history.
+- **A wrong password is retried only every 10 minutes**, because cameras
+  lock an account after a few failed logins. After fixing the password,
+  restart the hub.
+- The login is HTTP digest on plain HTTP, as the camera offers it: the
+  password is not sent, but pictures and events travel unencrypted on the
+  home network.
+- The hub only reads from the camera, so this works with
+  `read_only = true`.
+- Without events for 20 seconds the camera counts as unreachable and the
+  hub reconnects; with [device-offline alerts](#device-offline-alerts) you
+  are told when it stays away.
+
 ## Rain
 
 The hub can ask [GeoSphere Austria](https://data.hub.geosphere.at) for its
@@ -378,6 +451,7 @@ Default address `0.0.0.0:8080`.
 | `GET /automations` | each automation, how often and when it last fired |
 | `GET /rooms` | entities grouped into rooms, as the dashboard shows them |
 | `GET /notifications?limit=` | notifications, newest first |
+| `GET /pictures/{id}` | the JPEG that came with a notification; no token, the id is the secret |
 | `GET /push/key` | whether Web Push is on, and the public key to subscribe with |
 | `GET /ws` | WebSocket: a snapshot, then every change |
 | `GET /` | the dashboard |

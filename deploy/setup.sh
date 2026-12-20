@@ -29,6 +29,8 @@ SOMFY_MQTT_PASSWORD=$(random)
 # Only if your Shelly devices have a password set.
 CASITA_SHELLY_PASSWORD=
 CASITA_RADIO_PIN=
+# Only with a [[camera]] in deploy/casita.toml.
+CASITA_CAMERA_PASSWORD=
 # Bearer token for the dashboard and API: needed to send commands (required
 # once read_only = false in deploy/casita.toml) and to turn on notifications.
 CASITA_API_TOKEN=$(random)

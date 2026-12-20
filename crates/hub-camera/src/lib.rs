@@ -1,0 +1,11 @@
+//! Dahua cameras over their local HTTP interface: the event stream
+//! (motion, person detected) and still pictures. The hub only ever reads
+//! from a camera; it changes nothing on it.
+
+mod adapter;
+pub mod digest;
+mod events;
+mod md5;
+
+pub use adapter::{Camera, CameraAdapter, CameraError, CameraOptions, CameraSpec};
+pub use events::{Event, EventParser};

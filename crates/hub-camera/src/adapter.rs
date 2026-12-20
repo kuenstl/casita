@@ -1,0 +1,487 @@
+//! Follows each camera's event stream, mirrors "person" and "motion" as
+//! binary sensors, and raises a notification with a still picture when a
+//! person appears.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use hub_core::backoff::Backoff;
+use hub_core::entity::{DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, Timestamp};
+use hub_core::notify::Notifier;
+use hub_core::record::Recorder;
+use hub_core::shutdown::Shutdown;
+use hub_core::store::StateStore;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
+
+use crate::digest::Challenge;
+use crate::events::{Event, EventParser};
+
+const ADAPTER: &str = "camera";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The camera is asked for a heartbeat every 5 s; this long without a
+/// byte and the connection counts as dead.
+const HEARTBEAT_SECS: u64 = 5;
+const SILENCE_LIMIT: Duration = Duration::from_secs(20);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a sensor stays on after an event that has no end.
+const PULSE_HOLD: Duration = Duration::from_secs(10);
+/// No second notification from the same camera within this time.
+const NOTIFY_PAUSE: Duration = Duration::from_secs(60);
+/// Cameras lock the account after a few wrong passwords; do not hammer.
+const REFUSED_PAUSE: Duration = Duration::from_secs(600);
+
+#[derive(Debug, thiserror::Error)]
+pub enum CameraError {
+    #[error("the camera cannot be reached: {0}")]
+    Unreachable(#[source] reqwest::Error),
+    #[error("the camera refuses the user name or password")]
+    Refused,
+    #[error("the camera asks for a login the hub does not speak (only digest is answered)")]
+    UnknownLogin,
+    #[error("the camera answered HTTP {0}")]
+    Http(u16),
+    #[error("the camera sent no picture")]
+    NoPicture,
+    #[error("the camera did not answer in time")]
+    Timeout,
+}
+
+fn unreachable(err: reqwest::Error) -> CameraError {
+    CameraError::Unreachable(err.without_url())
+}
+
+/// One camera on the network. Only ever sends `GET`.
+#[derive(Clone)]
+pub struct Camera {
+    client: reqwest::Client,
+    /// `http://<host>`
+    base: String,
+    user: String,
+    password: String,
+}
+
+impl std::fmt::Debug for Camera {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Camera")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Camera {
+    pub fn new(host: &str, user: &str, password: &str) -> Result<Self, CameraError> {
+        Self::with_silence_limit(host, user, password, SILENCE_LIMIT)
+    }
+
+    fn with_silence_limit(
+        host: &str,
+        user: &str,
+        password: &str,
+        silence_limit: Duration,
+    ) -> Result<Self, CameraError> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            // No overall timeout: the event stream never ends.
+            .read_timeout(silence_limit)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(unreachable)?;
+        Ok(Self {
+            client,
+            base: format!("http://{host}"),
+            user: user.to_owned(),
+            password: password.to_owned(),
+        })
+    }
+
+    /// `GET`s a path, answering the camera's digest challenge.
+    async fn get(&self, path: &str) -> Result<reqwest::Response, CameraError> {
+        let url = format!("{}{path}", self.base);
+        let first = self.client.get(&url).send().await.map_err(unreachable)?;
+        let response = if first.status().as_u16() == 401 {
+            let challenge = first
+                .headers()
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|value| Challenge::parse(value.to_str().ok()?))
+                .next()
+                .ok_or(CameraError::UnknownLogin)?;
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).map_err(|_| CameraError::UnknownLogin)?;
+            let cnonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let answer = challenge.answer(&self.user, &self.password, "GET", path, &cnonce);
+            self.client
+                .get(&url)
+                .header(AUTHORIZATION, answer)
+                .send()
+                .await
+                .map_err(unreachable)?
+        } else {
+            first
+        };
+        match response.status().as_u16() {
+            200 => Ok(response),
+            401 | 403 => Err(CameraError::Refused),
+            other => Err(CameraError::Http(other)),
+        }
+    }
+
+    /// Opens the stream of events.
+    async fn events(&self) -> Result<reqwest::Response, CameraError> {
+        self.get(&format!(
+            "/cgi-bin/eventManager.cgi?action=attach&codes=[All]&heartbeat={HEARTBEAT_SECS}"
+        ))
+        .await
+    }
+
+    /// A still picture (JPEG) of what the camera sees now. Channels
+    /// count from 1.
+    pub async fn snapshot(&self, channel: u32) -> Result<Vec<u8>, CameraError> {
+        let fetch = async {
+            let response = self
+                .get(&format!("/cgi-bin/snapshot.cgi?channel={channel}"))
+                .await?;
+            let bytes = response.bytes().await.map_err(unreachable)?;
+            if bytes.is_empty() {
+                return Err(CameraError::NoPicture);
+            }
+            Ok(bytes.to_vec())
+        };
+        tokio::time::timeout(SNAPSHOT_TIMEOUT, fetch)
+            .await
+            .unwrap_or(Err(CameraError::Timeout))
+    }
+}
+
+/// The cameras to follow.
+#[derive(Debug, Clone, Default)]
+pub struct CameraOptions {
+    pub cameras: Vec<CameraSpec>,
+    pub password: String,
+    /// Shortens every wait; for tests.
+    #[doc(hidden)]
+    pub fast: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CameraSpec {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    /// Whether a person raises a notification.
+    pub notify: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    silence_limit: Duration,
+    pulse_hold: Duration,
+    notify_pause: Duration,
+    refused_pause: Duration,
+    backoff: (Duration, Duration),
+}
+
+/// One of a camera's two sensors.
+struct Sensor {
+    id: EntityId,
+    on: bool,
+    /// When an event without an end stops counting.
+    off_at: Option<Instant>,
+}
+
+impl Sensor {
+    fn new(camera: &str, key: &str) -> Self {
+        Self {
+            id: EntityId::new(ADAPTER, camera, key),
+            on: false,
+            off_at: None,
+        }
+    }
+
+    /// Returns whether the sensor just went from off to on.
+    fn apply(&mut self, store: &StateStore, action: &str, hold: Duration) -> bool {
+        let (on, off_at) = match action {
+            "Start" => (true, None),
+            "Pulse" => (true, Some(Instant::now() + hold)),
+            "Stop" => (false, None),
+            _ => return false,
+        };
+        self.off_at = off_at;
+        self.set(store, on)
+    }
+
+    fn set(&mut self, store: &StateStore, on: bool) -> bool {
+        let rose = on && !self.on;
+        self.on = on;
+        let state = EntityState::BinarySensor { on };
+        if let Err(err) = store.set_state(&self.id, state, Timestamp::now()) {
+            warn!(%err, "cannot store the camera's state");
+        }
+        rose
+    }
+}
+
+struct Follower {
+    spec: CameraSpec,
+    camera: Camera,
+    store: StateStore,
+    notifier: Notifier,
+    recorder: Option<Arc<Recorder>>,
+    timing: Timing,
+    person: Sensor,
+    motion: Sensor,
+    last_notified: Option<Instant>,
+    /// Whether the last attempt failed, so that it is logged once.
+    silent: bool,
+}
+
+impl Follower {
+    fn set_unavailable(&mut self) {
+        let now = Timestamp::now();
+        for sensor in [&mut self.person, &mut self.motion] {
+            sensor.on = false;
+            sensor.off_at = None;
+            let _ = self.store.set_available(&sensor.id, false, now);
+        }
+    }
+
+    fn handle(&mut self, text: &str) {
+        if let Some(recorder) = &self.recorder {
+            recorder.record(ADAPTER, &self.spec.id, text.as_bytes());
+        }
+        let Some(event) = Event::parse(text) else {
+            // Heartbeats, and anything not understood.
+            return;
+        };
+        debug!(camera = %self.spec.name, code = %event.code, action = %event.action, "camera event");
+        let hold = self.timing.pulse_hold;
+        if event.is_motion() {
+            self.motion.apply(&self.store, &event.action, hold);
+        } else if event.is_person() && self.person.apply(&self.store, &event.action, hold) {
+            self.notify(event.index);
+        }
+    }
+
+    /// Fetches a picture and raises the notification, without holding up
+    /// the event stream.
+    fn notify(&mut self, index: u32) {
+        if !self.spec.notify {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_notified
+            .is_some_and(|last| now.duration_since(last) < self.timing.notify_pause)
+        {
+            return;
+        }
+        self.last_notified = Some(now);
+        let (camera, notifier, name) = (
+            self.camera.clone(),
+            self.notifier.clone(),
+            self.spec.name.clone(),
+        );
+        tokio::spawn(async move {
+            match camera.snapshot(index + 1).await {
+                Ok(jpeg) => {
+                    notifier.send_with_picture(ADAPTER, "Person erkannt", &name, jpeg);
+                }
+                Err(err) => {
+                    warn!(camera = %name, %err, "person detected, but no picture could be fetched");
+                    notifier.send(ADAPTER, "Person erkannt", &name);
+                }
+            }
+        });
+    }
+
+    /// Follows one connection until it ends. `Ok` means it was up.
+    async fn follow(&mut self, shutdown: &Shutdown) -> Result<(), CameraError> {
+        let mut response = self.camera.events().await?;
+        let boundary = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map_or_else(|| EventParser::boundary_of(""), EventParser::boundary_of);
+        let mut parser = EventParser::new(&boundary);
+        if self.silent {
+            info!(camera = %self.spec.name, "camera answers again");
+        } else {
+            info!(camera = %self.spec.name, "following the camera's events");
+        }
+        self.silent = false;
+        // The camera reports what is going on right now as it connects;
+        // until then nothing is.
+        self.person.set(&self.store, false);
+        self.motion.set(&self.store, false);
+
+        loop {
+            let off_at = [self.person.off_at, self.motion.off_at]
+                .into_iter()
+                .flatten()
+                .min();
+            tokio::select! {
+                biased;
+                () = shutdown.requested() => return Ok(()),
+                chunk = response.chunk() => match chunk {
+                    Ok(Some(bytes)) => {
+                        for part in parser.push(&bytes) {
+                            self.handle(&part);
+                        }
+                    }
+                    Ok(None) => {
+                        debug!(camera = %self.spec.name, "the camera closed the event stream");
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        debug!(camera = %self.spec.name, err = %err.without_url(), "the event stream broke");
+                        return Ok(());
+                    }
+                },
+                () = async {
+                    match off_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let now = Instant::now();
+                    for sensor in [&mut self.person, &mut self.motion] {
+                        if sensor.off_at.is_some_and(|at| at <= now) {
+                            sensor.off_at = None;
+                            sensor.set(&self.store, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run(mut self, shutdown: Shutdown) {
+        let mut backoff = Backoff::new(self.timing.backoff.0, self.timing.backoff.1);
+        loop {
+            let started = Instant::now();
+            let outcome = self.follow(&shutdown).await;
+            self.set_unavailable();
+            if shutdown.is_requested() {
+                return;
+            }
+            let pause = match outcome {
+                Ok(()) => {
+                    if !self.silent {
+                        warn!(camera = %self.spec.name, "lost the camera's event stream");
+                    }
+                    self.silent = true;
+                    // A connection that held is no reason to wait longer.
+                    if started.elapsed() > self.timing.silence_limit {
+                        backoff.reset();
+                    }
+                    backoff.next_delay()
+                }
+                Err(err) => {
+                    if !self.silent {
+                        warn!(camera = %self.spec.name, %err, "cannot follow the camera");
+                    }
+                    self.silent = true;
+                    if matches!(err, CameraError::Refused) {
+                        self.timing.refused_pause
+                    } else {
+                        backoff.next_delay()
+                    }
+                }
+            };
+            tokio::select! {
+                () = shutdown.requested() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    }
+}
+
+pub struct CameraAdapter {
+    followers: Vec<Follower>,
+}
+
+impl CameraAdapter {
+    pub fn new(
+        store: StateStore,
+        notifier: Notifier,
+        options: CameraOptions,
+        recorder: Option<Arc<Recorder>>,
+    ) -> Result<Self, CameraError> {
+        let timing = if options.fast {
+            Timing {
+                silence_limit: Duration::from_millis(400),
+                pulse_hold: Duration::from_millis(150),
+                notify_pause: Duration::from_millis(400),
+                refused_pause: Duration::from_millis(300),
+                backoff: (Duration::from_millis(20), Duration::from_millis(80)),
+            }
+        } else {
+            Timing {
+                silence_limit: SILENCE_LIMIT,
+                pulse_hold: PULSE_HOLD,
+                notify_pause: NOTIFY_PAUSE,
+                refused_pause: REFUSED_PAUSE,
+                backoff: (Duration::from_secs(1), Duration::from_secs(60)),
+            }
+        };
+        let followers = options
+            .cameras
+            .iter()
+            .map(|spec| {
+                Ok(Follower {
+                    camera: Camera::with_silence_limit(
+                        &spec.host,
+                        &spec.user,
+                        &options.password,
+                        timing.silence_limit,
+                    )?,
+                    person: Sensor::new(&spec.id, "person"),
+                    motion: Sensor::new(&spec.id, "motion"),
+                    spec: spec.clone(),
+                    store: store.clone(),
+                    notifier: notifier.clone(),
+                    recorder: recorder.clone(),
+                    timing,
+                    last_notified: None,
+                    silent: false,
+                })
+            })
+            .collect::<Result<_, CameraError>>()?;
+        Ok(Self { followers })
+    }
+
+    fn register(&self) {
+        for follower in &self.followers {
+            for (sensor, name, class) in [
+                (&follower.person, "Person", "person"),
+                (&follower.motion, "Motion", "motion"),
+            ] {
+                follower.store.upsert(EntityInfo {
+                    id: sensor.id.clone(),
+                    kind: EntityKind::BinarySensor,
+                    name: format!("{} {name}", follower.spec.name),
+                    device: DeviceInfo {
+                        name: follower.spec.name.clone(),
+                        manufacturer: Some("Dahua".into()),
+                        model: Some("Camera".into()),
+                    },
+                    class: Some(class.into()),
+                    unit: None,
+                    commands: Vec::new(),
+                });
+            }
+        }
+    }
+
+    pub async fn run(self, shutdown: Shutdown) {
+        self.register();
+        let mut tasks = tokio::task::JoinSet::new();
+        for follower in self.followers {
+            tasks.spawn(follower.run(shutdown.clone()));
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+}
