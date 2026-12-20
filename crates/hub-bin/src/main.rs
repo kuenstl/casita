@@ -20,6 +20,7 @@ use hub_mqtt::MqttClient;
 use hub_notify::{Push, VapidKey};
 use hub_shelly::{ShellyAdapter, ShellyOptions};
 use hub_somfy::SomfyAdapter;
+use hub_weather::WeatherAdapter;
 use hub_z2m::Z2mAdapter;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -302,6 +303,17 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             "somfy"
         });
         info!(root_topic = %config.somfy.root_topic, "somfy adapter started");
+    }
+
+    if config.weather.enabled {
+        let adapter = WeatherAdapter::new(store.clone(), &config.weather, recorder.clone())
+            .context("cannot start the weather adapter")?;
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            adapter.run(shutdown).await;
+            "weather"
+        });
+        info!("weather adapter started (GeoSphere Austria nowcast)");
     }
 
     if config.shelly.enabled {

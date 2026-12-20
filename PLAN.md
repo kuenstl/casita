@@ -675,3 +675,42 @@ None.
 - Not verifiable here: the real bridge and motors. After your first run
   I would ask for a `--record` capture of the bridge's topics to replace
   the fixtures written from the docs.
+
+---
+
+# Rain from the internet and a Hama internet radio
+
+Asked for on 2026-12-20: bring the Somfy awning in when it rains, with rain
+data from the internet (GeoSphere Austria, rain only), and switch a Hama
+DIR3110M internet radio on loud when a smoke detector fires (automation
+action plus a dashboard tile).
+
+## Rain
+
+Status: **implemented**, checked against the real service from the
+development machine; not yet run on the Pi.
+
+- New crate `hub-weather`, adapter `weather`. No new dependency: `reqwest`
+  (already used for Web Push) moves to the workspace.
+- Source: `https://dataset.api.hub.geosphere.at/v1/timeseries/forecast/nowcast-v1-15min-1km`,
+  parameter `rr`, one point. Docs checked on 2026-12-20: the dataset list,
+  the dataset's `/metadata` and real answers. 12 steps of 15 minutes, a new
+  run every 15 minutes, limit 240 requests an hour (the hub makes 12).
+- Two sensors: `weather.geosphere.rain` (current quarter hour as mm/h) and
+  `weather.geosphere.rain_next_hour` (mm). Automations use them like any
+  other sensor.
+- Unavailable after 30 minutes without an answer; values are never guessed.
+- Fixtures are two recorded real answers (a dry and a rainy city centre).
+
+## Radio
+
+Status: **planned.**
+
+- The DIR3110M is controlled by the UNDOK app, that is the Frontier
+  Silicon "FSAPI": plain HTTP on the radio, a PIN (default 1234), small XML
+  answers. Unofficial documentation only.
+- New crate `hub-radio`, adapter `radio`: one switch per radio (power) for
+  the dashboard, polled; a new command `play` with `preset` and `volume`
+  for automations.
+- Every write goes through the command gate, so `read_only` holds.
+- Checked against a pretend radio only, until tried on the real one.

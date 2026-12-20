@@ -17,6 +17,14 @@ base_topic = "zigbee2mqtt"
 enabled = false
 root_topic = "somfy"
 
+# Rain for one place from GeoSphere Austria's nowcast (15-minute steps on a
+# 1 km grid, Austria and its surroundings). The place is sent to the weather
+# service with every request; two decimals are enough.
+[weather]
+enabled = false
+# latitude = 48.21
+# longitude = 16.37
+
 [shelly]
 enabled = true
 mdns = true

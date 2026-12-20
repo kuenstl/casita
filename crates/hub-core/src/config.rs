@@ -65,6 +65,8 @@ pub struct Config {
     #[serde(default)]
     pub shelly: ShellyConfig,
     #[serde(default)]
+    pub weather: WeatherConfig,
+    #[serde(default)]
     pub history: HistoryConfig,
     #[serde(default)]
     pub api: ApiConfig,
@@ -143,6 +145,41 @@ pub struct MqttConfig {
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u16,
 }
+
+/// Rain from GeoSphere Austria's nowcast for one place.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeatherConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The place to ask about, in decimal degrees. It is sent to the
+    /// weather service with every request; two decimals are enough for
+    /// its 1 km grid.
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    /// What the dashboard calls it.
+    #[serde(default = "default_weather_name")]
+    pub name: String,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            latitude: None,
+            longitude: None,
+            name: default_weather_name(),
+        }
+    }
+}
+
+fn default_weather_name() -> String {
+    "Wetter".into()
+}
+
+/// The area GeoSphere's nowcast covers: Austria and a margin around it.
+const WEATHER_LATITUDES: std::ops::RangeInclusive<f64> = 45.51..=49.47;
+const WEATHER_LONGITUDES: std::ops::RangeInclusive<f64> = 8.10..=17.74;
 
 /// Somfy RTS shades through an ESPSomfy-RTS bridge on the MQTT broker.
 #[derive(Debug, Clone, Deserialize)]
@@ -376,6 +413,25 @@ impl Config {
             }
         }
 
+        if self.weather.enabled {
+            let (Some(latitude), Some(longitude)) = (self.weather.latitude, self.weather.longitude)
+            else {
+                return invalid(
+                    "weather.enabled requires weather.latitude and weather.longitude".into(),
+                );
+            };
+            if !WEATHER_LATITUDES.contains(&latitude) || !WEATHER_LONGITUDES.contains(&longitude) {
+                return invalid(format!(
+                    "weather: {latitude}, {longitude} is outside the area the rain forecast \
+                     covers (Austria and its surroundings, latitude 45.51 to 49.47, \
+                     longitude 8.10 to 17.74)"
+                ));
+            }
+            if self.weather.name.trim().is_empty() {
+                return invalid("weather.name must not be empty".into());
+            }
+        }
+
         if let Some(device) = self.shelly.devices.iter().find(|d| {
             d.host.trim().is_empty() || d.host.contains(['/', ' ']) || d.host.contains("://")
         }) {
@@ -554,6 +610,32 @@ mod tests {
             ))
             .contains("must not be inside")
         );
+    }
+
+    #[test]
+    fn weather_needs_a_place_inside_the_forecast_area() {
+        let config = Config::parse("", |_| None).unwrap();
+        assert!(!config.weather.enabled);
+        assert_eq!(config.weather.name, "Wetter");
+        assert!(invalid_message("[weather]\nenabled = true").contains("latitude"));
+        assert!(
+            invalid_message("[weather]\nenabled = true\nlatitude = 52.5\nlongitude = 13.4")
+                .contains("outside the area")
+        );
+        // Swapped by mistake.
+        assert!(
+            invalid_message("[weather]\nenabled = true\nlatitude = 16.37\nlongitude = 48.21")
+                .contains("outside the area")
+        );
+        let config = Config::parse(
+            "[weather]\nenabled = true\nlatitude = 48.21\nlongitude = 16.37\nname = \"Garten\"",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(config.weather.latitude, Some(48.21));
+        assert_eq!(config.weather.name, "Garten");
+        // Off: a place outside the area is not looked at.
+        assert!(Config::parse("[weather]\nlatitude = 1.0\nlongitude = 1.0", |_| None).is_ok());
     }
 
     #[test]

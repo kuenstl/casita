@@ -266,6 +266,51 @@ the root topic, the number is the bridge's shade id) with `open`, `close`,
 - The hub sends commands once (QoS 0, not retained), as the bridge asks. A
   command sent in the moment the bridge is restarting is lost.
 
+## Rain
+
+The hub can ask [GeoSphere Austria](https://data.hub.geosphere.at) for its
+nowcast: rain in 15-minute steps for the next three hours on a 1 km grid,
+recomputed every 15 minutes. It covers Austria and a margin around it. No
+account or key is needed (licence: CC BY 4.0).
+
+```toml
+[weather]
+enabled = true
+latitude = 48.21     # two decimals are enough for a 1 km grid
+longitude = 16.37
+# name = "Wetter"    # what the dashboard calls it
+```
+
+Two sensors appear:
+
+| Entity | Meaning |
+| --- | --- |
+| `weather.geosphere.rain` | Rain in the current quarter hour, as mm/h |
+| `weather.geosphere.rain_next_hour` | Rain expected within the next hour, in mm |
+
+To bring an awning in when rain is coming and keep it from going back and
+forth in a drizzle:
+
+```toml
+[[automation]]
+name = "Markise bei Regen einfahren"
+trigger = { entity = "weather.geosphere.rain_next_hour", above = 0.2, hysteresis = 0.2 }
+action = [{ entity = "somfy.somfy.shade_2", do = "open" }]
+```
+
+For a Somfy awning `open` is the remote's Up button, which retracts it; try
+the tile's buttons once to be sure which way yours runs.
+
+- **It is a forecast for a square kilometre, not a rain sensor on the
+  terrace.** A shower can arrive before the forecast says so, or miss the
+  house. For an awning, wind is the bigger risk and is not covered here.
+- **The place is sent to GeoSphere** with every request (every 5 minutes),
+  along with the Pi's public address like any web request.
+- **It needs the internet.** Without an answer for 30 minutes both sensors
+  become unavailable, and an unavailable sensor triggers nothing: the awning
+  stays where it is. The device-offline alert reports it as `weather.geosphere`.
+- The hub must be allowed to reach `dataset.api.hub.geosphere.at` on port 443.
+
 ## API
 
 Default address `0.0.0.0:8080`.

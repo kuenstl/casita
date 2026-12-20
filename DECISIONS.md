@@ -301,3 +301,15 @@ Short notes on design choices, newest last.
     on a red tile and is named in a banner at the top of the home view.
     That is a display: the detector's own siren is what wakes people, and
     a push notification depends on the Pi, the network and the phone.
+90. **Rain comes from GeoSphere Austria's nowcast, as two plain sensors.**
+    User's choice over Open-Meteo. It is a forecast for a square kilometre
+    in 15-minute steps, so the hub offers "now" (as mm/h) and "the next
+    hour" (mm) and leaves the limits to the automation. Wind was left out
+    on request.
+91. **A weather answer older than 30 minutes makes the sensors
+    unavailable.** An awning must not stay out because the internet is
+    down and the last answer said "dry"; unavailable triggers nothing and
+    shows up in the device-offline alert instead.
+92. **`reqwest` is shared, not added.** The weather adapter uses the HTTP
+    client that Web Push already brought in; times in the answer are read
+    by a few lines of our own code instead of a date library.
