@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{self, AUTHORIZATION};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -83,6 +83,7 @@ pub fn router(state: AppState) -> Router {
         .route("/automations", get(list_automations))
         .route("/rooms", get(list_rooms))
         .route("/notifications", get(list_notifications))
+        .route("/pictures/{id}", get(get_picture))
         .route("/push/key", get(push_key))
         .route(
             "/push/subscriptions",
@@ -313,6 +314,33 @@ async fn list_notifications(
             ApiError::Internal
         })?;
     Ok(Json(json!({ "notifications": notifications })))
+}
+
+/// A picture that came with a notification. Its random id is what guards
+/// it: a browser showing a push notification cannot send the API token.
+async fn get_picture(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    let id = id.strip_suffix(".jpg").unwrap_or(&id);
+    let well_formed = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if !well_formed {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match app.history.picture(id).await {
+        Ok(Some(jpeg)) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                // The picture behind an id never changes.
+                (header::CACHE_CONTROL, "private, max-age=604800, immutable"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            jpeg,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            warn!("picture query failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 async fn push_key(State(app): State<AppState>) -> Json<Value> {

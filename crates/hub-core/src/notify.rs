@@ -5,6 +5,8 @@
 //! browsers. Raising one never touches a device, so it works while the hub
 //! is read-only.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -21,6 +23,22 @@ pub struct Notification {
     pub source: String,
     pub title: String,
     pub body: String,
+    /// Id of the picture that goes with it, served at `/pictures/<id>`.
+    /// Given when the notification is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    /// The picture itself (a JPEG) on its way to being stored.
+    #[serde(skip)]
+    pub picture_data: Option<Arc<[u8]>>,
+}
+
+/// Larger pictures are dropped rather than stored: a camera snapshot is a
+/// few hundred kilobytes.
+pub const MAX_PICTURE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether `data` starts like a JPEG file and is of a storable size.
+pub fn is_storable_jpeg(data: &[u8]) -> bool {
+    data.len() <= MAX_PICTURE_BYTES && data.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -49,11 +67,36 @@ impl Default for Notifier {
 
 impl Notifier {
     pub fn send(&self, source: &str, title: &str, body: &str) -> Notification {
+        self.raise(source, title, body, None)
+    }
+
+    /// Like [`Notifier::send`], with a JPEG picture. A picture that is
+    /// not a JPEG or is too large is left out; the text still goes.
+    pub fn send_with_picture(
+        &self,
+        source: &str,
+        title: &str,
+        body: &str,
+        jpeg: Vec<u8>,
+    ) -> Notification {
+        let picture = is_storable_jpeg(&jpeg).then(|| Arc::from(jpeg));
+        self.raise(source, title, body, picture)
+    }
+
+    fn raise(
+        &self,
+        source: &str,
+        title: &str,
+        body: &str,
+        picture_data: Option<Arc<[u8]>>,
+    ) -> Notification {
         let notification = Notification {
             at: Timestamp::now(),
             source: source.to_owned(),
             title: clip(title, MAX_TITLE_CHARS),
             body: clip(body, MAX_BODY_CHARS),
+            picture: None,
+            picture_data,
         };
         // Nobody listening is fine (tests, shutdown).
         let _ = self.tx.send(notification.clone());

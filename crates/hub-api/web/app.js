@@ -993,6 +993,14 @@ async function loadNotifications() {
       {},
       h("strong", { text: note.title }),
       h("span", { text: note.body }),
+      note.picture
+        ? h("img", {
+            src: `/pictures/${note.picture}`,
+            alt: `Bild zu: ${note.title}, ${note.body}`,
+            loading: "lazy",
+            decoding: "async",
+          })
+        : null,
       h("time", { datetime: new Date(note.at).toISOString(), text: ago(note.at) }),
     ),
   );

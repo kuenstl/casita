@@ -165,14 +165,16 @@ impl Push {
                 return;
             }
         };
-        let payload: Arc<[u8]> = json!({
+        let mut payload = json!({
             "title": notification.title,
             "body": notification.body,
             "at": notification.at,
-        })
-        .to_string()
-        .into_bytes()
-        .into();
+        });
+        if let Some(id) = &notification.picture {
+            // Where the browser can fetch the picture.
+            payload["image"] = json!(format!("/pictures/{id}"));
+        }
+        let payload: Arc<[u8]> = payload.to_string().into_bytes().into();
         let mut sends = JoinSet::new();
         for subscription in subscriptions {
             let (push, payload) = (self.clone(), Arc::clone(&payload));
@@ -214,11 +216,28 @@ pub fn spawn(
     push: Option<Push>,
     shutdown: Shutdown,
 ) -> JoinHandle<()> {
-    async fn store(history: &History, notification: &Notification) {
+    /// Stores the notification and its picture; returns it as stored,
+    /// with the picture's id in place of the picture.
+    async fn store(history: &History, mut notification: Notification) -> Notification {
         info!(source = %notification.source, title = %notification.title, "notification: {}", notification.body);
-        if let Err(err) = history.write_notification(notification).await {
+        if let Some(jpeg) = notification.picture_data.take() {
+            // The id is the only thing that guards the picture's address.
+            let mut random = [0u8; 16];
+            match getrandom::fill(&mut random) {
+                Ok(()) => {
+                    let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+                    match history.write_picture(&id, notification.at, &jpeg).await {
+                        Ok(()) => notification.picture = Some(id),
+                        Err(err) => error!("picture not stored: {err}"),
+                    }
+                }
+                Err(err) => error!("picture not stored: no random numbers ({err})"),
+            }
+        }
+        if let Err(err) = history.write_notification(&notification).await {
             error!("notification not stored: {err}");
         }
+        notification
     }
     tokio::spawn(async move {
         let mut deliveries = JoinSet::new();
@@ -227,13 +246,13 @@ pub fn spawn(
                 biased;
                 _ = shutdown.requested() => {
                     while let Ok(notification) = notifications.try_recv() {
-                        store(&history, &notification).await;
+                        store(&history, notification).await;
                     }
                     return;
                 }
                 received = notifications.recv() => match received {
                     Ok(notification) => {
-                        store(&history, &notification).await;
+                        let notification = store(&history, notification).await;
                         if let Some(push) = push.clone() {
                             let history = history.clone();
                             deliveries.spawn(async move {

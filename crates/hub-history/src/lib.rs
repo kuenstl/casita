@@ -62,6 +62,12 @@ const SCHEMA: &[&str] = &[
         title  TEXT    NOT NULL,
         body   TEXT    NOT NULL
     )",
+    // Pictures that came with a notification (camera snapshots).
+    "CREATE TABLE IF NOT EXISTS pictures (
+        id   TEXT PRIMARY KEY,
+        ts   INTEGER NOT NULL,
+        jpeg BLOB    NOT NULL
+    ) WITHOUT ROWID",
     // Browsers that asked for Web Push.
     "CREATE TABLE IF NOT EXISTS push_subscriptions (
         endpoint TEXT PRIMARY KEY,
@@ -70,6 +76,9 @@ const SCHEMA: &[&str] = &[
         created  INTEGER NOT NULL
     ) WITHOUT ROWID",
 ];
+
+/// How many pictures are kept; the oldest go first.
+pub const MAX_PICTURES: u32 = 50;
 
 /// More browsers than any household has; a bound on what a stolen token
 /// could make the hub store and send.
@@ -125,6 +134,19 @@ impl History {
             .await?;
         for statement in SCHEMA {
             sqlx::query(*statement).execute(&pool).await?;
+        }
+        // Databases from before notifications could carry a picture.
+        let columns = sqlx::query("SELECT name FROM pragma_table_info('notifications')")
+            .fetch_all(&pool)
+            .await?;
+        let has_picture = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "picture")
+        });
+        if !has_picture {
+            sqlx::query("ALTER TABLE notifications ADD COLUMN picture TEXT")
+                .execute(&pool)
+                .await?;
         }
         Ok(Self { pool })
     }
@@ -199,6 +221,7 @@ impl History {
         for statement in [
             "DELETE FROM history WHERE ts < ?",
             "DELETE FROM commands WHERE ts < ?",
+            "DELETE FROM pictures WHERE ts < ?",
             "DELETE FROM notifications WHERE ts < ?",
         ] {
             let done = sqlx::query(statement)
@@ -261,14 +284,52 @@ impl History {
         &self,
         notification: &Notification,
     ) -> Result<(), HistoryError> {
-        sqlx::query("INSERT INTO notifications (ts, source, title, body) VALUES (?, ?, ?, ?)")
-            .bind(notification.at.millis())
-            .bind(&notification.source)
-            .bind(&notification.title)
-            .bind(&notification.body)
+        sqlx::query(
+            "INSERT INTO notifications (ts, source, title, body, picture) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(notification.at.millis())
+        .bind(&notification.source)
+        .bind(&notification.title)
+        .bind(&notification.body)
+        .bind(&notification.picture)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Stores a picture under `id` and drops the oldest beyond
+    /// [`MAX_PICTURES`].
+    pub async fn write_picture(
+        &self,
+        id: &str,
+        at: Timestamp,
+        jpeg: &[u8],
+    ) -> Result<(), HistoryError> {
+        sqlx::query("INSERT OR REPLACE INTO pictures (id, ts, jpeg) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(at.millis())
+            .bind(jpeg)
             .execute(&self.pool)
             .await?;
+        sqlx::query(
+            "DELETE FROM pictures WHERE id NOT IN
+                (SELECT id FROM pictures ORDER BY ts DESC, id LIMIT ?)",
+        )
+        .bind(i64::from(MAX_PICTURES))
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    pub async fn picture(&self, id: &str) -> Result<Option<Vec<u8>>, HistoryError> {
+        let row = sqlx::query("SELECT jpeg FROM pictures WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(row) => Some(row.try_get("jpeg")?),
+            None => None,
+        })
     }
 
     /// The most recent notifications, newest first.
@@ -278,7 +339,10 @@ impl History {
     ) -> Result<Vec<Notification>, HistoryError> {
         let limit = limit.unwrap_or(50).clamp(1, MAX_LIMIT);
         let rows = sqlx::query(
-            "SELECT ts, source, title, body FROM notifications ORDER BY seq DESC LIMIT ?",
+            // A picture that has been dropped since is not offered.
+            "SELECT ts, source, title, body,
+                    (SELECT id FROM pictures WHERE id = notifications.picture) AS picture
+             FROM notifications ORDER BY seq DESC LIMIT ?",
         )
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
@@ -290,6 +354,8 @@ impl History {
                     source: row.try_get("source")?,
                     title: row.try_get("title")?,
                     body: row.try_get("body")?,
+                    picture: row.try_get("picture")?,
+                    picture_data: None,
                 })
             })
             .collect()
@@ -864,6 +930,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pictures_are_kept_up_to_a_limit_and_listed_while_they_exist() {
+        let db = TempDb::new();
+        let history = History::open(&db.0).await.unwrap();
+        let note = |ts: i64, picture: Option<&str>| Notification {
+            at: Timestamp(ts),
+            source: "camera".into(),
+            title: "Person erkannt".into(),
+            body: "Einfahrt".into(),
+            picture: picture.map(str::to_owned),
+            picture_data: None,
+        };
+        for n in 0..=MAX_PICTURES {
+            let id = format!("{n:032x}");
+            history
+                .write_picture(&id, Timestamp(i64::from(n)), &[0xFF, 0xD8, n as u8])
+                .await
+                .unwrap();
+            history
+                .write_notification(&note(i64::from(n), Some(&id)))
+                .await
+                .unwrap();
+        }
+        history.write_notification(&note(999, None)).await.unwrap();
+
+        let newest = format!("{:032x}", MAX_PICTURES);
+        assert_eq!(
+            history.picture(&newest).await.unwrap(),
+            Some(vec![0xFF, 0xD8, MAX_PICTURES as u8])
+        );
+        // The oldest picture made room; its notification stays, without it.
+        let oldest = format!("{:032x}", 0);
+        assert_eq!(history.picture(&oldest).await.unwrap(), None);
+        let listed = history.notifications(Some(MAX_PICTURES + 2)).await.unwrap();
+        assert_eq!(listed[0].picture, None);
+        assert_eq!(listed[1].picture.as_deref(), Some(newest.as_str()));
+        assert_eq!(listed.last().unwrap().picture, None);
+        assert_eq!(history.picture("nope").await.unwrap(), None);
+
+        // Old pictures go with the retention purge.
+        history
+            .purge_before(Timestamp(i64::from(MAX_PICTURES)))
+            .await
+            .unwrap();
+        assert!(
+            history
+                .picture(&format!("{:032x}", 5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(history.picture(&newest).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_older_database_gains_the_picture_column() {
+        let db = TempDb::new();
+        {
+            // The table as it was before pictures.
+            let options = SqliteConnectOptions::from_str("sqlite:")
+                .unwrap()
+                .filename(&db.0)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            for statement in [
+                "CREATE TABLE notifications (
+                    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts     INTEGER NOT NULL,
+                    source TEXT    NOT NULL,
+                    title  TEXT    NOT NULL,
+                    body   TEXT    NOT NULL
+                )",
+                "INSERT INTO notifications (ts, source, title, body) VALUES (1, 'a', 'b', 'c')",
+            ] {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        }
+        let history = History::open(&db.0).await.unwrap();
+        let listed = history.notifications(None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].picture, None);
+        // And opening again does not try to add it twice.
+        history.close().await;
+        History::open(&db.0).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn notifications_and_subscriptions_are_kept() {
         let db = TempDb::new();
         let history = History::open(&db.0).await.unwrap();
@@ -874,6 +1031,8 @@ mod tests {
                     source: "test".into(),
                     title: "casita".into(),
                     body: body.into(),
+                    picture: None,
+                    picture_data: None,
                 })
                 .await
                 .unwrap();
