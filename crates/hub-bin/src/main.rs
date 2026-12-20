@@ -18,6 +18,7 @@ use hub_core::store::StateStore;
 use hub_history::History;
 use hub_mqtt::MqttClient;
 use hub_notify::{Push, VapidKey};
+use hub_radio::{RadioAdapter, RadioOptions};
 use hub_shelly::{ShellyAdapter, ShellyOptions};
 use hub_somfy::SomfyAdapter;
 use hub_weather::WeatherAdapter;
@@ -303,6 +304,39 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             "somfy"
         });
         info!(root_topic = %config.somfy.root_topic, "somfy adapter started");
+    }
+
+    if !config.radios.is_empty() {
+        let options = RadioOptions {
+            radios: config
+                .radios
+                .iter()
+                .map(|radio| {
+                    (
+                        radio.device_id().to_owned(),
+                        radio.name.clone(),
+                        radio.host.clone(),
+                    )
+                })
+                .collect(),
+            pin: config
+                .radio_pin
+                .as_ref()
+                .map_or("1234", |pin| pin.expose())
+                .to_owned(),
+            ..RadioOptions::default()
+        };
+        let mut adapter =
+            RadioAdapter::new(store.clone(), options).context("cannot start the radio adapter")?;
+        if !gate.is_read_only() {
+            adapter = adapter.with_commands(&commands);
+        }
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            adapter.run(shutdown).await;
+            "radio"
+        });
+        info!(radios = config.radios.len(), "radio adapter started");
     }
 
     if config.weather.enabled {

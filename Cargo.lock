@@ -885,6 +885,7 @@ dependencies = [
  "hub-history",
  "hub-mqtt",
  "hub-notify",
+ "hub-radio",
  "hub-shelly",
  "hub-somfy",
  "hub-weather",
@@ -946,6 +947,17 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hub-radio"
+version = "0.1.0"
+dependencies = [
+ "hub-core",
+ "reqwest",
  "thiserror",
  "tokio",
  "tracing",

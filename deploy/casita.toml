@@ -25,6 +25,13 @@ enabled = false
 # latitude = 48.21
 # longitude = 16.37
 
+# Internet radios that the UNDOK app controls (Frontier Silicon chipset, e.g.
+# Hama DIR3110M). The PIN comes from CASITA_RADIO_PIN (default 1234).
+# [[radio]]
+# name = "Küchenradio"
+# id = "kueche"
+# host = "192.168.1.60"
+
 [shelly]
 enabled = true
 mdns = true

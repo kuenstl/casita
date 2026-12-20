@@ -14,6 +14,9 @@ runs automations from the config file and sends notifications by Web Push.
 Somfy RTS shades behind an ESPSomfy-RTS bridge are mirrored and moved the
 same way; that part is built against the bridge's firmware source and a
 pretend bridge only.
+It can also read a rain forecast for one place (GeoSphere Austria) and
+switch internet radios that the UNDOK app controls; the radio part has met
+a pretend radio only.
 With `read_only = true` (the default) it sends nothing to any device.
 See [PLAN.md](PLAN.md) for the plan and [DECISIONS.md](DECISIONS.md) for why
 things are the way they are.
@@ -40,6 +43,7 @@ Secrets are read from the environment, never from the file:
 | --- | --- |
 | `CASITA_MQTT_PASSWORD` | Password for `mqtt.username` |
 | `CASITA_SHELLY_PASSWORD` | Password of the Shelly devices (user is always `admin`) |
+| `CASITA_RADIO_PIN` | PIN of the internet radios, if it is not the factory 1234 |
 | `CASITA_API_TOKEN` | Bearer token for commands and for managing notifications; required when `read_only = false`, at least 16 characters |
 | `CASITA_VAPID_PRIVATE_KEY` | Turns on push notifications. Create it once with `casita --generate-vapid-key` and keep it; see [Notifications](#notifications) |
 
@@ -266,6 +270,55 @@ the root topic, the number is the bridge's shade id) with `open`, `close`,
 - The hub sends commands once (QoS 0, not retained), as the bridge asks. A
   command sent in the moment the bridge is restarting is lost.
 
+## Internet radio
+
+Radios with a Frontier Silicon chipset, the ones the UNDOK app controls
+(for example Hama's DIR3110M), can be switched from the hub over the home
+network.
+
+```toml
+[[radio]]
+name = "Küchenradio"
+id = "kueche"            # optional; the entity becomes radio.kueche.power
+host = "192.168.1.60"    # give the radio a fixed address in your router
+```
+
+The PIN is the one under the radio's network settings ("NetRemote PIN");
+if it is not the factory 1234, set `CASITA_RADIO_PIN`.
+
+Each radio becomes a switch with an on/off tile, here `radio.kueche.power`.
+Without `id` the id is made from the name (lower case, anything but a-z and
+0-9 becomes `_`). Automations can also use `play`:
+
+```toml
+[[automation]]
+name = "Rauchalarm"
+trigger = { entity = "z2m.0x0015bc00aabbccdd.smoke", to = "on" }
+action = [
+  { notify = "Rauch erkannt!", title = "Rauchalarm" },
+  { entity = "radio.kueche.power", do = "play", preset = 1, volume = 100 },
+]
+```
+
+- `play` switches the radio on. `volume` is in percent of the radio's own
+  scale and also takes it off mute. `preset` is the number of a saved
+  station as on the radio's buttons, starting at 1. Both are optional;
+  without them the radio comes on as it was last.
+- **`preset` picks from the source the radio was last on.** If it was left
+  on DAB, preset 1 is the first DAB station, not the first internet
+  station. The hub does not change the source.
+- The command counts as done once the radio is on and has taken the
+  volume. The station is selected right after; if the radio refuses, that
+  is a warning in the log, not in the command log.
+- **The radio must stay on the network in standby**: switch on "Keep
+  network connected" in its network settings, or it cannot be woken.
+- The tile shows on/off only. Station, volume and source stay on the radio.
+- The interface has no official description; this is built from the
+  community's notes and checked against a pretend radio. The PIN travels
+  unencrypted on the home network, as it does with the app.
+- This is a loud extra for a smoke alarm, not the alarm: it needs the Pi,
+  the Wi-Fi, the radio and, for an internet station, the internet.
+
 ## Rain
 
 The hub can ask [GeoSphere Austria](https://data.hub.geosphere.at) for its
@@ -376,6 +429,7 @@ An entity that can be controlled lists what it accepts in `commands`:
 | Shelly cover | `open`, `close`, `stop`, and `set_position` once calibrated |
 | Zigbee switch or light | `turn_on`, `turn_off`, `toggle` |
 | Zigbee cover | `open`, `close`, `stop`, `set_position`, as far as the device allows |
+| Internet radio | `turn_on`, `turn_off`, `toggle`, `play` with optional `preset` and `volume` |
 
 ```sh
 curl -X POST http://pi:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/command \
@@ -383,6 +437,7 @@ curl -X POST http://pi:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/co
   -H "Content-Type: application/json" \
   -d '{"action": "turn_on"}'
 # a cover: -d '{"action": "set_position", "position": 40}'   (0 closed, 100 open)
+# a radio: -d '{"action": "play", "preset": 1, "volume": 60}'
 ```
 
 | Status | `code` | Meaning |
@@ -462,7 +517,7 @@ action = [
 `{ after, before, days }`, which may span midnight.
 
 **Action**: `entity`, `do` (a command from the table above), `position` for
-`set_position`, optional `delay` before this step. Steps run in order; a
+`set_position`, `preset` and `volume` for `play`, optional `delay` before this step. Steps run in order; a
 failed step is logged and the rest still run. Pending delays do not survive
 a restart.
 

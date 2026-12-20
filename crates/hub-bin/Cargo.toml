@@ -17,6 +17,7 @@ hub-history.workspace = true
 hub-mqtt.workspace = true
 hub-notify.workspace = true
 hub-shelly.workspace = true
+hub-radio.workspace = true
 hub-somfy.workspace = true
 hub-weather.workspace = true
 hub-z2m.workspace = true

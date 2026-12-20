@@ -704,13 +704,20 @@ development machine; not yet run on the Pi.
 
 ## Radio
 
-Status: **planned.**
+Status: **implemented**, checked against a pretend radio only; not yet
+tried on the DIR3110M.
 
 - The DIR3110M is controlled by the UNDOK app, that is the Frontier
   Silicon "FSAPI": plain HTTP on the radio, a PIN (default 1234), small XML
-  answers. Unofficial documentation only.
-- New crate `hub-radio`, adapter `radio`: one switch per radio (power) for
-  the dashboard, polled; a new command `play` with `preset` and `volume`
-  for automations.
-- Every write goes through the command gate, so `read_only` holds.
-- Checked against a pretend radio only, until tried on the real one.
+  answers. Unofficial documentation only
+  (<https://github.com/flammy/fsapi/blob/master/FSAPI.md>, read 2026-12-20).
+- New crate `hub-radio`, adapter `radio`, no new dependency: one switch per
+  radio (power), asked every 10 seconds; a new command `play` with
+  optional `preset` and `volume` for automations and the API.
+- Every write takes the command gate's token, so `read_only` holds; a
+  read-only hub only asks the radio whether it is on.
+- Left out: choosing the source (internet radio, DAB, ...), showing the
+  station, a volume control in the dashboard.
+- To check on the real radio: that it answers in standby, that `play`
+  from standby gets the volume and the station through while it wakes up,
+  and how many volume steps it reports.

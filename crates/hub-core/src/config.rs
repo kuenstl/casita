@@ -11,6 +11,7 @@ use crate::rooms::{DashboardConfig, RoomConfig, Rooms};
 pub const ENV_MQTT_PASSWORD: &str = "CASITA_MQTT_PASSWORD";
 pub const ENV_SHELLY_PASSWORD: &str = "CASITA_SHELLY_PASSWORD";
 pub const ENV_API_TOKEN: &str = "CASITA_API_TOKEN";
+pub const ENV_RADIO_PIN: &str = "CASITA_RADIO_PIN";
 pub const ENV_VAPID_PRIVATE_KEY: &str = "CASITA_VAPID_PRIVATE_KEY";
 /// Shorter tokens are refused; they would be guessable.
 pub const MIN_API_TOKEN_LEN: usize = 16;
@@ -66,6 +67,13 @@ pub struct Config {
     pub shelly: ShellyConfig,
     #[serde(default)]
     pub weather: WeatherConfig,
+    /// `[[radio]]` tables: internet radios the UNDOK app can control.
+    #[serde(default, rename = "radio")]
+    pub radios: Vec<RadioConfig>,
+    /// Filled from `CASITA_RADIO_PIN`, never from the file. Radios leave
+    /// the factory with 1234, which is used when this is not set.
+    #[serde(skip)]
+    pub radio_pin: Option<Secret>,
     #[serde(default)]
     pub history: HistoryConfig,
     #[serde(default)]
@@ -144,6 +152,26 @@ pub struct MqttConfig {
     pub client_id: String,
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u16,
+}
+
+/// An internet radio with a Frontier Silicon chipset (UNDOK app).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadioConfig {
+    /// What the dashboard calls it.
+    pub name: String,
+    /// The middle part of the entity id `radio.<id>.power`. Defaults to
+    /// the name in lower case with everything but a-z and 0-9 as `_`.
+    pub id: Option<String>,
+    /// Address on the home network, e.g. `192.168.1.60`.
+    pub host: String,
+}
+
+impl RadioConfig {
+    /// What the entity id is built from.
+    pub fn device_id(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Rain from GeoSphere Austria's nowcast for one place.
@@ -348,6 +376,7 @@ impl Config {
         }
         config.shelly.password = secret(ENV_SHELLY_PASSWORD);
         config.api.token = secret(ENV_API_TOKEN);
+        config.radio_pin = secret(ENV_RADIO_PIN);
         config.notifications.vapid_private_key = secret(ENV_VAPID_PRIVATE_KEY);
         config.validate()?;
         Ok(config)
@@ -411,6 +440,41 @@ impl Config {
                     "somfy.root_topic {topic:?} must not be inside z2m.base_topic {z2m:?}"
                 ));
             }
+        }
+
+        let mut radio_ids = std::collections::HashSet::new();
+        for radio in &self.radios {
+            if radio.name.trim().is_empty() {
+                return invalid("radio.name must not be empty".into());
+            }
+            let host = &radio.host;
+            if host.trim().is_empty() || host.contains(['/', ' ', '?', '#']) || host.contains("://")
+            {
+                return invalid(format!(
+                    "radio.host {host:?} must be a bare host or host:port"
+                ));
+            }
+            if let Some(id) = &radio.id
+                && (id.is_empty()
+                    || !id
+                        .bytes()
+                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')))
+            {
+                return invalid(format!(
+                    "radio.id {id:?} may only contain a-z, 0-9, '_' and '-'"
+                ));
+            }
+            let id = crate::entity::EntityId::new("radio", radio.device_id(), "power");
+            if !radio_ids.insert(id.clone()) {
+                return invalid(format!(
+                    "two radios would both be {id}; give them different names"
+                ));
+            }
+        }
+        if let Some(pin) = &self.radio_pin
+            && !pin.expose().bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return invalid(format!("{ENV_RADIO_PIN} must be digits or letters only"));
         }
 
         if self.weather.enabled {
@@ -636,6 +700,45 @@ mod tests {
         assert_eq!(config.weather.name, "Garten");
         // Off: a place outside the area is not looked at.
         assert!(Config::parse("[weather]\nlatitude = 1.0\nlongitude = 1.0", |_| None).is_ok());
+    }
+
+    #[test]
+    fn radios_need_a_name_a_host_and_distinct_ids() {
+        let config = Config::parse(
+            "[[radio]]\nname = \"Küche\"\nhost = \"192.168.1.60\"",
+            |name| (name == ENV_RADIO_PIN).then(|| "4711".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(config.radios.len(), 1);
+        assert_eq!(config.radios[0].device_id(), "Küche");
+        let named = Config::parse(
+            "[[radio]]\nname = \"Küche\"\nid = \"kueche\"\nhost = \"h\"",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(named.radios[0].device_id(), "kueche");
+        assert!(
+            invalid_message("[[radio]]\nname = \"a\"\nid = \"Küche\"\nhost = \"h\"")
+                .contains("radio.id")
+        );
+        assert_eq!(config.radio_pin.as_ref().map(Secret::expose), Some("4711"));
+        assert!(Config::parse("", |_| None).unwrap().radio_pin.is_none());
+
+        assert!(invalid_message("[[radio]]\nname = \" \"\nhost = \"h\"").contains("radio.name"));
+        assert!(
+            invalid_message("[[radio]]\nname = \"a\"\nhost = \"http://h/\"").contains("radio.host")
+        );
+        assert!(
+            invalid_message(
+                "[[radio]]\nname = \"Kitchen radio\"\nhost = \"a\"\n[[radio]]\nname = \"KITCHEN RADIO\"\nhost = \"b\""
+            )
+            .contains("radio.kitchen")
+        );
+        let err = Config::parse("[[radio]]\nname = \"a\"\nhost = \"h\"", |_| {
+            Some("12&value=1".into())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains(ENV_RADIO_PIN));
     }
 
     #[test]

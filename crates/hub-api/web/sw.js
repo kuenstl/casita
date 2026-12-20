@@ -1,6 +1,6 @@
 // casita service worker: keeps the dashboard shell available when the hub
 // cannot be reached, and shows push notifications. It never caches data.
-const CACHE = "casita-shell-v8";
+const CACHE = "casita-shell-v9";
 const SHELL = ["/", "/app.js", "/style.css", "/icon.svg", "/icon-192.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {

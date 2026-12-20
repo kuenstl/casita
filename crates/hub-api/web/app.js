@@ -120,6 +120,7 @@ const ACTION_WORDS = {
   close: "Schließen",
   stop: "Stopp",
   set_position: "Position setzen",
+  play: "Radio einschalten",
 };
 
 /** What an entity's state reads as: { value, unit } */
@@ -293,6 +294,7 @@ const ICONS = {
   signal: "M5 20v-3M10 20v-7M15 20V9M20 20V4",
   sun: "M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4",
   walk: "M11 5a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0M12 9l-3 3v3M12 9v5l3 3v4M12 14l-2 3-2 3M12 10l3 2h2",
+  radio: "M4 9h16v11H4zM7 9l9-5M6.5 14.5a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M15 13h2M15 16h2",
   rain: "M7 15a4 4 0 0 1-.5-8 5.5 5.5 0 0 1 10.6 1.2A3.5 3.5 0 0 1 17 15zM8.5 18l-1 2.5M12.5 18l-1 2.5M16.5 18l-1 2.5",
   flame: "M12 3c1 3.2 5 5.6 5 10.2a5 5 0 0 1-10 0c0-2 .9-3.6 2-4.7.3 1.6 1 2.4 2 2.6-.5-3 .2-5.7 1-8.1z",
   dot: "M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M10.5 12a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0",
@@ -322,6 +324,7 @@ const SENSOR_ICONS = {
 };
 
 function iconFor(entity) {
+  if (entity.class === "radio") return "radio";
   if (entity.kind === "switch") return "plug";
   if (entity.kind === "light") return "bulb";
   if (entity.kind === "cover") return "blind";
@@ -860,9 +863,12 @@ async function loadAutomations() {
   );
 
   const rows = commands.commands.map((record) => {
-    const action = record.action === "set_position"
-      ? `Position ${record.position} %`
-      : ACTION_WORDS[record.action] || record.action;
+    let action = ACTION_WORDS[record.action] || record.action;
+    if (record.action === "set_position") action = `Position ${record.position} %`;
+    if (record.action === "play") {
+      if (record.preset != null) action += `, Sender ${record.preset}`;
+      if (record.volume != null) action += `, Lautstärke ${record.volume} %`;
+    }
     const source = record.source.startsWith("automation:") ? record.source.slice(11) : "Dashboard oder API";
     return h(
       "tr",
