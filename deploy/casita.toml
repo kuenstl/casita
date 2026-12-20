@@ -32,6 +32,15 @@ enabled = false
 # id = "kueche"
 # host = "192.168.1.60"
 
+# Dahua cameras: a notification with a picture when the camera sees a
+# person. The password comes from CASITA_CAMERA_PASSWORD.
+# [[camera]]
+# name = "Haustür"
+# id = "door"
+# host = "192.168.1.70"
+# user = "admin"
+# notify = true
+
 [shelly]
 enabled = true
 mdns = true

@@ -250,6 +250,7 @@ const WORDS = {
   linkquality: "Signalqualität",
   motion: "Bewegung",
   occupancy: "Anwesenheit",
+  person: "Person",
   power: "Leistung",
   pressure: "Luftdruck",
   rain: "Regen",
@@ -314,6 +315,7 @@ const SENSOR_ICONS = {
   linkquality: "signal",
   illuminance: "sun",
   occupancy: "walk",
+  person: "walk",
   motion: "walk",
   smoke: "flame",
   rain: "rain",
@@ -993,6 +995,14 @@ async function loadNotifications() {
       {},
       h("strong", { text: note.title }),
       h("span", { text: note.body }),
+      note.picture
+        ? h("img", {
+            src: `/pictures/${note.picture}`,
+            alt: `Bild zu: ${note.title}, ${note.body}`,
+            loading: "lazy",
+            decoding: "async",
+          })
+        : null,
       h("time", { datetime: new Date(note.at).toISOString(), text: ago(note.at) }),
     ),
   );

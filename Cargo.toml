@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 hub-api = { path = "crates/hub-api" }
 hub-automation = { path = "crates/hub-automation" }
+hub-camera = { path = "crates/hub-camera" }
 hub-core = { path = "crates/hub-core" }
 hub-history = { path = "crates/hub-history" }
 hub-mqtt = { path = "crates/hub-mqtt" }

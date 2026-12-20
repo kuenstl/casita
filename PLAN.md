@@ -721,3 +721,29 @@ tried on the DIR3110M.
 - To check on the real radio: that it answers in standby, that `play`
   from standby gets the volume and the station through while it wakes up,
   and how many volume steps it reports.
+
+## Camera
+
+Status: **implemented**, checked against a pretend camera only; not yet
+tried on the Dahua P5D-5F-PV, whose local interface is unconfirmed.
+
+- Goal: a notification with a picture when the camera sees a person,
+  instead of the DMSS app's.
+- Source: Dahua's HTTP interface as the Home Assistant Dahua integration
+  uses it (<https://github.com/rroller/dahua>, read 2026-12-20); Dahua's
+  own documentation was not reachable. Event stream
+  `/cgi-bin/eventManager.cgi?action=attach&codes=[All]&heartbeat=5`,
+  picture `/cgi-bin/snapshot.cgi?channel=N`, HTTP digest login.
+- New crate `hub-camera`, adapter `camera`, no new dependency. Two binary
+  sensors per camera (`person`, `motion`); a person raises "Person
+  erkannt" with a still picture, at most once a minute per camera.
+- Notifications can carry a JPEG: stored in SQLite (newest 50), served at
+  `/pictures/<id>`, shown in the dashboard list and, on Android, inside
+  the push notification.
+- Only `GET` requests go to the camera, so it runs in read-only mode.
+- Left out: live video, recordings, the camera's siren and light, other
+  event kinds (vehicles, animals, parcels), more than one password.
+- To check at home: that the camera has a local web page at all, which
+  event code it sends for a person (`--record`), which channel number the
+  right lens has, and that the picture shows in the notification on the
+  phone.

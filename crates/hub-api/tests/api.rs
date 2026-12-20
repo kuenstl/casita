@@ -745,6 +745,37 @@ async fn test_notification_is_raised_and_notifications_are_listed() {
 }
 
 #[tokio::test]
+async fn a_picture_is_served_to_whoever_knows_its_id() {
+    let app = app("pictures").await;
+    let id = "0123456789abcdef0123456789abcdef";
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+    app.state
+        .history
+        .write_picture(id, Timestamp(1), &jpeg)
+        .await
+        .unwrap();
+
+    for path in [format!("/pictures/{id}"), format!("/pictures/{id}.jpg")] {
+        let request = Request::builder().uri(&path).body(Body::empty()).unwrap();
+        let response = router(app.state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let body = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        assert_eq!(body.as_ref(), jpeg.as_slice());
+    }
+    for path in [
+        "/pictures/0123456789abcdef0123456789abcdee",
+        "/pictures/short",
+        "/pictures/0123456789abcdef0123456789abcdeg",
+    ] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = router(app.state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn dashboard_files_are_served_with_a_strict_policy() {
     let app = app("web").await;
     for (path, mime) in [

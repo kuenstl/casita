@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use hub_api::{AppState, PushInfo};
 use hub_automation::{Engine, OfflineAlerts, SystemClock, parse_rules};
+use hub_camera::{CameraAdapter, CameraOptions, CameraSpec};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{CommandGate, CommandRouter};
 use hub_core::config::{Config, ENV_VAPID_PRIVATE_KEY, LogLevel};
@@ -337,6 +338,38 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             "radio"
         });
         info!(radios = config.radios.len(), "radio adapter started");
+    }
+
+    if !config.cameras.is_empty() {
+        let options = CameraOptions {
+            cameras: config
+                .cameras
+                .iter()
+                .map(|camera| CameraSpec {
+                    id: camera.device_id().to_owned(),
+                    name: camera.name.clone(),
+                    host: camera.host.clone(),
+                    user: camera.user.clone(),
+                    notify: camera.notify,
+                })
+                .collect(),
+            password: config
+                .camera_password
+                .as_ref()
+                .map(|password| password.expose().to_owned())
+                .unwrap_or_default(),
+            ..CameraOptions::default()
+        };
+        // Cameras are only read from, so this runs in read-only mode too.
+        let adapter =
+            CameraAdapter::new(store.clone(), notifier.clone(), options, recorder.clone())
+                .context("cannot start the camera adapter")?;
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            adapter.run(shutdown).await;
+            "camera"
+        });
+        info!(cameras = config.cameras.len(), "camera adapter started");
     }
 
     if config.weather.enabled {

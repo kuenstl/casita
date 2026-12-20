@@ -881,6 +881,7 @@ dependencies = [
  "anyhow",
  "hub-api",
  "hub-automation",
+ "hub-camera",
  "hub-core",
  "hub-history",
  "hub-mqtt",
@@ -894,6 +895,20 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hub-camera"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "hub-core",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

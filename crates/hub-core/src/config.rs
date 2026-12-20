@@ -12,6 +12,7 @@ pub const ENV_MQTT_PASSWORD: &str = "CASITA_MQTT_PASSWORD";
 pub const ENV_SHELLY_PASSWORD: &str = "CASITA_SHELLY_PASSWORD";
 pub const ENV_API_TOKEN: &str = "CASITA_API_TOKEN";
 pub const ENV_RADIO_PIN: &str = "CASITA_RADIO_PIN";
+pub const ENV_CAMERA_PASSWORD: &str = "CASITA_CAMERA_PASSWORD";
 pub const ENV_VAPID_PRIVATE_KEY: &str = "CASITA_VAPID_PRIVATE_KEY";
 /// Shorter tokens are refused; they would be guessable.
 pub const MIN_API_TOKEN_LEN: usize = 16;
@@ -74,6 +75,12 @@ pub struct Config {
     /// the factory with 1234, which is used when this is not set.
     #[serde(skip)]
     pub radio_pin: Option<Secret>,
+    /// `[[camera]]` tables: Dahua cameras whose events the hub follows.
+    #[serde(default, rename = "camera")]
+    pub cameras: Vec<CameraConfig>,
+    /// Filled from `CASITA_CAMERA_PASSWORD`, never from the file.
+    #[serde(skip)]
+    pub camera_password: Option<Secret>,
     #[serde(default)]
     pub history: HistoryConfig,
     #[serde(default)]
@@ -172,6 +179,37 @@ impl RadioConfig {
     pub fn device_id(&self) -> &str {
         self.id.as_deref().unwrap_or(&self.name)
     }
+}
+
+/// A Dahua camera on the home network.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraConfig {
+    /// What the dashboard and notifications call it.
+    pub name: String,
+    /// The middle part of the entity ids `camera.<id>.person` and
+    /// `camera.<id>.motion`. Defaults to the name, as for radios.
+    pub id: Option<String>,
+    /// Address on the home network, e.g. `192.168.1.70`.
+    pub host: String,
+    /// The account on the camera. The password comes from
+    /// `CASITA_CAMERA_PASSWORD`.
+    #[serde(default = "default_camera_user")]
+    pub user: String,
+    /// Whether a detected person raises a notification with a picture.
+    #[serde(default = "default_true")]
+    pub notify: bool,
+}
+
+impl CameraConfig {
+    /// What the entity ids are built from.
+    pub fn device_id(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.name)
+    }
+}
+
+fn default_camera_user() -> String {
+    "admin".into()
 }
 
 /// Rain from GeoSphere Austria's nowcast for one place.
@@ -377,6 +415,7 @@ impl Config {
         config.shelly.password = secret(ENV_SHELLY_PASSWORD);
         config.api.token = secret(ENV_API_TOKEN);
         config.radio_pin = secret(ENV_RADIO_PIN);
+        config.camera_password = secret(ENV_CAMERA_PASSWORD);
         config.notifications.vapid_private_key = secret(ENV_VAPID_PRIVATE_KEY);
         config.validate()?;
         Ok(config)
@@ -475,6 +514,48 @@ impl Config {
             && !pin.expose().bytes().all(|b| b.is_ascii_alphanumeric())
         {
             return invalid(format!("{ENV_RADIO_PIN} must be digits or letters only"));
+        }
+
+        let mut camera_ids = std::collections::HashSet::new();
+        for camera in &self.cameras {
+            if camera.name.trim().is_empty() {
+                return invalid("camera.name must not be empty".into());
+            }
+            let host = &camera.host;
+            if host.trim().is_empty() || host.contains(['/', ' ', '?', '#', '@']) {
+                return invalid(format!(
+                    "camera.host {host:?} must be a bare host or host:port"
+                ));
+            }
+            if let Some(id) = &camera.id
+                && (id.is_empty()
+                    || !id
+                        .bytes()
+                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')))
+            {
+                return invalid(format!(
+                    "camera.id {id:?} may only contain a-z, 0-9, '_' and '-'"
+                ));
+            }
+            let user = &camera.user;
+            if user.is_empty()
+                || !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return invalid(format!(
+                    "camera.user {user:?} may only contain letters, digits, '_', '-' and '.'"
+                ));
+            }
+            let id = crate::entity::EntityId::new("camera", camera.device_id(), "person");
+            if !camera_ids.insert(id.clone()) {
+                return invalid(format!(
+                    "two cameras would both be {id}; give them different names"
+                ));
+            }
+        }
+        if !self.cameras.is_empty() && self.camera_password.is_none() {
+            return invalid(format!("[[camera]] requires {ENV_CAMERA_PASSWORD}"));
         }
 
         if self.weather.enabled {
@@ -739,6 +820,32 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains(ENV_RADIO_PIN));
+    }
+
+    #[test]
+    fn cameras_need_a_password_from_the_environment() {
+        let password =
+            |name: &str| (name == ENV_CAMERA_PASSWORD).then(|| "s3cret \"x\"".to_owned());
+        let text = "[[camera]]\nname = \"Haustür\"\nid = \"door\"\nhost = \"192.168.1.70\"";
+        let config = Config::parse(text, password).unwrap();
+        assert_eq!(config.cameras[0].device_id(), "door");
+        assert_eq!(config.cameras[0].user, "admin");
+        assert!(config.cameras[0].notify);
+        assert!(!format!("{config:?}").contains("s3cret"));
+        assert!(invalid_message(text).contains(ENV_CAMERA_PASSWORD));
+        // The password belongs in the environment, not in the file.
+        assert!(Config::parse(&format!("{text}\npassword = \"x\""), password).is_err());
+
+        let bad = |extra: &str| {
+            Config::parse(&format!("[[camera]]\nname = \"a\"\n{extra}"), password)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(bad("host = \"admin:pw@h\"").contains("camera.host"));
+        assert!(bad("host = \"http://h\"").contains("camera.host"));
+        assert!(bad("host = \"h\"\nuser = \"a\\\"b\"").contains("camera.user"));
+        assert!(bad("host = \"h\"\nid = \"A\"").contains("camera.id"));
+        assert!(bad("host = \"h\"\n[[camera]]\nname = \"A\"\nhost = \"i\"").contains("camera.a"));
     }
 
     #[test]
