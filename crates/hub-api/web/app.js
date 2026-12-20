@@ -820,7 +820,7 @@ async function loadAutomations() {
   $("rules").replaceChildren(
     ...(rules.length
       ? rules
-      : [h("li", { class: "empty", text: "Noch keine Automationen. [[automation]]-Blöcke in casita.toml anlegen." })]),
+      : [h("li", { class: "empty", text: "Noch keine Automatisierungen. [[automation]]-Blöcke in casita.toml anlegen." })]),
   );
 
   const rows = commands.commands.map((record) => {
@@ -972,7 +972,7 @@ function renderSettings() {
         ["Version", health.version],
         ["Modus", health.read_only ? "Nur lesen" : "Befehle erlaubt"],
         ["Geräte", `${health.available} von ${health.entities} Werten verfügbar`],
-        ["Automationen", String(health.automations)],
+        ["Automatisierungen", String(health.automations)],
         ["Verbindung", state.online ? "Verbunden" : "Verbinde neu"],
       ]
     : [["Verbindung", "Verbinde neu"]];
