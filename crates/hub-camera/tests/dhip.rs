@@ -1,10 +1,11 @@
-//! The adapter against a pretend camera that speaks the app protocol
-//! (DHIP): login in two rounds, event subscription, keep-alive.
+//! The adapter against a pretend camera that speaks the app protocol,
+//! in either framing (DHIP, or DVRIP with its binary login): login in two
+//! rounds, event subscription, keep-alive.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hub_camera::dhip::{Frames, encode, password_hash};
+use hub_camera::dhip::{Frames, dvrip_hash, encode, encode_dvrip, password_hash};
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::entity::{EntityId, EntityState};
 use hub_core::notify::{Notification, Notifier};
@@ -31,6 +32,8 @@ enum Say {
 
 #[derive(Debug, Default)]
 struct Fake {
+    /// Speak DVRIP, as the P5D-5F-PV does, and ignore DHIP.
+    dvrip: bool,
     /// Stop answering keep-alives.
     mute: bool,
     /// Answer like a web server instead.
@@ -48,19 +51,87 @@ struct Fake {
     keepalives: u32,
 }
 
-fn frames_for(message: &Value, in_pieces: bool) -> Vec<u8> {
+fn frames_for(message: &Value, in_pieces: bool, dvrip: bool) -> Vec<u8> {
     let payload = message.to_string().into_bytes();
+    let frame = |part: &[u8]| {
+        let mut frame = if dvrip {
+            let mut frame = encode_dvrip(SESSION, 0, part);
+            // As the real camera sends it.
+            frame[3] = 0x78;
+            frame[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame
+        } else {
+            encode(SESSION, 0, part)
+        };
+        if !dvrip {
+            frame[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        }
+        frame
+    };
     if !in_pieces {
-        return encode(SESSION, 0, &payload);
+        return frame(&payload);
     }
     let (first, second) = payload.split_at(payload.len() / 2);
-    let mut bytes = Vec::new();
-    for part in [first, second] {
-        let mut frame = encode(SESSION, 0, part);
-        frame[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&frame);
+    [frame(first), frame(second)].concat()
+}
+
+/// A DVRIP login answer: `00 08` and the session, or `01 00`.
+fn dvrip_answer(ok: bool, body: &[u8]) -> Vec<u8> {
+    let mut header = vec![0xb0, 0, 0, 0x78];
+    header.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    header.extend_from_slice(if ok {
+        &[0x00, 0x08, 0x02, 0x00]
+    } else {
+        &[0x01, 0x00, 0x02, 0x00]
+    });
+    header.extend_from_slice(&[0; 4]);
+    header.extend_from_slice(&(if ok { SESSION } else { 0 }).to_le_bytes());
+    header.extend_from_slice(&[1, 0, 0, 0, 0x06, 0x00, 0xf9, 0x00, 0, 0, 0, 2]);
+    header.extend_from_slice(body);
+    header
+}
+
+/// Takes DVRIP bytes off `pending`: answers the binary login directly and
+/// returns the JSON requests. `None`: something that is not DVRIP, which
+/// the real camera ignores.
+fn dvrip_requests(
+    pending: &mut Vec<u8>,
+    fake: &Mutex<Fake>,
+    replies: &mut Vec<u8>,
+) -> Option<Vec<Value>> {
+    let mut requests = Vec::new();
+    while pending.len() >= 32 {
+        let length = u32::from_le_bytes(pending[4..8].try_into().unwrap()) as usize;
+        match [pending[0], pending[1]] {
+            [0xa0, 0x01] => {
+                pending.drain(..32);
+                let body = format!("Realm:{REALM}\r\nRandom:{RANDOM}\r\n\r\n");
+                replies.extend_from_slice(&dvrip_answer(false, body.as_bytes())[..]);
+                // The realm answer carries no code of its own.
+                let at = replies.len() - body.len() - 32;
+                replies[at + 8..at + 12].copy_from_slice(&[0x01, 0x0e, 0x02, 0x00]);
+            }
+            [0xa0, 0x05] | [0xf6, 0x00] if pending.len() < 32 + length => break,
+            [0xa0, 0x05] => {
+                let hash = String::from_utf8_lossy(&pending[32..32 + length]).into_owned();
+                pending.drain(..32 + length);
+                let ok = hash == dvrip_hash(USER, PASSWORD, REALM, RANDOM);
+                let mut fake = fake.lock().unwrap();
+                if ok {
+                    fake.logins += 1;
+                } else {
+                    fake.refused += 1;
+                }
+                replies.extend_from_slice(&dvrip_answer(ok, b"MediaEncrypt:2\r\n"));
+            }
+            [0xf6, 0x00] => {
+                requests.push(serde_json::from_slice(&pending[32..32 + length]).unwrap());
+                pending.drain(..32 + length);
+            }
+            _ => return None,
+        }
     }
-    bytes
+    Some(requests)
 }
 
 fn notification(id: &Value, events: &Value) -> Value {
@@ -75,6 +146,8 @@ fn notification(id: &Value, events: &Value) -> Value {
 
 async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Sender<Say>) {
     let mut frames = Frames::default();
+    let dvrip = fake.lock().unwrap().dvrip;
+    let mut pending = Vec::new();
     let mut told = say.subscribe();
     let mut attach_id = None;
     let mut buffer = [0u8; 2048];
@@ -85,7 +158,7 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
                 match (said, &attach_id) {
                     (Ok(Say::Events(events)), Some(id)) => {
                         let pieces = fake.lock().unwrap().in_pieces;
-                        if socket.write_all(&frames_for(&notification(id, &events), pieces)).await.is_err() {
+                        if socket.write_all(&frames_for(&notification(id, &events), pieces, dvrip)).await.is_err() {
                             return;
                         }
                     }
@@ -103,8 +176,32 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
             let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return;
         }
-        for message in frames.push(&buffer[..read]).expect("a DHIP frame") {
-            let request: Value = serde_json::from_slice(&message).unwrap();
+        let requests = if dvrip {
+            pending.extend_from_slice(&buffer[..read]);
+            let mut replies = Vec::new();
+            let requests = dvrip_requests(&mut pending, &fake, &mut replies);
+            if !replies.is_empty() && socket.write_all(&replies).await.is_err() {
+                return;
+            }
+            match requests {
+                Some(requests) => requests,
+                // Like the real camera: no answer at all.
+                None => {
+                    pending.clear();
+                    continue;
+                }
+            }
+        } else {
+            match frames.push(&buffer[..read]) {
+                Ok(messages) => messages
+                    .iter()
+                    .map(|message| serde_json::from_slice(message).unwrap())
+                    .collect::<Vec<Value>>(),
+                // Not DHIP (the DVRIP login, say): hang up.
+                Err(_) => return,
+            }
+        };
+        for request in requests {
             let id = request["id"].clone();
             let params = &request["params"];
             let mut extra = None;
@@ -153,9 +250,9 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
             let mut bytes = Vec::new();
             // The event goes first, to be sure it is not taken for the answer.
             if let Some(extra) = extra {
-                bytes.extend_from_slice(&frames_for(&extra, pieces));
+                bytes.extend_from_slice(&frames_for(&extra, pieces, dvrip));
             }
-            bytes.extend_from_slice(&frames_for(&reply, pieces));
+            bytes.extend_from_slice(&frames_for(&reply, pieces, dvrip));
             if socket.write_all(&bytes).await.is_err() {
                 return;
             }
@@ -443,5 +540,53 @@ async fn something_else_on_the_port_leaves_the_camera_unavailable() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(rig.on("person"), None);
     assert_eq!(rig.fake.lock().unwrap().logins, 0);
+    rig.stop().await;
+}
+
+/// The P5D-5F-PV: binary login, JSON behind `f6` headers, and silence for
+/// anything in DHIP.
+#[tokio::test]
+async fn a_dvrip_camera_logs_in_and_reports_a_person() {
+    let fake = Fake {
+        dvrip: true,
+        in_pieces: true,
+        ..Fake::default()
+    };
+    let mut rig = Rig::connected(fake).await;
+    rig.events(human("Start"));
+    rig.until("person on", |rig| rig.on("person") == Some(true))
+        .await;
+    assert_eq!(rig.note().await.title, "Person erkannt");
+    rig.until("keep-alives", |rig| {
+        rig.fake.lock().unwrap().keepalives >= 2
+    })
+    .await;
+    rig.say.send(Say::Hangup).unwrap();
+    rig.until("a second login", |rig| {
+        rig.fake.lock().unwrap().attached == 2
+    })
+    .await;
+    assert_eq!(rig.fake.lock().unwrap().logins, 2);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_wrong_password_over_dvrip_is_not_tried_over_and_over() {
+    let fake = Fake {
+        dvrip: true,
+        ..Fake::default()
+    };
+    let rig = Rig::start("wrong", fake).await;
+    rig.until("the first refusal", |rig| {
+        rig.fake.lock().unwrap().refused >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    {
+        let fake = rig.fake.lock().unwrap();
+        assert!((1..=3).contains(&fake.refused), "{} attempts", fake.refused);
+        assert_eq!((fake.logins, fake.attached), (0, 0));
+    }
+    assert_eq!(rig.on("person"), None);
     rig.stop().await;
 }

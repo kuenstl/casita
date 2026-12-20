@@ -1,11 +1,22 @@
 //! Dahua's own protocol, as the DMSS app speaks it on port 37777: JSON
-//! requests and answers, each behind a 32-byte header that starts with
-//! `20 00 00 00 "DHIP"`.
+//! requests and answers, each behind a 32-byte header. Cameras speak one
+//! of two framings:
+//!
+//! - **DHIP**: the header starts with `20 00 00 00 "DHIP"`, and the login
+//!   is itself JSON.
+//! - **DVRIP**, the older one: a binary login (`a0 01` asks for realm and
+//!   random, `a0 05` sends the hash, `b0 ..` answers), then JSON behind a
+//!   header that starts with `f6 00 00 00`. The P5D-5F-PV answers only
+//!   this and ignores DHIP.
+//!
+//! The hub tries DVRIP first and DHIP when nothing answers it.
 //!
 //! Dahua publishes no description. This follows two open projects that
 //! speak it: the Home Assistant Dahua integration's door-station client
 //! (<https://github.com/rroller/dahua>, `vto.py`) and DahuaConsole
-//! (<https://github.com/mcw0/DahuaConsole>).
+//! (<https://github.com/mcw0/DahuaConsole>, `net.py` and
+//! `dahua_logon_modes.py`, read 2026-12-20), and was tried on a
+//! P5D-5F-PV.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -20,6 +31,35 @@ use crate::md5::md5;
 pub const DEFAULT_PORT: u16 = 37777;
 const HEADER_LEN: usize = 32;
 const MAGIC: [u8; 8] = [0x20, 0, 0, 0, b'D', b'H', b'I', b'P'];
+/// The DVRIP header of a JSON message.
+const DVRIP_JSON: u8 = 0xf6;
+/// DVRIP: what the client sends to ask for realm and random.
+const DVRIP_REALM_REQUEST: [u8; 32] = [
+    0xa0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x02, 0x01,
+    0x01, 0, 0, 0xa1, 0xaa,
+];
+/// DVRIP: the last 8 bytes of the header that carries the login hash.
+const DVRIP_LOGIN_TAIL: [u8; 8] = [0x05, 0x02, 0x00, 0x08, 0, 0, 0xa1, 0xaa];
+/// How long a camera may take to answer the DVRIP realm request before
+/// DHIP is tried instead.
+const DVRIP_PROBE: Duration = Duration::from_secs(3);
+
+/// Which framing a camera speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Wire {
+    #[default]
+    Dhip,
+    Dvrip,
+}
+
+impl std::fmt::Display for Wire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Dhip => "DHIP",
+            Self::Dvrip => "DVRIP",
+        })
+    }
+}
 /// No message the hub asks for comes near this.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -29,7 +69,7 @@ pub enum DhipError {
     Io(std::io::ErrorKind),
     #[error("the camera did not answer in time")]
     Timeout,
-    #[error("what answers on this port is not the camera's app protocol (DHIP)")]
+    #[error("what answers on this port is not the camera's app protocol (DHIP or DVRIP)")]
     NotDhip,
     #[error("the camera refuses the user name or password ({0})")]
     Refused(String),
@@ -45,7 +85,33 @@ impl From<std::io::Error> for DhipError {
     }
 }
 
-/// One message with its header.
+/// One DVRIP JSON message with its header.
+pub fn encode_dvrip(session: u32, id: u32, payload: &[u8]) -> Vec<u8> {
+    let length = (payload.len() as u32).to_le_bytes();
+    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+    frame.extend_from_slice(&[DVRIP_JSON, 0, 0, 0]);
+    frame.extend_from_slice(&length);
+    frame.extend_from_slice(&id.to_le_bytes());
+    frame.extend_from_slice(&[0; 4]);
+    frame.extend_from_slice(&length);
+    frame.extend_from_slice(&[0; 4]);
+    frame.extend_from_slice(&session.to_le_bytes());
+    frame.extend_from_slice(&[0; 4]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// The DVRIP header that carries the login hash.
+fn dvrip_login(hash: &str) -> Vec<u8> {
+    let mut frame = vec![0xa0, 0x05, 0, 0];
+    frame.extend_from_slice(&(hash.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&[0; 16]);
+    frame.extend_from_slice(&DVRIP_LOGIN_TAIL);
+    frame.extend_from_slice(hash.as_bytes());
+    frame
+}
+
+/// One DHIP message with its header.
 pub fn encode(session: u32, id: u32, payload: &[u8]) -> Vec<u8> {
     let length = (payload.len() as u32).to_le_bytes();
     let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
@@ -65,26 +131,56 @@ pub fn encode(session: u32, id: u32, payload: &[u8]) -> Vec<u8> {
 /// the piece is and how long the whole message.
 #[derive(Debug, Default)]
 pub struct Frames {
+    wire: Wire,
     buffer: Vec<u8>,
     message: Vec<u8>,
 }
 
+/// A complete message: the header of its first piece and what follows.
+pub type Message = ([u8; HEADER_LEN], Vec<u8>);
+
 impl Frames {
+    pub fn new(wire: Wire) -> Self {
+        Self {
+            wire,
+            ..Self::default()
+        }
+    }
+
     /// Takes the next bytes and returns every message now complete.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, DhipError> {
+        Ok(self
+            .push_with_headers(bytes)?
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect())
+    }
+
+    /// Whether what has arrived so far can be the start of a header.
+    fn looks_like_header(&self) -> bool {
+        let seen = &self.buffer[..self.buffer.len().min(MAGIC.len())];
+        match self.wire {
+            Wire::Dhip => *seen == MAGIC[..seen.len()],
+            // Answers to the login start `b0 00` or `b1 00`, JSON `f6 00`.
+            // The P5D-5F-PV puts 0x78 in the fourth byte of both.
+            Wire::Dvrip => match seen {
+                [] => true,
+                [first] => matches!(*first, 0xb0 | 0xb1 | DVRIP_JSON),
+                [first, second, ..] => matches!(*first, 0xb0 | 0xb1 | DVRIP_JSON) && *second == 0,
+            },
+        }
+    }
+
+    /// As [`Frames::push`], with each message's header.
+    pub fn push_with_headers(&mut self, bytes: &[u8]) -> Result<Vec<Message>, DhipError> {
         self.buffer.extend_from_slice(bytes);
         let mut messages = Vec::new();
         loop {
-            if self.buffer.len() < HEADER_LEN {
-                // Whatever has arrived must already look like a header.
-                let seen = self.buffer.len().min(MAGIC.len());
-                if self.buffer[..seen] != MAGIC[..seen] {
-                    return Err(DhipError::NotDhip);
-                }
-                return Ok(messages);
-            }
-            if self.buffer[..8] != MAGIC {
+            if !self.looks_like_header() {
                 return Err(DhipError::NotDhip);
+            }
+            if self.buffer.len() < HEADER_LEN {
+                return Ok(messages);
             }
             let number = |at: usize| {
                 u32::from_le_bytes([
@@ -94,19 +190,26 @@ impl Frames {
                     self.buffer[at + 3],
                 ]) as usize
             };
-            let (piece, whole) = (number(16), number(24));
+            let (piece, whole) = match self.wire {
+                Wire::Dhip => (number(16), number(24)),
+                Wire::Dvrip if self.buffer[0] == DVRIP_JSON => (number(4), number(16)),
+                // Login answers come in one piece.
+                Wire::Dvrip => (number(4), number(4)),
+            };
             if piece > MAX_MESSAGE_BYTES || whole > MAX_MESSAGE_BYTES {
                 return Err(DhipError::NotDhip);
             }
             if self.buffer.len() < HEADER_LEN + piece {
                 return Ok(messages);
             }
+            let mut header = [0u8; HEADER_LEN];
+            header.copy_from_slice(&self.buffer[..HEADER_LEN]);
             self.message
                 .extend_from_slice(&self.buffer[HEADER_LEN..HEADER_LEN + piece]);
             self.buffer.drain(..HEADER_LEN + piece);
             // A piece of nothing would never fill the message.
             if self.message.len() >= whole || piece == 0 {
-                messages.push(std::mem::take(&mut self.message));
+                messages.push((header, std::mem::take(&mut self.message)));
             }
         }
     }
@@ -130,6 +233,73 @@ pub fn password_hash(user: &str, password: &str, realm: &str, random: &str) -> S
     };
     let inner = hex(format!("{user}:{realm}:{password}"));
     hex(format!("{user}:{random}:{inner}"))
+}
+
+/// Dahua's old 8-character password digest: MD5, folded pairwise into
+/// 0-9, A-Z, a-z.
+fn old_digest(password: &str) -> String {
+    md5(password.as_bytes())
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[a, b]| {
+            let value = ((u16::from(a) + u16::from(b)) % 62) as u8;
+            char::from(match value {
+                0..10 => b'0' + value,
+                10..36 => b'A' + value - 10,
+                _ => b'a' + value - 36,
+            })
+        })
+        .collect()
+}
+
+/// What a DVRIP camera wants after the realm and random: the user, then
+/// the new and the old hash.
+pub fn dvrip_hash(user: &str, password: &str, realm: &str, random: &str) -> String {
+    let old: String = md5(format!("{user}:{random}:{}", old_digest(password)).as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    format!(
+        "{user}&&{}{old}",
+        password_hash(user, password, realm, random)
+    )
+}
+
+/// Reads `Realm:Login to X\r\nRandom:123\r\n` from a DVRIP answer.
+fn realm_and_random(body: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(body);
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(name))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    Some((field("Realm:")?, field("Random:")?))
+}
+
+/// What the answer to a DVRIP login says, from bytes 8 and 9 of its
+/// header. `Ok` carries the session.
+fn dvrip_login_outcome(header: &[u8; HEADER_LEN]) -> Result<u32, DhipError> {
+    let session = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
+    match [header[8], header[9]] {
+        [0x00, 0x08] => Ok(session),
+        [0x01, 0x00] => Err(DhipError::Refused("wrong password".into())),
+        [0x01, 0x01] => Err(DhipError::Refused("no such user".into())),
+        [0x01, 0x04] => Err(DhipError::Refused("the account is locked".into())),
+        [0x01, 0x11] => Err(DhipError::Rejected(
+            "the login",
+            "the camera is not set up yet".into(),
+        )),
+        [0x03, 0x03] => Err(DhipError::Rejected(
+            "the login",
+            "this user is already logged in".into(),
+        )),
+        [a, b] => Err(DhipError::Rejected(
+            "the login",
+            format!("answer code {a:02x} {b:02x}"),
+        )),
+    }
 }
 
 /// What [`Session::next`] came back with.
@@ -156,6 +326,7 @@ pub struct Timeouts {
 #[derive(Debug)]
 pub struct Session {
     stream: TcpStream,
+    wire: Wire,
     frames: Frames,
     session: u32,
     next_id: u32,
@@ -168,7 +339,8 @@ pub struct Session {
 
 impl Session {
     /// Connects and logs in. `host` may carry a port; without one the
-    /// app protocol's usual port is used.
+    /// app protocol's usual port is used. DVRIP is tried first; when the
+    /// camera does not answer it, DHIP.
     pub async fn connect(
         host: &str,
         user: &str,
@@ -183,21 +355,99 @@ impl Session {
         } else {
             format!("{host}:{DEFAULT_PORT}")
         };
+        let mut session = Self::open(&address, Wire::Dvrip, timeouts).await?;
+        match session.dvrip_realm().await {
+            Ok((realm, random)) => {
+                session.dvrip_login(user, password, &realm, &random).await?;
+                Ok(session)
+            }
+            // Not DVRIP: nothing was sent that could count as a wrong
+            // password, so DHIP may be tried.
+            Err(DhipError::Timeout | DhipError::NotDhip | DhipError::Io(_)) => {
+                let mut session = Self::open(&address, Wire::Dhip, timeouts).await?;
+                session.dhip_login(user, password).await?;
+                Ok(session)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The framing this session speaks.
+    pub fn wire(&self) -> Wire {
+        self.wire
+    }
+
+    async fn open(address: &str, wire: Wire, timeouts: Timeouts) -> Result<Self, DhipError> {
         let stream = tokio::time::timeout(timeouts.connect, TcpStream::connect(address))
             .await
             .map_err(|_| DhipError::Timeout)??;
         let now = Instant::now();
-        let mut session = Self {
+        Ok(Self {
             stream,
-            frames: Frames::default(),
+            wire,
+            frames: Frames::new(wire),
             session: 0,
             next_id: 1,
             waiting: VecDeque::new(),
             timeouts,
             last_heard: now,
             keepalive_at: now + timeouts.keepalive,
-        };
+        })
+    }
 
+    /// Sends raw bytes and waits for the next message, header and all.
+    async fn exchange(
+        &mut self,
+        bytes: &[u8],
+        limit: Duration,
+    ) -> Result<([u8; HEADER_LEN], Vec<u8>), DhipError> {
+        self.stream.write_all(bytes).await?;
+        let wait = async {
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = self.stream.read(&mut buffer).await?;
+                if read == 0 {
+                    return Err(DhipError::Io(std::io::ErrorKind::UnexpectedEof));
+                }
+                if let Some(message) = self
+                    .frames
+                    .push_with_headers(&buffer[..read])?
+                    .into_iter()
+                    .next()
+                {
+                    return Ok(message);
+                }
+            }
+        };
+        tokio::time::timeout(limit, wait)
+            .await
+            .unwrap_or(Err(DhipError::Timeout))
+    }
+
+    /// DVRIP, first round: realm and random. Sends nothing secret.
+    async fn dvrip_realm(&mut self) -> Result<(String, String), DhipError> {
+        let limit = self.timeouts.answer.min(DVRIP_PROBE);
+        let (_, body) = self.exchange(&DVRIP_REALM_REQUEST, limit).await?;
+        realm_and_random(&body).ok_or(DhipError::NotDhip)
+    }
+
+    /// DVRIP, second round: the hash.
+    async fn dvrip_login(
+        &mut self,
+        user: &str,
+        password: &str,
+        realm: &str,
+        random: &str,
+    ) -> Result<(), DhipError> {
+        let hash = dvrip_hash(user, password, realm, random);
+        let limit = self.timeouts.answer;
+        let (header, _) = self.exchange(&dvrip_login(&hash), limit).await?;
+        self.session = dvrip_login_outcome(&header)?;
+        Ok(())
+    }
+
+    async fn dhip_login(&mut self, user: &str, password: &str) -> Result<(), DhipError> {
+        let session = self;
         // First round: the camera answers "no" and says how to ask.
         let login = |password: &str| {
             json!({
@@ -230,7 +480,7 @@ impl Session {
                 session.session = id as u32;
             }
         }
-        Ok(session)
+        Ok(())
     }
 
     /// Asks the camera to send every event.
@@ -258,7 +508,11 @@ impl Session {
             "method": method,
             "params": params,
         });
-        let frame = encode(self.session, id, message.to_string().as_bytes());
+        let payload = message.to_string();
+        let frame = match self.wire {
+            Wire::Dhip => encode(self.session, id, payload.as_bytes()),
+            Wire::Dvrip => encode_dvrip(self.session, id, payload.as_bytes()),
+        };
         self.stream.write_all(&frame).await?;
         Ok(id)
     }
@@ -361,7 +615,10 @@ pub async fn check(
         silence: Duration::from_secs(20),
     };
     let mut session = Session::connect(host, user, password, timeouts).await?;
-    say("Logged in over the app protocol.".into());
+    say(format!(
+        "Logged in over the app protocol ({}).",
+        session.wire()
+    ));
     // Reading the model changes nothing on the camera.
     match session.call("magicBox.getDeviceType", json!({})).await {
         Ok(reply) => match reply["params"]["type"].as_str() {
@@ -500,6 +757,114 @@ mod tests {
     fn json_is_read_even_with_data_after_it() {
         assert_eq!(json_of(b"{\"a\":1}\n\xff\xd8binary"), Some(json!({"a": 1})));
         assert_eq!(json_of(b"nonsense"), None);
+    }
+
+    #[test]
+    fn a_dvrip_frame_has_the_header_the_camera_expects() {
+        let frame = encode_dvrip(0x0422, 7, b"{}");
+        assert_eq!(frame.len(), 34);
+        assert_eq!(&frame[..4], &[0xf6, 0, 0, 0]);
+        assert_eq!(&frame[4..8], &[2, 0, 0, 0]);
+        assert_eq!(&frame[8..12], &[7, 0, 0, 0]);
+        assert_eq!(&frame[16..20], &[2, 0, 0, 0]);
+        assert_eq!(&frame[24..28], &[0x22, 0x04, 0, 0]);
+        assert_eq!(&frame[32..], b"{}");
+        let login = dvrip_login("admin&&AB");
+        assert_eq!(&login[..8], &[0xa0, 0x05, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(&login[24..32], &DVRIP_LOGIN_TAIL);
+        assert_eq!(&login[32..], b"admin&&AB");
+    }
+
+    fn header(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Headers as the P5D-5F-PV sent them: the realm answer, the login
+    /// answer (session 0x42c) and a JSON answer, `78` in the fourth byte.
+    #[test]
+    fn reads_dvrip_headers_seen_on_a_real_camera() {
+        let mut frames = Frames::new(Wire::Dvrip);
+        let body = b"Realm:Login to FAKE0001\r\nRandom:1234567890\r\n\r\n";
+        let mut bytes = header("b000007833000000010e02000000000000000000010000000600f90000000002");
+        bytes[4] = body.len() as u8;
+        bytes.extend_from_slice(body);
+        let [(_, answer)] = frames
+            .push_with_headers(&bytes)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            realm_and_random(&answer),
+            Some(("Login to FAKE0001".into(), "1234567890".into()))
+        );
+
+        let mut bytes = header("b00000784100000000080200330000002c040000010000000600f90000000002");
+        bytes.extend_from_slice(&[b'x'; 0x41]);
+        let [(login, _)] = frames
+            .push_with_headers(&bytes)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(dvrip_login_outcome(&login).unwrap(), 0x042c);
+
+        let json = br#"{"result":true,"params":{"type":"DH-P5D-5F-PV"},"id":2,"session":1068}"#;
+        let mut bytes = header("f600007846000000020000000000000046000000000000002c04000000000000");
+        bytes.extend_from_slice(json);
+        assert_eq!(frames.push(&bytes).unwrap(), [json.to_vec()]);
+    }
+
+    #[test]
+    fn a_long_dvrip_message_in_pieces_is_put_together() {
+        let whole = br#"{"method":"client.notifyEventStream","params":{}}"#;
+        let (first, second) = whole.split_at(20);
+        let piece = |part: &[u8]| {
+            let mut frame = encode_dvrip(9, 4, part);
+            frame[16..20].copy_from_slice(&(whole.len() as u32).to_le_bytes());
+            frame
+        };
+        let mut frames = Frames::new(Wire::Dvrip);
+        assert!(frames.push(&piece(first)).unwrap().is_empty());
+        assert_eq!(frames.push(&piece(second)).unwrap(), [whole.to_vec()]);
+        assert!(matches!(
+            Frames::new(Wire::Dvrip).push(b"HTTP/1.1 400"),
+            Err(DhipError::NotDhip)
+        ));
+    }
+
+    #[test]
+    fn dvrip_login_answers_are_told_apart() {
+        let mut answer = [0u8; HEADER_LEN];
+        for (code, words) in [
+            ([0x01, 0x00], "wrong password"),
+            ([0x01, 0x01], "no such user"),
+            ([0x01, 0x04], "locked"),
+        ] {
+            answer[8..10].copy_from_slice(&code);
+            match dvrip_login_outcome(&answer) {
+                Err(DhipError::Refused(reason)) => assert!(reason.contains(words), "{reason}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        answer[8..10].copy_from_slice(&[0x01, 0x11]);
+        assert!(matches!(
+            dvrip_login_outcome(&answer),
+            Err(DhipError::Rejected(..))
+        ));
+    }
+
+    /// `6QNMIQGe` for "admin" is the value published widely for Dahua's
+    /// old hash; the rest checked against Python's hashlib.
+    #[test]
+    fn dvrip_hashes_match_the_reference() {
+        assert_eq!(old_digest("admin"), "6QNMIQGe");
+        assert_eq!(old_digest("geheim-123"), "70nKlbh1");
+        assert_eq!(
+            dvrip_hash("admin", "geheim-123", "Login to FAKE0001", "1234567890"),
+            "admin&&10299736850BB2AFB9BC3A6DC4D6DD6A6A453E665A4294569B25EEE43E7C7A91"
+        );
     }
 
     /// Checked against Python's hashlib with the same inputs.

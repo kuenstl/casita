@@ -393,8 +393,13 @@ the line below it shows what the camera calls it.
   command line, visible to anyone who can list processes on the Pi (inside
   the container: nobody else). It is kept out of the hub's log.
 - **Dahua does not describe this protocol.** It follows two open projects
-  that speak it (the Home Assistant Dahua integration and DahuaConsole)
-  and has met a pretend camera only. A firmware update can change it.
+  that speak it (the Home Assistant Dahua integration and DahuaConsole).
+  It comes in two framings, and the hub tries both: the older binary
+  login (DVRIP) first, then the newer one (DHIP). The P5D-5F-PV
+  (firmware 2.860) answers only DVRIP; with it, login, the event
+  subscription and keep-alive were tried on the real camera. A person
+  event, and the picture, have not been seen on it yet. A firmware update
+  can change all of this.
 - The password is not sent; the camera gets a hash of it mixed with a
   number it chose (MD5, which is what the camera asks for). Events travel
   unencrypted on the home network.

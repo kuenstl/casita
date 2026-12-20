@@ -359,9 +359,7 @@ Short notes on design choices, newest last.
 104. **Cameras without a web interface are followed over the app protocol
     (DHIP on port 37777).** Chosen by the user after finding port 80
     closed on the P5D-5F-PV. Dahua does not document it; two open
-    projects are the reference. Only the newer JSON framing is spoken,
-    not the older binary login (DVRIP), until a real camera shows which
-    it needs.
+    projects are the reference. Both framings are spoken (see 109).
 105. **Pictures for app-protocol cameras come from the video stream, by
     running `ffmpeg`.** Neither reference shows a way to fetch a still
     over DHIP, and decoding H.264/H.265 in Rust would mean a large
@@ -382,3 +380,11 @@ Short notes on design choices, newest last.
     here.** It logs in, asks for the model (a read) and prints events for
     a minute, so the first contact with a real camera gives something to
     look at instead of a silent tile.
+109. **The app protocol is spoken in both framings, DVRIP first.** The
+    real P5D-5F-PV ignores DHIP (no answer at all) and answers the older
+    binary login. Asking for the realm over DVRIP sends nothing secret, so
+    when that goes unanswered or the camera hangs up, DHIP is tried on a
+    fresh connection; a refused password is never retried in the other
+    framing. DVRIP first, because the one camera known answers it, and a
+    DHIP camera loses at most 3 seconds per connection. No setting: the
+    hub finds out by itself, and `--check-camera` says which it used.
