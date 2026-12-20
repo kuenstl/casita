@@ -287,5 +287,6 @@ Short notes on design choices, newest last.
     numbers use the German locale. The hub still names things in English
     (`power`, `Humidity`, the room `Other`), so the dashboard translates a
     short list of those words for display; ids, the API and the config
-    stay as they are. Texts the hub writes itself (alerts, error details)
-    are still English.
+    stay as they are. The hub's own notifications (device-offline alerts, the test
+    notification) are German too, written straight into the code; error
+    details from devices and config errors in the log stay English.

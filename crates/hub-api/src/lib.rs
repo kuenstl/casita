@@ -410,7 +410,7 @@ async fn push_test(
     authorize(&app, &headers, Purpose::Notifications)?;
     let sent = app
         .notifier
-        .send("api", "casita", "Test notification from your hub.");
+        .send("api", "casita", "Testbenachrichtigung von deinem Hub.");
     Ok(Json(json!({ "status": "sent", "notification": sent })))
 }
 

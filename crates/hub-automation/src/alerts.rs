@@ -54,18 +54,19 @@ fn list(names: &[String]) -> String {
     let shown = names.len().min(MAX_NAMES);
     let mut text = names[..shown].join(", ");
     if names.len() > shown {
-        text.push_str(&format!(" and {} more", names.len() - shown));
+        text.push_str(&format!(" und {} weitere", names.len() - shown));
     }
     text
 }
 
 fn spell(duration: Duration) -> String {
+    // After "seit": "seit 1 Stunde", "seit 15 Minuten".
     let unit =
-        |amount: u64, name: &str| format!("{amount} {name}{}", if amount == 1 { "" } else { "s" });
+        |amount: u64, name: &str| format!("{amount} {name}{}", if amount == 1 { "" } else { "n" });
     match duration.as_secs() {
-        secs if secs >= 3600 && secs % 3600 == 0 => unit(secs / 3600, "hour"),
-        secs if secs >= 60 => unit(secs / 60, "minute"),
-        secs => unit(secs, "second"),
+        secs if secs >= 3600 && secs % 3600 == 0 => unit(secs / 3600, "Stunde"),
+        secs if secs >= 60 => unit(secs / 60, "Minute"),
+        secs => unit(secs, "Sekunde"),
     }
 }
 
@@ -159,20 +160,20 @@ impl OfflineAlerts {
         // Devices that go together usually have one cause (the broker,
         // the Wi-Fi, a power cut), so they share one notification.
         let title = |names: &[String], one: &str, many: &str| match names.len() {
-            1 => format!("Device {one}"),
-            count => format!("{count} devices {many}"),
+            1 => format!("Gerät {one}"),
+            count => format!("{count} Geräte {many}"),
         };
         let mut notifications = Vec::new();
         if !gone.is_empty() {
             notifications.push((
                 title(&gone, "offline", "offline"),
-                format!("Offline for {}: {}.", spell(self.after), list(&gone)),
+                format!("Seit {} offline: {}.", spell(self.after), list(&gone)),
             ));
         }
         if !back.is_empty() {
             notifications.push((
-                title(&back, "back online", "back online"),
-                format!("Back online: {}.", list(&back)),
+                title(&back, "wieder online", "wieder online"),
+                format!("Wieder online: {}.", list(&back)),
             ));
         }
         notifications
@@ -257,14 +258,14 @@ mod tests {
         assert!(alerts.check(&offline, at(114)).is_empty());
         assert_eq!(
             alerts.check(&offline, at(115)),
-            one("Device offline", "Offline for 15 minutes: Bathroom sensor.")
+            one("Gerät offline", "Seit 15 Minuten offline: Bathroom sensor.")
         );
         assert!(alerts.check(&offline, at(500)).is_empty());
 
         let online = [entity("z2m.0x01.humidity", "Bathroom sensor", true, 501)];
         assert_eq!(
             alerts.check(&online, at(501)),
-            one("Device back online", "Back online: Bathroom sensor.")
+            one("Gerät wieder online", "Wieder online: Bathroom sensor.")
         );
         assert!(alerts.check(&online, at(502)).is_empty());
         // And again the next time.
@@ -323,15 +324,15 @@ mod tests {
         assert_eq!(
             alerts.check(&all(false), at(25)),
             one(
-                "6 devices offline",
-                "Offline for 15 minutes: Device a, Device b, Device c, Device d and 2 more."
+                "6 Geräte offline",
+                "Seit 15 Minuten offline: Device a, Device b, Device c, Device d und 2 weitere."
             )
         );
         assert_eq!(
             alerts.check(&all(true), at(26)),
             one(
-                "6 devices back online",
-                "Back online: Device a, Device b, Device c, Device d and 2 more."
+                "6 Geräte wieder online",
+                "Wieder online: Device a, Device b, Device c, Device d und 2 weitere."
             )
         );
     }
@@ -346,8 +347,8 @@ mod tests {
         assert_eq!(
             alerts.check(&shades, at(15)),
             one(
-                "2 devices offline",
-                "Offline for 15 minutes: Bedroom shade, Terrace awning."
+                "2 Geräte offline",
+                "Seit 15 Minuten offline: Bedroom shade, Terrace awning."
             )
         );
     }
@@ -372,7 +373,7 @@ mod tests {
         ];
         assert_eq!(
             alerts.check(&entities, at(15)),
-            one("Device offline", "Offline for 15 minutes: Lamp.")
+            one("Gerät offline", "Seit 15 Minuten offline: Lamp.")
         );
         // The lamp is removed from Zigbee2MQTT: no "back online".
         assert!(alerts.check(&entities[1..], at(16)).is_empty());
@@ -397,8 +398,8 @@ mod tests {
         assert!(new(config(Some("soon"), &[])).is_err());
         assert!(new(config(Some("15m"), &["*.battery"])).is_err());
         assert!(new(config(None, &["nonsense"])).is_err());
-        assert_eq!(spell(Duration::from_secs(3600)), "1 hour");
-        assert_eq!(spell(Duration::from_secs(5400)), "90 minutes");
-        assert_eq!(spell(Duration::from_secs(30)), "30 seconds");
+        assert_eq!(spell(Duration::from_secs(3600)), "1 Stunde");
+        assert_eq!(spell(Duration::from_secs(5400)), "90 Minuten");
+        assert_eq!(spell(Duration::from_secs(30)), "30 Sekunden");
     }
 }
