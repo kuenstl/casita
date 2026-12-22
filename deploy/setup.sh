@@ -1,7 +1,7 @@
 #!/bin/sh
 # One-time setup: generates MQTT passwords, writes .env and Mosquitto's
 # password file, and seeds the Zigbee2MQTT config. Safe to run again; it
-# never overwrites existing files.
+# never overwrites existing files, and adds to .env only what is missing.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -39,6 +39,16 @@ CASITA_API_TOKEN=$(random)
 CASITA_VAPID_PRIVATE_KEY=$(vapid_key)
 ENV
     echo "wrote .env (set ZIGBEE_DEVICE in it)"
+fi
+# Not in .env files written by earlier versions of this script.
+if ! grep -q '^Z2M_FRONTEND_TOKEN=.' .env; then
+    # The empty line: an edited file may not end with a line break.
+    cat >> .env <<ENV
+
+# Login for the Zigbee2MQTT frontend on port 8081.
+Z2M_FRONTEND_TOKEN=$(random)
+ENV
+    echo "added Z2M_FRONTEND_TOKEN to .env (the login for port 8081)"
 fi
 . ./.env
 

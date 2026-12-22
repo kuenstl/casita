@@ -69,11 +69,32 @@ curl localhost:8080/health
 | Service | Where | Notes |
 | --- | --- | --- |
 | casita | `http://<host>:8080` | host networking, for mDNS |
-| Zigbee2MQTT frontend | `http://<host>:8081` | pair devices here |
-| Mosquitto | `<host>:1883` | users `casita`, `zigbee2mqtt`, `homeassistant` |
+| Zigbee2MQTT frontend | `http://<host>:8081` | pair devices here; asks for `Z2M_FRONTEND_TOKEN` from `.env` |
+| Mosquitto | `<host>:1883` | users `casita`, `zigbee2mqtt`, `homeassistant`, `somfy`; what each may do is in `deploy/mosquitto/acl` |
 
 Building the image on a Pi takes a while the first time. casita's database
 is in the `casita-data` volume; its config is `deploy/casita.toml`.
+
+**Updating from a version without `Z2M_FRONTEND_TOKEN`:** if `git pull` may
+not write to `deploy/mosquitto`, the Mosquitto container has taken the folder
+over; `sudo chown "$USER" deploy/mosquitto deploy/mosquitto/mosquitto.conf`
+gives it back. Then:
+
+```sh
+./deploy/setup.sh                      # adds the token to .env
+docker compose up -d --build
+docker compose restart mosquitto       # reads the new access rules
+```
+
+Zigbee2MQTT's "external extensions" and "external converters" are switched
+off in `compose.yaml`: they let whoever reaches its frontend or the broker
+run code on the Pi. If you use one, that line has to go.
+
+The broker has no encryption: the MQTT passwords travel readable over the
+network from devices such as the Somfy bridge. `deploy/mosquitto/acl` keeps
+such a password from opening more than that device's own topics. **An MQTT
+user you added yourself can do nothing until it is listed there.** If you
+change `base_topic` or `root_topic`, change them there too.
 
 ### Moving Zigbee from ZHA to Zigbee2MQTT
 
@@ -135,7 +156,8 @@ and Home Assistant automations that use the two sensors stop until step 6.
    wrong `ZIGBEE_DEVICE`, wrong `serial.adapter`, or ZHA still holding the
    dongle.
 
-5. **Pair the two sensors.** Open `http://<pi>:8081`, enable "Permit join",
+5. **Pair the two sensors.** Open `http://<pi>:8081`, log in with
+   `Z2M_FRONTEND_TOKEN` from `.env`, enable "Permit join",
    hold each sensor's button about 5 seconds until the LED blinks, and give
    each a name. **Both show humidity and temperature in the Zigbee2MQTT
    frontend.**
@@ -165,8 +187,10 @@ and Home Assistant automations that use the two sensors stop until step 6.
    ```
 
    **`recorded/z2m.jsonl` and `recorded/shelly.jsonl` exist.** They contain
-   device names and addresses from your network and nothing secret; they
-   are what the test fixtures should be replaced with. Afterwards remove
+   no passwords, but **they are private**: a Shelly reports the coordinates
+   of your home and the name of your Wi-Fi. Do not publish them. They are
+   what the test fixtures should be replaced with, once those values and the
+   addresses are replaced. Afterwards remove
    the `command:` line again and run `docker compose up -d`.
 
 Leave it running read-only for a few days. Then:
@@ -198,10 +222,13 @@ configured on the devices. Entities look like
 - mDNS needs the hub on the same network segment as the devices; in Docker
   that means host networking. If discovery cannot work, list devices under
   `[[shelly.device]]` instead (both can be combined).
-- If the devices have a password, set `CASITA_SHELLY_PASSWORD`. A device
-  that refuses the password is retried only every 10 minutes, because newer
-  firmware throttles all clients after repeated failed logins. Restart the
-  hub after fixing the password.
+- If the devices have a password, set `CASITA_SHELLY_PASSWORD` **and list
+  each of them under `[[shelly.device]]`** with a fixed address. The hub does
+  not log in to a device it only found via mDNS: anyone on the network can
+  announce a "Shelly" and use the hub's login on a real one.
+- A device that refuses the password is retried only every 10 minutes,
+  because newer firmware throttles all clients after repeated failed logins.
+  Restart the hub after fixing the password.
 - While read-only the hub only ever calls `Shelly.GetDeviceInfo`,
   `Shelly.GetConfig` and `Shelly.GetStatus`. Commands add `Switch.Set`,
   `Switch.Toggle`, `Cover.Open`, `Cover.Close`, `Cover.Stop` and
@@ -378,7 +405,9 @@ set up (see [Notifications](#notifications)).
   the picture is in the dashboard. iPhones show the text only.
 - **Pictures are served at `/pictures/<id>` without the token**, because a
   phone showing a notification cannot send one. The id is 32 random
-  characters and is only handed out in the notification itself. The hub
+  characters and is only handed out in the push message and, to requests
+  with the token, in `GET /notifications`. So the dashboard shows pictures
+  only in a browser that has the token. The hub
   keeps the newest 50 pictures and deletes them with the history.
 - **A wrong password is retried only every 10 minutes**, because cameras
   lock an account after a few failed logins. After fixing the password,
@@ -450,7 +479,7 @@ Default address `0.0.0.0:8080`.
 | `GET /commands?limit=` | audit log of command attempts, newest first |
 | `GET /automations` | each automation, how often and when it last fired |
 | `GET /rooms` | entities grouped into rooms, as the dashboard shows them |
-| `GET /notifications?limit=` | notifications, newest first |
+| `GET /notifications?limit=` | notifications, newest first; `picture` ids only with the token |
 | `GET /pictures/{id}` | the JPEG that came with a notification; no token, the id is the secret |
 | `GET /push/key` | whether Web Push is on, and the public key to subscribe with |
 | `GET /ws` | WebSocket: a snapshot, then every change |
@@ -490,8 +519,22 @@ WebSocket messages:
 
 `change` is one of `added`, `info`, `state`, `availability`.
 
-Reading needs no authentication. Keep the API on your LAN or behind
-Tailscale.
+Reading needs no authentication, except for camera pictures. Keep the API on
+your LAN or behind Tailscale.
+
+So that a website open in your browser cannot read the hub, it answers only
+to names that cannot belong to a website: addresses, names without a dot,
+`.local`, `.lan`, `.internal`, `.home.arpa` and Tailscale's `.ts.net`. For
+any other name (`403`, code `unknown_host`), for example a FRITZ!Box's or a
+reverse proxy's, add it to the config:
+
+```toml
+[api]
+allowed_hosts = ["pi.fritz.box"]
+```
+
+`/ws` additionally refuses browsers that come from another page, and takes at
+most 64 clients.
 
 ## Commands
 
@@ -620,9 +663,9 @@ internet is down.
 - **Automations** lists the rules with their last run, and the command log.
 - **Settings** holds the API token, notifications and the hub's state.
 
-Without a token the dashboard only shows. To control devices, enter the
-value of `CASITA_API_TOKEN` once under Settings; it is kept in that
-browser's local storage.
+Without a token the dashboard only shows, and leaves out camera pictures. To
+control devices, enter the value of `CASITA_API_TOKEN` once under Settings;
+it is kept in that browser's local storage.
 
 Rooms come from the config file:
 
@@ -736,7 +779,9 @@ when it is back. Without it there are none.
    one hub only.
 3. Set `CASITA_API_TOKEN` (the Docker setup script generates one) and
    `read_only = false`, then restart. The hub refuses to start writable
-   without a token.
+   without a token. Enter it in the dashboard on its HTTPS address (see
+   [Notifications](#notifications)): over plain `http://` the token travels
+   readable through your network with every command.
 4. Try one command from the dashboard (or with `curl`) and check the
    command log.
 
@@ -770,7 +815,9 @@ casita --config casita.toml --record ./recorded
 ```
 
 appends every raw inbound device message to `./recorded/<adapter>.jsonl`.
-These captures are what the test fixtures should be built from.
+These captures are what the test fixtures should be built from. They hold no
+passwords but are private (home coordinates, Wi-Fi name, addresses, when
+someone was at the door): replace such values before publishing any of it.
 
 ## Development
 

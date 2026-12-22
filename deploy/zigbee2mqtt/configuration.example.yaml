@@ -1,6 +1,7 @@
 # Copied to deploy/zigbee2mqtt/data/configuration.yaml by deploy/setup.sh.
 # Zigbee2MQTT rewrites that file itself (network key, paired devices), so the
-# copy is not kept in git. MQTT user and password come from compose.yaml.
+# copy is not kept in git. MQTT user and password, the frontend's login token
+# and `enable_external_js: false` come from compose.yaml.
 version: 5
 mqtt:
   base_topic: zigbee2mqtt

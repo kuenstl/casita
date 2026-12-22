@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use hub_core::body::LimitedBody;
 use hub_core::config::WeatherConfig;
 use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
@@ -29,6 +30,8 @@ const TICK: Duration = Duration::from_secs(30);
 /// forecast that old must not keep an awning out.
 const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// An answer is a few kilobytes.
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WeatherError {
@@ -40,6 +43,8 @@ pub enum WeatherError {
     Request(#[source] reqwest::Error),
     #[error("the weather service answered {status}: {detail}")]
     Refused { status: u16, detail: String },
+    #[error("the weather service sent far more than a forecast")]
+    TooLarge,
     #[error(transparent)]
     Nowcast(#[from] NowcastError),
 }
@@ -129,14 +134,18 @@ impl WeatherAdapter {
     }
 
     async fn fetch(&self) -> Result<Nowcast, WeatherError> {
-        let response = self
+        let mut response = self
             .client
             .get(&self.url)
             .send()
             .await
             .map_err(WeatherError::Request)?;
         let status = response.status();
-        let body = response.text().await.map_err(WeatherError::Request)?;
+        let mut body = LimitedBody::new(MAX_ANSWER_BYTES);
+        while let Some(chunk) = response.chunk().await.map_err(WeatherError::Request)? {
+            body.push(&chunk).map_err(|_| WeatherError::TooLarge)?;
+        }
+        let body = body.into_text();
         if let Some(recorder) = &self.recorder {
             recorder.record(ADAPTER, "nowcast", body.as_bytes());
         }

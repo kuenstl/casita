@@ -27,6 +27,24 @@ const STABLE_AFTER: Duration = Duration::from_secs(10);
 /// duplicates is still served by another task.
 const DUPLICATE_RETRY: Duration = Duration::from_secs(60);
 
+/// What a device task was started for. Two kinds rather than one string:
+/// an announcement on the network may carry any name, and must never pass
+/// for a device from the config file or change where that one connects to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Source {
+    /// The address from the config file.
+    Listed(String),
+    /// The name a device announced over mDNS.
+    Announced(String),
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Listed(name) | Self::Announced(name)) = self;
+        f.write_str(name)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellyOptions {
     /// Devices to connect to regardless of discovery (`host` or `host:port`).
@@ -58,7 +76,7 @@ struct Shared {
     auth_retry: Duration,
     /// Device id to the task key currently serving it. Prevents a device
     /// that is both configured and discovered from being connected twice.
-    claims: Mutex<HashMap<String, String>>,
+    claims: Mutex<HashMap<String, Source>>,
     /// Device part of the entity id to the session that takes its commands.
     routes: Mutex<HashMap<String, mpsc::Sender<CommandRequest>>>,
 }
@@ -122,10 +140,10 @@ impl ShellyAdapter {
         let mut commands = self.commands.take();
         let mut tasks = JoinSet::new();
         // Task key to the channel that tells the task its current address.
-        let mut addresses: HashMap<String, watch::Sender<String>> = HashMap::new();
+        let mut addresses: HashMap<Source, watch::Sender<String>> = HashMap::new();
 
         let mut start =
-            |key: String, address: String, tasks: &mut JoinSet<()>| match addresses.get(&key) {
+            |key: Source, address: String, tasks: &mut JoinSet<()>| match addresses.get(&key) {
                 Some(current) => {
                     current.send_if_modified(|old| {
                         let changed = *old != address;
@@ -145,7 +163,7 @@ impl ShellyAdapter {
             };
 
         for address in &self.static_devices {
-            start(format!("static:{address}"), address.clone(), &mut tasks);
+            start(Source::Listed(address.clone()), address.clone(), &mut tasks);
         }
         loop {
             tokio::select! {
@@ -157,7 +175,7 @@ impl ShellyAdapter {
                         None => std::future::pending().await,
                     }
                 } => match found {
-                    Some(found) => start(found.name, found.address, &mut tasks),
+                    Some(found) => start(Source::Announced(found.name), found.address, &mut tasks),
                     // Discovery ended; keep serving the devices we know.
                     None => discovered = None,
                 },
@@ -191,8 +209,10 @@ fn route_key(device_id: &str) -> String {
 }
 
 /// Keeps one device connected: session, mark unavailable, back off, repeat.
-async fn device_task(shared: Arc<Shared>, key: String, mut address: watch::Receiver<String>) {
+async fn device_task(shared: Arc<Shared>, key: Source, mut address: watch::Receiver<String>) {
     let ctx = &shared.ctx;
+    let listed = matches!(key, Source::Listed(_));
+    let name = key.to_string();
     let mut backoff = shared.backoff.clone();
     let (command_tx, mut commands) = mpsc::channel::<CommandRequest>(8);
     loop {
@@ -203,12 +223,23 @@ async fn device_task(shared: Arc<Shared>, key: String, mut address: watch::Recei
         let mut identified: Option<String> = None;
         let result = run_session(
             &target,
+            listed,
             ctx,
             &mut commands,
             |meta| {
                 let mut claims = shared.claims.lock().unwrap_or_else(|e| e.into_inner());
-                let owner = claims.entry(meta.id.clone()).or_insert_with(|| key.clone());
-                *owner == key
+                match claims.get(&meta.id) {
+                    Some(owner) if *owner != key => Err(SessionError::Duplicate(meta.id.clone())),
+                    // It cannot log in, so it must not claim the device
+                    // and keep out a session that can.
+                    _ if meta.auth_required && !listed && ctx.password.is_some() => {
+                        Err(SessionError::PasswordWithheld)
+                    }
+                    _ => {
+                        claims.insert(meta.id.clone(), key.clone());
+                        Ok(())
+                    }
+                }
             },
             |meta| {
                 identified = Some(meta.id.clone());
@@ -236,7 +267,7 @@ async fn device_task(shared: Arc<Shared>, key: String, mut address: watch::Recei
             }
             Err(err) if err.is_auth_failure() => {
                 let delay = shared.auth_retry;
-                let device = identified.as_deref().unwrap_or(&key);
+                let device = identified.as_deref().unwrap_or(&name);
                 warn!(device, address = %target, "shelly: {err}; retrying in {delay:.0?}");
                 delay
             }
@@ -245,7 +276,7 @@ async fn device_task(shared: Arc<Shared>, key: String, mut address: watch::Recei
                     backoff.reset();
                 }
                 let delay = backoff.next_delay();
-                let device = identified.as_deref().unwrap_or(&key);
+                let device = identified.as_deref().unwrap_or(&name);
                 warn!(device, address = %target, "shelly: {err}; retrying in {delay:.1?}");
                 delay
             }

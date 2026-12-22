@@ -117,7 +117,7 @@ impl Push {
             .post(&subscription.endpoint)
             .header(
                 AUTHORIZATION,
-                self.vapid.authorization(origin, &self.contact, now),
+                self.vapid.authorization(&origin, &self.contact, now),
             )
             .header(CONTENT_ENCODING, "aes128gcm")
             .header(CONTENT_TYPE, "application/octet-stream")
@@ -185,7 +185,7 @@ impl Push {
         }
         let (mut delivered, mut failed) = (0u32, 0u32);
         while let Some(Ok((subscription, outcome))) = sends.join_next().await {
-            let service = subscription.origin().unwrap_or("?").to_owned();
+            let service = subscription.origin().unwrap_or_else(|| "?".into());
             match outcome {
                 Outcome::Delivered => delivered += 1,
                 Outcome::Gone => {

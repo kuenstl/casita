@@ -71,6 +71,9 @@ retention_days = 30
 
 [api]
 listen = "0.0.0.0:8080"
+# Addresses, names without a dot, .local, .lan and Tailscale names always
+# work. List any other name you open the dashboard by.
+# allowed_hosts = ["pi.fritz.box"]
 
 # Automations. While read_only = true they are only evaluated and logged
 # ("dry run"); nothing is sent. See the README for all options.

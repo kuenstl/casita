@@ -470,6 +470,60 @@ async fn a_device_reachable_twice_is_connected_once() {
     hub.stop().await;
 }
 
+/// Anyone can announce a "Shelly". Our answer to its challenge would let
+/// it log in to a real one.
+#[tokio::test]
+async fn an_announced_device_never_gets_a_login() {
+    for lies in [false, true] {
+        let device = plus1pm(0, Some("secret")).await;
+        if lies {
+            device.hide_auth();
+        }
+        let (found, discovered) = mpsc::channel(8);
+        let hub = Hub::start(options(&[], Some("secret")), Some(discovered));
+        for name in ["shellyplus1pm-aabbccddeeff", "static:x", "listed:x"] {
+            let address = device.address();
+            let name = name.into();
+            found.send(Discovered { name, address }).await.unwrap();
+        }
+        until("it was tried", || device.accepted_count() >= 6).await;
+        assert_eq!(device.login_count(), 0, "lies: {lies}");
+        assert!(hub.store.list().is_empty());
+        hub.stop().await;
+    }
+}
+
+/// An announcement must not lead a configured device's connection, and
+/// with it the login, to another address.
+#[tokio::test]
+async fn an_announcement_cannot_redirect_a_listed_device() {
+    let port = plus1pm(0, None).await.stop().await;
+    let listed = format!("127.0.0.1:{port}");
+    let rogue = plus1pm(0, Some("secret")).await;
+    let (found, discovered) = mpsc::channel(8);
+    let hub = Hub::start(
+        options(std::slice::from_ref(&listed), Some("secret")),
+        Some(discovered),
+    );
+    for name in [listed.clone(), format!("static:{listed}")] {
+        let address = rogue.address();
+        found.send(Discovered { name, address }).await.unwrap();
+    }
+    until("the rogue was tried", || rogue.accepted_count() >= 4).await;
+    assert_eq!(rogue.login_count(), 0);
+
+    // The real one still gets its login, though it was announced too.
+    let device = plus1pm(port, Some("secret")).await;
+    let (name, address) = ("shellyplus1pm-aabbccddeeff".into(), device.address());
+    found.send(Discovered { name, address }).await.unwrap();
+    until("the listed device is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    assert_eq!(rogue.login_count(), 0);
+    hub.stop().await;
+}
+
 #[tokio::test]
 async fn unreachable_address_keeps_retrying_quietly() {
     // A port nothing listens on.

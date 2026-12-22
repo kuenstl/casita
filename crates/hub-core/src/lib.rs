@@ -2,6 +2,7 @@
 
 pub mod automation;
 pub mod backoff;
+pub mod body;
 pub mod command;
 pub mod config;
 pub mod entity;

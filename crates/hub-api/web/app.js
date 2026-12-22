@@ -985,7 +985,8 @@ function pushStatus() {
 async function loadNotifications() {
   let data;
   try {
-    data = await api("/notifications?limit=30");
+    // Pictures are only listed for the token.
+    data = await api("/notifications?limit=30", { auth: Boolean(token()) });
   } catch {
     return;
   }
@@ -1014,7 +1015,7 @@ async function loadNotifications() {
 function renderSettings() {
   $("token-state").textContent = token()
     ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern und Benachrichtigungen verwalten."
-    : "Ohne Token zeigt das Dashboard nur an. Das Token wird nur in diesem Browser gespeichert.";
+    : "Ohne Token zeigt das Dashboard nur an, und Kamerabilder fehlen. Das Token wird nur in diesem Browser gespeichert.";
   $("token-remove").hidden = !token();
   $("push-state").textContent = pushStatus();
   $("push-test").hidden = !token();
@@ -1057,12 +1058,14 @@ $("token-form").addEventListener("submit", (event) => {
   $("token").value = "";
   toast("Token in diesem Browser gespeichert.");
   refreshPush();
+  loadNotifications();
 });
 
 $("token-remove").addEventListener("click", () => {
   localStorage.removeItem(TOKEN_KEY);
   toast("Token aus diesem Browser entfernt.");
   renderSettings();
+  loadNotifications();
 });
 
 $("push-toggle").addEventListener("click", async (event) => {

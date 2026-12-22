@@ -23,6 +23,8 @@ struct State {
     config: Mutex<Value>,
     status: Mutex<Map<String, Value>>,
     password: Option<String>,
+    logins: AtomicUsize,
+    hide_auth: AtomicBool,
     calls: Mutex<Vec<String>>,
     /// Outboxes of clients that have sent a request (and so told us their src).
     clients: Mutex<Vec<(u64, String, mpsc::UnboundedSender<String>)>>,
@@ -95,6 +97,8 @@ impl FakeShelly {
             config: Mutex::new(config),
             status: Mutex::new(status.as_object().cloned().unwrap_or_default()),
             password: password.map(str::to_owned),
+            logins: AtomicUsize::new(0),
+            hide_auth: AtomicBool::new(false),
             calls: Mutex::default(),
             clients: Mutex::default(),
             next_connection: AtomicU64::new(0),
@@ -118,6 +122,17 @@ impl FakeShelly {
     /// `ip:port`, as it would appear in the hub's config.
     pub fn address(&self) -> String {
         self.addr.to_string()
+    }
+
+    /// How many requests came with an answer to a login challenge.
+    pub fn login_count(&self) -> usize {
+        self.state.logins.load(Ordering::SeqCst)
+    }
+
+    /// Makes the device claim that it needs no password, and ask for one
+    /// all the same.
+    pub fn hide_auth(&self) {
+        self.state.hide_auth.store(true, Ordering::SeqCst);
     }
 
     pub fn port(&self) -> u16 {
@@ -272,6 +287,9 @@ async fn serve(stream: TcpStream, state: Arc<State>, mut stop: watch::Receiver<b
 fn respond(state: &State, request: &Value, issued: &mut Option<Issued>) -> Value {
     let method = request["method"].as_str().unwrap_or_default();
     state.calls.lock().unwrap().push(method.to_owned());
+    if request["auth"].is_object() {
+        state.logins.fetch_add(1, Ordering::SeqCst);
+    }
     let mut reply = json!({"id": request["id"], "src": state.id(), "dst": request["src"]});
 
     // Like a real device, GetDeviceInfo is the one method open to everyone.
@@ -304,7 +322,12 @@ fn respond(state: &State, request: &Value, issued: &mut Option<Issued>) -> Value
         }
     }
     match method {
-        "Shelly.GetDeviceInfo" => reply["result"] = state.info.clone(),
+        "Shelly.GetDeviceInfo" => {
+            reply["result"] = state.info.clone();
+            if state.hide_auth.load(Ordering::SeqCst) {
+                reply["result"]["auth_en"] = json!(false);
+            }
+        }
         "Shelly.GetConfig" => reply["result"] = state.config.lock().unwrap().clone(),
         "Shelly.GetStatus" => reply["result"] = Value::Object(state.status.lock().unwrap().clone()),
         _ => match command(state, method, &request["params"]) {

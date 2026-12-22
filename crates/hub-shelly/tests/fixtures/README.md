@@ -13,4 +13,5 @@ names were already anonymised there.
 | `auth_challenge.json` | Shelly Plus 2PM | a full 401 response frame |
 
 Replace or extend them with captures from your own devices
-(`--record <dir>`, then see `<dir>/shelly.jsonl`).
+(`--record <dir>`, then see `<dir>/shelly.jsonl`). This repository is public:
+first replace `lat`, `lon`, `ssid`, `mac`, addresses, server and user names.

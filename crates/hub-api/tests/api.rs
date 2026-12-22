@@ -86,6 +86,7 @@ async fn app(name: &str) -> TestApp {
             history,
             commands: CommandRouter::new(store.clone(), CommandGate::new(true)),
             api_token: None,
+            allowed_hosts: Default::default(),
             automations: AutomationBoard::default(),
             rooms: Default::default(),
             notifier: Default::default(),
@@ -773,6 +774,100 @@ async fn a_picture_is_served_to_whoever_knows_its_id() {
         let response = router(app.state.clone()).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
+}
+
+/// The id is all it takes to fetch a picture, and the list is open to
+/// everyone on the network.
+#[tokio::test]
+async fn picture_ids_are_listed_only_with_the_token() {
+    let mut app = app("picture-ids").await;
+    let id = "0123456789abcdef0123456789abcdef";
+    let mut notification = app.state.notifier.send("camera", "Person erkannt", "Tür");
+    notification.picture = Some(id.into());
+    let history = &app.state.history;
+    history
+        .write_picture(id, Timestamp(1), &[0xFF, 0xD8, 0xFF])
+        .await
+        .unwrap();
+    history.write_notification(&notification).await.unwrap();
+
+    let list = async |app: &TestApp, token| {
+        let (status, body) = send(app, Method::GET, "/notifications", token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["notifications"][0]["title"], "Person erkannt");
+        body["notifications"][0]["picture"].clone()
+    };
+    // Without a token configured nobody can prove anything.
+    assert_eq!(list(&app, Some("s3cret")).await, Value::Null);
+    app.state.api_token = Some("s3cret".into());
+    assert_eq!(list(&app, None).await, Value::Null);
+    assert_eq!(list(&app, Some("wrong")).await, Value::Null);
+    assert_eq!(list(&app, Some("s3cret")).await, id);
+}
+
+#[tokio::test]
+async fn requests_for_another_host_name_are_refused() {
+    let mut app = app("hosts").await;
+    app.state.allowed_hosts = ["hub.example".to_owned()].into();
+    for (host, expected) in [
+        ("192.168.1.5:8080", StatusCode::OK),
+        ("pi.local:8080", StatusCode::OK),
+        ("hub.example", StatusCode::OK),
+        ("evil.example:8080", StatusCode::FORBIDDEN),
+    ] {
+        for path in ["/", "/entities", "/notifications"] {
+            let request = Request::builder()
+                .uri(path)
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let response = router(app.state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{host}{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn websocket_refuses_other_websites_and_too_many_clients() {
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let app = app("ws-origin").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(listener, app.state.clone()));
+    let connect = async |origin: Option<String>| {
+        let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
+        if let Some(origin) = origin {
+            let headers = request.headers_mut();
+            headers.insert("origin", origin.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((socket, _)) => Ok(socket),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(other) => panic!("{other}"),
+        }
+    };
+
+    let foreign = connect(Some("https://evil.example".into())).await;
+    assert_eq!(foreign.err(), Some(403));
+    let mut clients = vec![connect(Some(format!("http://{address}"))).await.unwrap()];
+    while clients.len() < 64 {
+        clients.push(connect(None).await.unwrap());
+    }
+    assert_eq!(connect(None).await.err(), Some(503));
+    // A client that leaves makes room for another.
+    drop(clients.pop());
+    timeout(Duration::from_secs(5), async {
+        while connect(None).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the place is free again");
+
+    drop(clients);
+    app.trigger.trigger();
+    let _ = timeout(Duration::from_secs(5), server).await.unwrap();
 }
 
 #[tokio::test]
