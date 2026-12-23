@@ -3,9 +3,11 @@
 //! from a camera; it changes nothing on it.
 
 mod adapter;
+pub mod dhip;
 pub mod digest;
 mod events;
 mod md5;
+pub mod still;
 
-pub use adapter::{Camera, CameraAdapter, CameraError, CameraOptions, CameraSpec};
+pub use adapter::{Camera, CameraAdapter, CameraError, CameraOptions, CameraSpec, Protocol};
 pub use events::{Event, EventParser};

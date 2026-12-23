@@ -356,3 +356,35 @@ Short notes on design choices, newest last.
     per camera. An automation on `camera.<id>.person` can do anything else.
 103. **The camera password comes from `CASITA_CAMERA_PASSWORD`**, one for
     all cameras; the user name may differ per camera in the file.
+104. **Cameras without a web interface are followed over the app protocol
+    (DHIP on port 37777).** Chosen by the user after finding port 80
+    closed on the P5D-5F-PV. Dahua does not document it; two open
+    projects are the reference. Both framings are spoken (see 109).
+105. **Pictures for app-protocol cameras come from the video stream, by
+    running `ffmpeg`.** Neither reference shows a way to fetch a still
+    over DHIP, and decoding H.264/H.265 in Rust would mean a large
+    dependency. The user agreed to `ffmpeg` as an external program: the
+    hub starts it once per detected person for one frame and stops it
+    after 12 seconds at the latest. No Rust dependency is added (tokio's
+    `process` feature only). Without `ffmpeg` the text still goes.
+107. **The Docker image takes a static `ffmpeg` from
+    `mwader/static-ffmpeg:7.1.1`.** The runtime image is distroless, so
+    there is no package manager to install one with. This is a third
+    party's build, pinned by version; it makes the image larger.
+108. **The RTSP password is in `ffmpeg`'s command line.** `ffmpeg` takes
+    the login only as part of the address. Inside the container nobody
+    else can list processes; on a shared machine it could be read while
+    the picture is taken. `ffmpeg`'s messages are stripped of it before
+    they are logged.
+106. **`--check-camera` exists because this cannot be tested from
+    here.** It logs in, asks for the model (a read) and prints events for
+    a minute, so the first contact with a real camera gives something to
+    look at instead of a silent tile.
+109. **The app protocol is spoken in both framings, DVRIP first.** The
+    real P5D-5F-PV ignores DHIP (no answer at all) and answers the older
+    binary login. Asking for the realm over DVRIP sends nothing secret, so
+    when that goes unanswered or the camera hangs up, DHIP is tried on a
+    fresh connection; a refused password is never retried in the other
+    framing. DVRIP first, because the one camera known answers it, and a
+    DHIP camera loses at most 3 seconds per connection. No setting: the
+    hub finds out by itself, and `--check-camera` says which it used.

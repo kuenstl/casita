@@ -356,6 +356,59 @@ host = "192.168.1.70"    # give the camera a fixed address in your router
 # notify = true          # false: sensors only, no notification
 ```
 
+### Cameras without a web page
+
+Some Dahua models, the P5D-5F-PV among them, answer only to the DMSS app:
+port 80 is closed, port 37777 is open. For those the hub can speak the
+app's own protocol:
+
+```toml
+[[camera]]
+name = "Haustür"
+host = "192.168.1.70"    # port 37777 unless you add one
+protocol = "app"
+```
+
+Try it by hand first. This logs in, prints every event the camera sends
+for a minute and changes nothing:
+
+```sh
+CASITA_CAMERA_PASSWORD='...' casita --check-camera 192.168.1.70
+# another account: --check-camera viewer@192.168.1.70
+# with Docker: docker compose run --rm casita --check-camera 192.168.1.70
+```
+
+Walk past the camera while it runs. Lines marked "counts as a person" are
+what raises the notification; if a person shows up as a different event,
+the line below it shows what the camera calls it.
+
+- **The picture is cut from the video stream.** The app protocol hands
+  out events, not stills. When a person is detected the hub runs `ffmpeg`
+  once to take one frame from `rtsp://<camera>:554` (the main stream,
+  scaled to 1280 wide). That takes two to three seconds, so the picture
+  is that much later than the event. The Docker image brings `ffmpeg`
+  along; without Docker, install it (`sudo apt install ffmpeg`). Without
+  it the notification goes out as text.
+- While `ffmpeg` runs, the camera's address with the password is in its
+  command line, visible to anyone who can list processes on the Pi (inside
+  the container: nobody else). It is kept out of the hub's log.
+- **Dahua does not describe this protocol.** It follows two open projects
+  that speak it (the Home Assistant Dahua integration and DahuaConsole).
+  It comes in two framings, and the hub tries both: the older binary
+  login (DVRIP) first, then the newer one (DHIP). The P5D-5F-PV
+  (firmware 2.860) answers only DVRIP; with it, login, the event
+  subscription and keep-alive were tried on the real camera. A person
+  event, and the picture, have not been seen on it yet. A firmware update
+  can change all of this.
+- The password is not sent; the camera gets a hash of it mixed with a
+  number it chose (MD5, which is what the camera asks for). Events travel
+  unencrypted on the home network.
+- Everything else is as with the web interface: the two sensors, one
+  notification a minute, a wrong password retried every 10 minutes, and a
+  camera that is silent for 20 seconds counts as unreachable.
+
+### Password and behaviour
+
 The password comes from `CASITA_CAMERA_PASSWORD` (one for all cameras).
 Better than the admin account: create a user on the camera that may only
 view, and use that.

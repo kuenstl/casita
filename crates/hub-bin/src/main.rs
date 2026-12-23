@@ -8,10 +8,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use hub_api::{AppState, PushInfo};
 use hub_automation::{Engine, OfflineAlerts, SystemClock, parse_rules};
-use hub_camera::{CameraAdapter, CameraOptions, CameraSpec};
+use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{CommandGate, CommandRouter};
-use hub_core::config::{Config, ENV_VAPID_PRIVATE_KEY, LogLevel};
+use hub_core::config::{
+    CameraProtocol, Config, ENV_CAMERA_PASSWORD, ENV_VAPID_PRIVATE_KEY, LogLevel,
+};
 use hub_core::notify::Notifier;
 use hub_core::record::Recorder;
 use hub_core::shutdown::{self, Shutdown};
@@ -39,6 +41,10 @@ Options:
       --healthcheck    Ask the running hub's /health and exit 0 if it answers
       --generate-vapid-key
                        Print a new key for CASITA_VAPID_PRIVATE_KEY and exit
+      --check-camera [user@]host[:port]
+                       Log in to a camera over its app protocol (port 37777,
+                       password from CASITA_CAMERA_PASSWORD), print the
+                       events it sends for a minute and exit
   -h, --help           Show this help
   -V, --version        Show version";
 
@@ -51,6 +57,10 @@ enum Cli {
         config: PathBuf,
     },
     GenerateVapidKey,
+    CheckCamera {
+        user: String,
+        host: String,
+    },
     Help,
     Version,
 }
@@ -64,6 +74,17 @@ fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>
             "-h" | "--help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
             "--generate-vapid-key" => return Ok(Cli::GenerateVapidKey),
+            "--check-camera" => {
+                let target = args.next().context("--check-camera needs an address")?;
+                let (user, host) = target.split_once('@').unwrap_or(("admin", &target));
+                if user.is_empty() || host.is_empty() {
+                    bail!("--check-camera needs [user@]host[:port]");
+                }
+                return Ok(Cli::CheckCamera {
+                    user: user.to_owned(),
+                    host: host.to_owned(),
+                });
+            }
             "-c" | "--config" => {
                 let path = args.next().context("--config needs a path")?;
                 config = Some(path.into());
@@ -346,6 +367,10 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
                 .cameras
                 .iter()
                 .map(|camera| CameraSpec {
+                    protocol: match camera.protocol {
+                        CameraProtocol::Http => Protocol::Http,
+                        CameraProtocol::App => Protocol::Dhip,
+                    },
                     id: camera.device_id().to_owned(),
                     name: camera.name.clone(),
                     host: camera.host.clone(),
@@ -510,6 +535,24 @@ async fn main() -> ExitCode {
                 }
             };
         }
+        Cli::CheckCamera { user, host } => {
+            let Some(password) = std::env::var(ENV_CAMERA_PASSWORD)
+                .ok()
+                .filter(|password| !password.is_empty())
+            else {
+                eprintln!("error: set {ENV_CAMERA_PASSWORD} to the camera's password first");
+                return ExitCode::from(2);
+            };
+            println!("Connecting to {host} as {user} ...");
+            let say = |line: String| println!("{line}");
+            return match hub_camera::dhip::check(&host, &user, &password, 60, say).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    println!("Failed: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Cli::Run { config, record } => (config, record),
         Cli::Healthcheck { .. } => unreachable!("handled above"),
     };
@@ -604,6 +647,24 @@ mod tests {
         assert!(parse_args(args(&["--nope"]), None).is_err());
         assert!(parse_args(args(&["--config"]), None).is_err());
         assert!(parse_args(args(&["--record"]), None).is_err());
+    }
+
+    #[test]
+    fn check_camera_takes_an_address_and_maybe_a_user() {
+        let target = |list: &[&str]| match parse_args(args(list), None).unwrap() {
+            Cli::CheckCamera { user, host } => (user, host),
+            _ => panic!("expected check-camera"),
+        };
+        assert_eq!(
+            target(&["--check-camera", "192.168.1.70"]),
+            ("admin".into(), "192.168.1.70".into())
+        );
+        assert_eq!(
+            target(&["--check-camera", "viewer@cam:37777"]),
+            ("viewer".into(), "cam:37777".into())
+        );
+        assert!(parse_args(args(&["--check-camera"]), None).is_err());
+        assert!(parse_args(args(&["--check-camera", "@cam"]), None).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hub_camera::digest::{Challenge, field};
-use hub_camera::{CameraAdapter, CameraOptions, CameraSpec};
+use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::entity::{EntityId, EntityState};
 use hub_core::notify::{Notification, Notifier};
 use hub_core::shutdown::{self, ShutdownTrigger};
@@ -194,9 +194,11 @@ impl Rig {
                 name: "Haustür".into(),
                 host,
                 user: USER.into(),
+                protocol: Protocol::Http,
                 notify,
             }],
             password: password.into(),
+            ffmpeg: String::new(),
             fast: true,
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None).unwrap();
