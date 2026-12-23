@@ -444,9 +444,8 @@ use up one of the camera's connections. The last lines are the result:
   It comes in two framings, and the hub tries both: the older binary
   login (DVRIP) first, then the newer one (DHIP). The P5D-5F-PV
   (firmware 2.860) answers only DVRIP; with it, login, the event
-  subscription, keep-alive and the picture were tried on the real camera.
-  A person event has not been seen on it yet. A firmware update
-  can change all of this.
+  subscription, keep-alive, a person event and the picture were tried on
+  the real camera. A firmware update can change all of this.
 - The password is not sent; the camera gets a hash of it mixed with a
   number it chose (MD5, which is what the camera asks for). Events travel
   unencrypted on the home network.

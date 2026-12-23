@@ -757,7 +757,8 @@ tried on the Dahua P5D-5F-PV, whose local interface is unconfirmed.
 
 Status: **implemented**. Login, event subscription and keep-alive tried
 on the real P5D-5F-PV (firmware 2.860, 2026-12-20), the picture too
-(2026-12-23, both lenses); a person event not yet.
+and a person event (2026-12-23, both lenses' pictures). The whole way from
+a person to the notification on the phone not yet.
 
 - Found at home: the P5D-5F-PV has no web interface (80 closed, no ONVIF);
   only 37777 (app protocol) and 554 (video) are open, and DMSS has no
@@ -783,7 +784,8 @@ on the real P5D-5F-PV (firmware 2.860, 2026-12-20), the picture too
   `snapManager.snapshot` answers `true` but sends nothing back;
   `snapManager.attachFileProc` answers "internal error" to every parameter
   set tried (the documented HTTP form `Flags`/`Events`/`channel`).
-- Unknown until tried: which event it sends for a person.
+- For a person walking past it sends `SmartMotionHuman`, `Start` and, 37
+  seconds later, `Stop`; `VideoMotion` came 5 seconds after the person.
 - Port 554 wants TLS (setting `MediaEncrypt.RTSPOverTls`, on) and resets
   every plain connection. Inside TLS it answers only `rtsp://` addresses
   and ignores `rtsps://`, which is what `ffmpeg` asks for over TLS. Hence
@@ -800,7 +802,8 @@ on the real P5D-5F-PV (firmware 2.860, 2026-12-20), the picture too
 Status: **step 1 done at night** (2026-12-23), the run by day is still to
 come. Both main streams: H.265, 2880x1620, 15 pictures/s, 0.5 and 0.8
 Mbit/s, a key frame every 2 seconds, no sound; sub streams H.264, 640x360.
-One run was steady (longest pause 0.3 s). The run before it, while the same
+Two runs were steady, for 1 and 5 minutes (longest pause 0.3 s). The run
+before them, while the same
 computer was compiling, had both main streams pause for 10 seconds at once
 and one sub stream not start; the cause is not known, so step 2 has to
 cope with such a pause.
