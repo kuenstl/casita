@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 hub-core.workspace = true
 
+bytes.workspace = true
 getrandom = "0.4"
 reqwest.workspace = true
 serde_json.workspace = true

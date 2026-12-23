@@ -810,6 +810,12 @@ cope with such a pause.
 Goal: Casita replaces the DMSS app, so that the camera can be cut off from
 the internet (first in the router, later in a VLAN of its own).
 
+Status of step 2: **implemented** (2026-12-23) and run on the real camera for
+45 seconds: both lenses, a piece every half second, 11 seconds kept in 0.8
+and 1.2 MB, a picture in 0.4 seconds; about 1 % of a desktop's processor per
+lens. Not yet tried: on the Pi, over days, and through a real break.
+The video is `hev1`; Safari wants `hvc1`, to be seen to in step 3.
+
 1. Check the video at home with `casita --check-camera`, by day and at
    night. Everything below depends on port 554 holding up. If it does not,
    stop here and decide anew; video over port 37777 would be the next idea.

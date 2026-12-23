@@ -7,6 +7,7 @@ pub mod check;
 pub mod dhip;
 pub mod digest;
 mod events;
+mod live;
 mod md5;
 pub mod relay;
 pub mod still;

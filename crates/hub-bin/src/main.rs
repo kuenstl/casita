@@ -387,6 +387,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
                     host: camera.host.clone(),
                     user: camera.user.clone(),
                     notify: camera.notify,
+                    lenses: camera.lenses,
                 })
                 .collect(),
             password: config
