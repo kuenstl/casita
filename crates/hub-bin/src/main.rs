@@ -23,7 +23,7 @@ use hub_mqtt::MqttClient;
 use hub_notify::{Push, VapidKey};
 use hub_radio::{RadioAdapter, RadioOptions};
 use hub_shelly::{ShellyAdapter, ShellyOptions};
-use hub_somfy::SomfyAdapter;
+use hub_somfy::{SomfyAdapter, SomfyOptions};
 use hub_weather::WeatherAdapter;
 use hub_z2m::Z2mAdapter;
 use tokio::task::JoinSet;
@@ -314,18 +314,25 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     }
 
     if config.somfy.enabled {
-        let mqtt = mqtt.clone().context("somfy needs an [mqtt] section")?;
-        let mut adapter =
-            SomfyAdapter::new(store.clone(), &config.somfy.root_topic, recorder.clone());
+        let host = config.somfy.host.clone().context("somfy needs a host")?;
+        info!(%host, "somfy adapter started");
+        let options = SomfyOptions {
+            id: config.somfy.id.clone(),
+            host,
+            http_port: config.somfy.http_port,
+            ws_port: config.somfy.ws_port,
+            timing: hub_somfy::Timing::default(),
+        };
+        let mut adapter = SomfyAdapter::new(store.clone(), options, recorder.clone())
+            .context("cannot start the somfy adapter")?;
         if !gate.is_read_only() {
-            adapter = adapter.with_commands(&commands, Arc::new(mqtt.clone()));
+            adapter = adapter.with_commands(&commands);
         }
         let shutdown = shutdown.clone();
         tasks.spawn(async move {
-            adapter.run(&mqtt, shutdown).await;
+            adapter.run(shutdown).await;
             "somfy"
         });
-        info!(root_topic = %config.somfy.root_topic, "somfy adapter started");
     }
 
     if !config.radios.is_empty() {

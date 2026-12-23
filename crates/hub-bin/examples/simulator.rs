@@ -1,5 +1,6 @@
 //! A pretend house for trying the hub without real devices: an MQTT broker
-//! with a simulated Zigbee2MQTT bridge, and one fake Shelly Plus 1PM.
+//! with a simulated Zigbee2MQTT bridge, one fake Shelly Plus 1PM and a fake
+//! ESPSomfy-RTS bridge with two shades.
 //!
 //! ```sh
 //! cargo run -p hub-bin --example simulator
@@ -13,6 +14,7 @@ use std::time::Duration;
 
 use hub_mqtt::mock_broker::MockBroker;
 use hub_shelly::fake_device::FakeShelly;
+use hub_somfy::fake_bridge::FakeBridge;
 use serde_json::{Value, json};
 
 const Z2M_DEVICES: &str = include_str!("../../hub-z2m/tests/fixtures/bridge_devices.json");
@@ -34,6 +36,8 @@ struct Shade {
     /// Percent closed, as the bridge counts.
     position: i16,
     target: i16,
+    /// The last listing pushed.
+    reported: Value,
 }
 
 impl Shade {
@@ -45,6 +49,7 @@ impl Shade {
             flip_position,
             position: 0,
             target: 0,
+            reported: Value::Null,
         }
     }
 
@@ -58,54 +63,49 @@ impl Shade {
         }
     }
 
-    fn publish(&self, broker: &MockBroker, field: &str, value: impl ToString) {
-        let topic = format!("somfy/shades/{}/{field}", self.id);
-        broker.publish(&topic, value.to_string(), true);
+    /// As the bridge lists it.
+    fn listing(&self) -> Value {
+        json!({
+            "shadeId": self.id,
+            "name": self.name,
+            "shadeType": self.shade_type,
+            "flipCommands": false,
+            "flipPosition": self.flip_position,
+            "position": self.transform(self.position),
+            "target": self.transform(self.target),
+            "direction": (self.target - self.position).signum(),
+        })
     }
 
-    fn announce(&self, broker: &MockBroker) {
-        self.publish(broker, "shadeId", self.id);
-        self.publish(broker, "name", self.name);
-        self.publish(broker, "shadeType", self.shade_type);
-        self.publish(broker, "flipPosition", self.flip_position);
-        self.publish_state(broker);
-    }
-
-    fn publish_state(&self, broker: &MockBroker) {
-        let direction = (self.target - self.position).signum();
-        self.publish(broker, "position", self.transform(self.position));
-        self.publish(broker, "direction", direction);
-        self.publish(broker, "target", self.transform(self.target));
-    }
-
-    fn command(&mut self, topic: &str, payload: &str) {
-        let Some(command) = topic.strip_prefix(&format!("somfy/shades/{}/", self.id)) else {
+    /// Takes the query of a `/shadeCommand` request.
+    fn command(&mut self, query: &str) {
+        let Some(command) = query.strip_prefix(&format!("shadeId={}&", self.id)) else {
             return;
         };
-        let Ok(value) = payload.trim().parse::<i16>() else {
-            return;
-        };
-        match command {
-            "direction/set" if value < 0 => self.target = 0,
-            "direction/set" if value > 0 => self.target = 100,
+        match command.split_once('=') {
+            Some(("command", "up")) => self.target = 0,
+            Some(("command", "down")) => self.target = 100,
             // The "My" button: stop, or from rest go to the favourite.
-            "direction/set" if self.target != self.position => self.target = self.position,
-            "direction/set" => self.target = 50,
-            "target/set" if (0..=100).contains(&value) => self.target = self.transform(value),
+            Some(("command", "my")) if self.target != self.position => self.target = self.position,
+            Some(("command", "my")) => self.target = 50,
+            Some(("target", target)) => {
+                if let Ok(target @ 0..=100) = target.parse() {
+                    self.target = self.transform(target);
+                }
+            }
             _ => {}
         }
     }
 
     /// One tick of travel.
-    fn step(&mut self, broker: &MockBroker) {
-        if self.position == self.target {
-            // Also reports a stop asked for since the last tick.
-            self.publish(broker, "direction", 0);
-            return;
+    fn step(&mut self, bridge: &FakeBridge) {
+        self.position += (self.target - self.position).clamp(-20, 20);
+        let listing = self.listing();
+        // Also reports a stop asked for since the last tick.
+        if self.reported != listing {
+            bridge.move_shade(self.id, listing.clone());
+            self.reported = listing;
         }
-        let travel = (self.target - self.position).clamp(-20, 20);
-        self.position += travel;
-        self.publish_state(broker);
     }
 }
 
@@ -114,7 +114,9 @@ async fn main() {
     let mut ports = std::env::args()
         .skip(1)
         .map(|p| p.parse::<u16>().expect("port number"));
-    let (mqtt_port, shelly_port) = (ports.next().unwrap_or(1883), ports.next().unwrap_or(8081));
+    let mut port = |default| ports.next().unwrap_or(default);
+    let (mqtt_port, shelly_port) = (port(1883), port(8081));
+    let (somfy_http_port, somfy_ws_port) = (port(8082), port(8083));
 
     let broker = MockBroker::start_with(mqtt_port, None).await;
     broker.publish("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#, true);
@@ -144,16 +146,14 @@ async fn main() {
         Shade::new(1, "Bedroom shade", 0, false),
         Shade::new(2, "Terrace awning", 3, true),
     ];
-    broker.publish("somfy/status", "online", true);
-    for shade in &shades {
-        shade.announce(&broker);
-    }
+    let listing = shades.iter().map(Shade::listing).collect();
+    let somfy = FakeBridge::start_with(somfy_http_port, somfy_ws_port, listing).await;
     println!(
         "# simulator running; use this as casita.toml:\n\
          read_only = true\n\
          [mqtt]\nhost = \"127.0.0.1\"\nport = {}\n\
          [z2m]\nenabled = true\n\
-         [somfy]\nenabled = true\n\
+         [somfy]\nenabled = true\nhost = \"127.0.0.1\"\nhttp_port = {}\nws_port = {}\n\
          [shelly]\nenabled = true\nmdns = false\n\
          [[shelly.device]]\nhost = \"{}\"\n\
          [[automation]]\nname = \"Fan on when humid\"\n\
@@ -171,11 +171,13 @@ async fn main() {
          [[room]]\nname = \"Bedroom\"\nmembers = [\"somfy.somfy.shade_1\"]\n\
          [[room]]\nname = \"Terrace\"\nmembers = [\"somfy.somfy.shade_2\"]",
         broker.port(),
+        somfy.http_port(),
+        somfy.ws_port(),
         shelly.address()
     );
 
     let mut tick = 0u32;
-    let (mut seen_publishes, mut seen_calls) = (0, 0);
+    let (mut seen_publishes, mut seen_calls, mut seen_presses) = (0, 0, 0);
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         tick += 1;
@@ -219,16 +221,20 @@ async fn main() {
                     let report = json!({ "state": state, "position": blind });
                     broker.publish("zigbee2mqtt/living blind", report.to_string(), true);
                 }
-                _ => {
-                    for shade in &mut shades {
-                        shade.command(topic, &String::from_utf8_lossy(payload));
-                    }
-                }
+                _ => {}
             }
         }
         seen_publishes = published.len();
+        let presses = somfy.commands();
+        for press in &presses[seen_presses..] {
+            eprintln!("COMMAND to the Somfy bridge: {press}");
+            for shade in &mut shades {
+                shade.command(press);
+            }
+        }
+        seen_presses = presses.len();
         for shade in &mut shades {
-            shade.step(&broker);
+            shade.step(&somfy);
         }
         let calls = shelly.calls();
         for call in calls[seen_calls..]

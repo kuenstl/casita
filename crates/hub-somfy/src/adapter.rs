@@ -1,571 +1,537 @@
-//! The adapter's state machine: MQTT events in, state store updates out,
-//! and commands out to the bridge's `/set` topics.
+//! Keeps the store in line with one bridge: list the shades, follow the
+//! pushed changes, reconnect when the bridge goes away.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
+use hub_core::backoff::Backoff;
 use hub_core::command::{Action, ActionKind, Command, CommandRequest, CommandRouter, WriteToken};
 use hub_core::entity::{DeviceInfo, EntityId, EntityInfo, EntityKind, Timestamp};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
-use hub_mqtt::{Delivery, Message, MqttEvent, MqttPublisher, MqttSubscriber, Subscription};
 use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use crate::shade::{Field, Shade, Topic, View, parse_online, parse_topic};
+use crate::bridge::{Bridge, BridgeError, Event, Press, ShadeList, parse_frame};
+use crate::shade::Shade;
 
 /// Adapter name; the first part of every entity id it owns.
 pub const ADAPTER: &str = "somfy";
 
-#[derive(Default)]
-struct Tracked {
-    shade: Shade,
-    /// The name the entity is in the store under, if it is.
-    shown_as: Option<String>,
-    /// Whether the "not shown" line was logged, so it is logged once.
-    skip_logged: bool,
+/// A session must live this long before the backoff starts over.
+const STABLE_AFTER: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub struct Timing {
+    pub connect_timeout: Duration,
+    /// How often a WebSocket ping is sent.
+    pub ping_interval: Duration,
+    /// Silence longer than this (no frame, no pong) means the bridge is gone.
+    pub liveness_timeout: Duration,
+    /// How often the list of shades is read again. The bridge does not push
+    /// changed settings: a new name, or worse a changed "flip position",
+    /// which decides what a position means.
+    pub refresh_interval: Duration,
+    pub backoff: Backoff,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            ping_interval: Duration::from_secs(15),
+            liveness_timeout: Duration::from_secs(40),
+            refresh_interval: Duration::from_secs(60),
+            backoff: Backoff::standard(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SomfyOptions {
+    /// The middle part of the entity ids.
+    pub id: String,
+    pub host: String,
+    pub http_port: u16,
+    pub ws_port: u16,
+    pub timing: Timing,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SessionError {
+    #[error("cannot connect: {0}")]
+    Connect(String),
+    #[error("connect timed out")]
+    ConnectTimeout,
+    #[error("connection closed")]
+    Closed,
+    #[error("connection lost: {0}")]
+    Socket(String),
+    #[error("the bridge went silent")]
+    Silent,
+    #[error(transparent)]
+    Bridge(#[from] BridgeError),
+}
+
+/// The hub's view of the bridge's shades.
+struct Mirror {
+    store: StateStore,
+    /// The middle part of the entity ids.
+    device: String,
+    /// Keyed by the bridge's shade id. Only shades that are shown.
+    shades: BTreeMap<u8, Shade>,
+    /// Shades whose "not shown" line was logged, so it is logged once.
+    skip_logged: BTreeSet<u8>,
+}
+
+impl Mirror {
+    fn entity_id(&self, shade_id: u8) -> EntityId {
+        EntityId::new(ADAPTER, &self.device, &format!("shade_{shade_id}"))
+    }
+
+    /// Takes over the full list. Shades that are not in it are gone, also
+    /// ones that were deleted while the hub was not looking.
+    fn replace(&mut self, list: ShadeList, now: Timestamp) {
+        let mut listed: BTreeSet<u8> = BTreeSet::new();
+        for (shade_id, reason) in &list.unreadable {
+            warn!("somfy: shade {shade_id} cannot be read: {reason}");
+            listed.insert(*shade_id);
+        }
+        for shade in list.shades {
+            listed.insert(shade.id);
+            self.update(shade, now);
+        }
+        self.shades.retain(|shade_id, _| listed.contains(shade_id));
+        let listed: BTreeSet<EntityId> = listed.iter().map(|id| self.entity_id(*id)).collect();
+        for entity in self.store.list() {
+            let id = &entity.info.id;
+            if id.adapter() == ADAPTER && !listed.contains(id) {
+                info!("somfy: {id} is not on the bridge any more");
+                self.store.remove(id);
+            }
+        }
+    }
+
+    fn update(&mut self, shade: Shade, now: Timestamp) {
+        let id = self.entity_id(shade.id);
+        if shade.is_toggle_only() {
+            self.shades.remove(&shade.id);
+            self.store.remove(&id);
+            if self.skip_logged.insert(shade.id) {
+                info!(
+                    "somfy: shade {} is not shown: type {} only toggles",
+                    shade.id,
+                    shade.shade_type()
+                );
+            }
+            return;
+        }
+        if !self.shades.contains_key(&shade.id) {
+            info!("somfy: shade {} is {:?}", shade.id, shade.name);
+        }
+        self.store.upsert(EntityInfo {
+            id: id.clone(),
+            kind: EntityKind::Cover,
+            name: shade.name.clone(),
+            device: DeviceInfo {
+                name: shade.name.clone(),
+                manufacturer: Some("Somfy".into()),
+                model: Some(shade.model().into()),
+            },
+            class: None,
+            unit: None,
+            commands: vec![
+                ActionKind::Open,
+                ActionKind::Close,
+                ActionKind::Stop,
+                ActionKind::SetPosition,
+            ],
+        });
+        if let Err(err) = self.store.set_state(&id, shade.state(), now) {
+            warn!("somfy: {err}");
+        }
+        self.shades.insert(shade.id, shade);
+    }
+
+    fn apply(&mut self, event: Event, now: Timestamp) {
+        match event {
+            Event::Shade(shade) => self.update(shade, now),
+            Event::Removed(shade_id) => {
+                self.skip_logged.remove(&shade_id);
+                if self.shades.remove(&shade_id).is_some() {
+                    info!("somfy: shade {shade_id} was removed from the bridge");
+                    self.store.remove(&self.entity_id(shade_id));
+                }
+            }
+        }
+    }
+
+    fn set_all_unavailable(&self) {
+        self.store
+            .set_available_where(|id| id.adapter() == ADAPTER, false, Timestamp::now());
+    }
+
+    /// The button press that carries out `command`. `Ok(None)` if there is
+    /// nothing to send, or the reason it cannot be done.
+    fn press(&self, command: &Command) -> Result<Option<(u8, Press)>, String> {
+        let (shade_id, shade) = self
+            .shades
+            .iter()
+            .find(|(shade_id, _)| self.entity_id(**shade_id) == command.entity)
+            .ok_or("the shade is no longer known to the Somfy bridge")?;
+        let press = match command.action {
+            Action::Open => Press::Up,
+            Action::Close => Press::Down,
+            // "My" stops a moving shade, but sends one at rest to its
+            // favourite position, so it is only pressed while it moves.
+            Action::Stop if shade.is_moving() => Press::My,
+            Action::Stop => return Ok(None),
+            Action::SetPosition { position } => Press::Target(shade.convert(position)),
+            _ => return Err(format!("{} cannot do that", command.entity)),
+        };
+        Ok(Some((*shade_id, press)))
+    }
 }
 
 pub struct SomfyAdapter {
-    store: StateStore,
-    root_topic: String,
+    mirror: Mirror,
+    bridge: Bridge,
+    ws_url: String,
+    timing: Timing,
     recorder: Option<Arc<Recorder>>,
-    /// Keyed by the bridge's shade id.
-    shades: BTreeMap<u8, Tracked>,
-    /// The bridge's own status. False until it says otherwise.
-    online: bool,
     /// Present only if the adapter was told to take commands.
-    commands: Option<(mpsc::Receiver<CommandRequest>, Arc<dyn MqttPublisher>)>,
+    commands: Option<mpsc::Receiver<CommandRequest>>,
 }
 
 impl SomfyAdapter {
-    pub fn new(store: StateStore, root_topic: &str, recorder: Option<Arc<Recorder>>) -> Self {
-        Self {
-            store,
-            root_topic: root_topic.to_owned(),
+    pub fn new(
+        store: StateStore,
+        options: SomfyOptions,
+        recorder: Option<Arc<Recorder>>,
+    ) -> Result<Self, BridgeError> {
+        Ok(Self {
+            mirror: Mirror {
+                store,
+                device: options.id,
+                shades: BTreeMap::new(),
+                skip_logged: BTreeSet::new(),
+            },
+            bridge: Bridge::new(&options.host, options.http_port)?,
+            ws_url: format!("ws://{}:{}/", options.host, options.ws_port),
+            timing: options.timing,
             recorder,
-            shades: BTreeMap::new(),
-            online: false,
             commands: None,
-        }
+        })
     }
 
-    /// Lets the adapter take commands for its entities from `router` and
-    /// publish them through `publisher`. Not calling this keeps the adapter
-    /// strictly read-only.
-    pub fn with_commands(
-        mut self,
-        router: &CommandRouter,
-        publisher: Arc<dyn MqttPublisher>,
-    ) -> Self {
-        self.commands = Some((router.register(ADAPTER), publisher));
+    /// Lets the adapter take commands for its entities from `router`. Not
+    /// calling this keeps the adapter strictly read-only.
+    pub fn with_commands(mut self, router: &CommandRouter) -> Self {
+        self.commands = Some(router.register(ADAPTER));
         self
     }
 
-    /// The topic filters this adapter needs.
-    pub fn filters(&self) -> Vec<String> {
-        vec![
-            format!("{}/status", self.root_topic),
-            format!("{}/shades/+/+", self.root_topic),
-        ]
-    }
-
-    fn entity_id(&self, shade_id: u8) -> EntityId {
-        EntityId::new(ADAPTER, &self.root_topic, &format!("shade_{shade_id}"))
-    }
-
-    /// The shade a command is for, if the hub currently shows it.
-    fn shade_for(&self, entity: &EntityId) -> Option<(u8, &Shade)> {
-        let shade_id = entity.key().strip_prefix("shade_")?.parse().ok()?;
-        let tracked = self.shades.get(&shade_id)?;
-        (tracked.shown_as.is_some() && self.entity_id(shade_id) == *entity)
-            .then_some((shade_id, &tracked.shade))
-    }
-
-    /// The topic and payload that carry out `command`. `Ok(None)` if there
-    /// is nothing to send, or the reason it cannot be done.
-    pub fn set_message(&self, command: &Command) -> Result<Option<(String, String)>, String> {
-        let (shade_id, shade) = self
-            .shade_for(&command.entity)
-            .ok_or("the shade is no longer known to the Somfy bridge")?;
-        if !self.online {
-            return Err("the Somfy bridge is offline".into());
-        }
-        let (topic, value) = match command.action {
-            Action::Open => ("direction", "-1".to_owned()),
-            Action::Close => ("direction", "1".to_owned()),
-            // 0 presses the remote's "My" button. That stops a moving
-            // shade, but sends one at rest to its favourite position, so
-            // it is only pressed while the shade moves.
-            Action::Stop if shade.is_moving() => ("direction", "0".to_owned()),
-            Action::Stop => return Ok(None),
-            Action::SetPosition { position } => (
-                "target",
-                shade
-                    .convert(position)
-                    .ok_or("the shade's position scale is not known yet")?
-                    .to_string(),
-            ),
-            _ => return Err(format!("{} cannot do that", command.entity)),
-        };
-        let topic = format!("{}/shades/{shade_id}/{topic}/set", self.root_topic);
-        Ok(Some((topic, value)))
-    }
-
-    fn command(
-        &self,
-        publisher: &dyn MqttPublisher,
-        command: &Command,
-        token: &WriteToken,
-    ) -> Result<(), String> {
-        let Some((topic, payload)) = self.set_message(command)? else {
-            debug!(entity = %command.entity, "somfy: already at rest, nothing sent");
-            return Ok(());
-        };
-        info!(entity = %command.entity, action = %command.action, %topic, %payload, "somfy command");
-        // Once and not retained: a repeated or replayed "My" press would
-        // move a shade that has already stopped.
-        publisher
-            .publish(
-                token,
-                &topic,
-                payload.as_bytes(),
-                Delivery::AtMostOnce,
-                false,
-            )
-            .map_err(|err| err.to_string())
-    }
-
-    /// Runs until shutdown. Recovery from broker and bridge outages is
-    /// driven entirely by the events of the subscription.
-    pub async fn run(mut self, mqtt: &dyn MqttSubscriber, shutdown: Shutdown) {
-        let mut subscription: Subscription = mqtt.subscribe(&self.filters());
-        let (mut requests, publisher) = match self.commands.take() {
-            Some((requests, publisher)) => (Some(requests), Some(publisher)),
-            None => (None, None),
-        };
+    /// Runs until shutdown, reconnecting as often as it takes.
+    pub async fn run(mut self, shutdown: Shutdown) {
+        let mut commands = self.commands.take();
+        let mut backoff = self.timing.backoff.clone();
         loop {
+            // Commands meant for a session that has since ended are stale.
+            while commands.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {}
+            let mut connected = None;
+            let ended = tokio::select! {
+                biased;
+                _ = shutdown.requested() => break,
+                Err(ended) = self.follow(&mut commands, &mut connected) => ended,
+            };
+            self.mirror.set_all_unavailable();
+            if connected.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
+                backoff.reset();
+            }
+            let delay = backoff.next_delay();
+            warn!("somfy: {ended}; retrying in {delay:.1?}");
             tokio::select! {
                 biased;
                 _ = shutdown.requested() => break,
-                request = async {
-                    match requests.as_mut() {
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        self.mirror.set_all_unavailable();
+    }
+
+    /// One connection to the bridge, until it ends.
+    async fn follow(
+        &mut self,
+        commands: &mut Option<mpsc::Receiver<CommandRequest>>,
+        connected: &mut Option<Instant>,
+    ) -> Result<std::convert::Infallible, SessionError> {
+        let (mut socket, _) = timeout(
+            self.timing.connect_timeout,
+            connect_async(self.ws_url.as_str()),
+        )
+        .await
+        .map_err(|_| SessionError::ConnectTimeout)?
+        .map_err(|err| SessionError::Connect(err.to_string()))?;
+        // Only now, so that no change can fall between the list and the
+        // first pushed event.
+        self.refresh().await?;
+        info!(shades = self.mirror.shades.len(), "somfy bridge connected");
+
+        let mut last_inbound = Instant::now();
+        *connected = Some(last_inbound);
+        let mut ping = tokio::time::interval(self.timing.ping_interval);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut refresh = tokio::time::interval(self.timing.refresh_interval);
+        refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        refresh.reset();
+        loop {
+            tokio::select! {
+                biased;
+                _ = ping.tick() => {
+                    if last_inbound.elapsed() > self.timing.liveness_timeout {
+                        return Err(SessionError::Silent);
+                    }
+                    socket
+                        .send(Message::Ping(Default::default()))
+                        .await
+                        .map_err(|err| SessionError::Socket(err.to_string()))?;
+                }
+                // Before commands: whether "stop" may be passed on depends
+                // on the latest news of the shade.
+                message = socket.next() => {
+                    last_inbound = Instant::now();
+                    match message {
+                        None | Some(Ok(Message::Close(_))) => return Err(SessionError::Closed),
+                        Some(Err(err)) => return Err(SessionError::Socket(err.to_string())),
+                        Some(Ok(Message::Text(text))) => self.frame(text.as_str()),
+                        // Pings are answered by tungstenite.
+                        Some(Ok(_)) => {}
+                    }
+                }
+                Some(request) = async {
+                    match commands.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                } => match (request, &publisher) {
+                } => {
                     // The caller gave up waiting: do not act late.
-                    (Some(request), Some(_)) if request.reply.is_closed() => {}
-                    (Some(request), Some(publisher)) => {
-                        let answer =
-                            self.command(publisher.as_ref(), &request.command, &request.token);
+                    if !request.reply.is_closed() {
+                        let answer = self.command(&request.command, &request.token).await;
                         let _ = request.reply.send(answer);
                     }
-                    _ => requests = None,
-                },
-                event = subscription.recv() => match event {
-                    Some(event) => self.handle(event, Timestamp::now()),
-                    None => break,
-                },
-            }
-        }
-        self.set_all_unavailable(Timestamp::now());
-    }
-
-    /// Applies one MQTT event. Synchronous and free of I/O.
-    pub fn handle(&mut self, event: MqttEvent, now: Timestamp) {
-        match event {
-            MqttEvent::Connected => debug!("somfy: broker connected, waiting for bridge status"),
-            MqttEvent::Disconnected => {
-                // The status is retained and replayed after reconnect.
-                self.online = false;
-                self.set_all_unavailable(now);
-            }
-            MqttEvent::Message(message) => self.message(message, now),
-        }
-    }
-
-    fn message(&mut self, message: Message, now: Timestamp) {
-        let Some(topic) = message
-            .topic
-            .strip_prefix(&self.root_topic)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .and_then(parse_topic)
-        else {
-            return;
-        };
-        if let Some(recorder) = &self.recorder {
-            recorder.record(ADAPTER, &message.topic, &message.payload);
-        }
-        let payload = String::from_utf8_lossy(&message.payload);
-        match topic {
-            Topic::Status => match parse_online(&payload) {
-                Some(online) => self.bridge_status(online, now),
-                None => warn!("somfy: unreadable bridge status {payload:?}"),
-            },
-            // The bridge clears a deleted shade's retained topics.
-            Topic::Shade(shade_id, field) if payload.is_empty() => {
-                if field == Field::Name {
-                    self.forget(shade_id);
                 }
-            }
-            Topic::Shade(shade_id, field) => {
-                let tracked = self.shades.entry(shade_id).or_default();
-                if tracked.shade.set(field, &payload) {
-                    self.sync(shade_id, now);
-                } else {
-                    warn!("somfy: shade {shade_id}: unreadable {field:?} {payload:?}");
-                }
-            }
-        }
-    }
-
-    fn bridge_status(&mut self, online: bool, now: Timestamp) {
-        if self.online != online {
-            info!(
-                "somfy: bridge is {}",
-                if online { "online" } else { "offline" }
-            );
-        }
-        self.online = online;
-        if online {
-            for (shade_id, tracked) in &self.shades {
-                if tracked.shown_as.is_some() {
-                    let _ = self
-                        .store
-                        .set_available(&self.entity_id(*shade_id), true, now);
-                }
-            }
-        } else {
-            self.set_all_unavailable(now);
-        }
-    }
-
-    fn forget(&mut self, shade_id: u8) {
-        if let Some(tracked) = self.shades.remove(&shade_id)
-            && tracked.shown_as.is_some()
-        {
-            info!("somfy: shade {shade_id} was removed from the bridge");
-            self.store.remove(&self.entity_id(shade_id));
-        }
-    }
-
-    /// Brings the store in line with what is known about one shade.
-    fn sync(&mut self, shade_id: u8, now: Timestamp) {
-        let id = self.entity_id(shade_id);
-        let online = self.online;
-        let Some(tracked) = self.shades.get_mut(&shade_id) else {
-            return;
-        };
-        match tracked.shade.view() {
-            View::Incomplete => {}
-            View::ToggleOnly(shade_type) => {
-                if tracked.shown_as.take().is_some() {
-                    self.store.remove(&id);
-                }
-                if !tracked.skip_logged {
-                    tracked.skip_logged = true;
-                    info!("somfy: shade {shade_id} is not shown: type {shade_type} only toggles");
-                }
-            }
-            View::Cover { name, model, state } => {
-                if tracked.shown_as.as_deref() != Some(name.as_str()) {
-                    if tracked.shown_as.is_none() {
-                        info!("somfy: shade {shade_id} is {name:?}");
+                _ = refresh.tick() => {
+                    // A missed answer is no reason to call the bridge gone:
+                    // that is judged by the WebSocket.
+                    if let Err(err) = self.refresh().await {
+                        warn!("somfy: cannot read the shades again: {err}");
                     }
-                    self.store.upsert(EntityInfo {
-                        id: id.clone(),
-                        kind: EntityKind::Cover,
-                        name: name.clone(),
-                        device: DeviceInfo {
-                            name: name.clone(),
-                            manufacturer: Some("Somfy".into()),
-                            model: Some(model.into()),
-                        },
-                        class: None,
-                        unit: None,
-                        commands: vec![
-                            ActionKind::Open,
-                            ActionKind::Close,
-                            ActionKind::Stop,
-                            ActionKind::SetPosition,
-                        ],
-                    });
-                    tracked.shown_as = Some(name);
                 }
-                if let Err(err) = self.store.set_state(&id, state, now) {
-                    warn!("somfy: {err}");
-                }
-                let _ = self.store.set_available(&id, online, now);
             }
         }
     }
 
-    fn set_all_unavailable(&self, now: Timestamp) {
-        self.store
-            .set_available_where(|id| id.adapter() == ADAPTER, false, now);
+    async fn refresh(&mut self) -> Result<(), BridgeError> {
+        let list = self.bridge.shades().await?;
+        self.record("/shades", &list.raw);
+        self.mirror.replace(list, Timestamp::now());
+        Ok(())
+    }
+
+    fn frame(&mut self, text: &str) {
+        let Some(frame) = parse_frame(text) else {
+            return;
+        };
+        self.record(frame.event, &frame.raw);
+        match frame.parsed {
+            Ok(event) => self.mirror.apply(event, Timestamp::now()),
+            Err(err) => warn!("somfy: unreadable {}: {err}", frame.event),
+        }
+    }
+
+    fn record(&self, label: &str, payload: &serde_json::Value) {
+        if let Some(recorder) = &self.recorder {
+            recorder.record(ADAPTER, label, payload.to_string().as_bytes());
+        }
+    }
+
+    async fn command(&self, command: &Command, token: &WriteToken) -> Result<(), String> {
+        let Some((shade_id, press)) = self.mirror.press(command)? else {
+            debug!(entity = %command.entity, "somfy: already at rest, nothing sent");
+            return Ok(());
+        };
+        info!(entity = %command.entity, action = %command.action, ?press, "somfy command");
+        self.bridge
+            .press(token, shade_id, press)
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hub_core::entity::{CoverMotion, Entity, EntityState};
+    use hub_core::entity::{CoverMotion, EntityState};
+    use serde_json::{Value, json};
 
-    const TOPICS: &str = include_str!("../tests/fixtures/bridge_topics.txt");
+    const SHADES: &str = include_str!("../tests/fixtures/shades.json");
     const LIVING: &str = "somfy.somfy.shade_1";
     const AWNING: &str = "somfy.somfy.shade_2";
 
-    struct Harness {
-        adapter: SomfyAdapter,
-        store: StateStore,
-        clock: i64,
-    }
-
-    impl Harness {
-        fn new() -> Self {
-            let store = StateStore::default();
-            Self {
-                adapter: SomfyAdapter::new(store.clone(), "somfy", None),
-                store,
-                clock: 0,
-            }
-        }
-
-        /// Connected, with everything the bridge retains delivered.
-        fn ready() -> Self {
-            let mut harness = Self::new();
-            harness.adapter.handle(MqttEvent::Connected, Timestamp(0));
-            for line in TOPICS.lines().filter(|line| !line.starts_with('#')) {
-                let (topic, payload) = line.split_once(' ').unwrap();
-                harness.publish(topic.strip_prefix("somfy/").unwrap(), payload);
-            }
-            harness
-        }
-
-        fn publish(&mut self, topic: &str, payload: &str) {
-            self.clock += 1;
-            let message = Message {
-                topic: format!("somfy/{topic}"),
-                payload: payload.as_bytes().to_vec(),
-                retained: false,
-            };
-            self.adapter
-                .handle(MqttEvent::Message(message), Timestamp(self.clock));
-        }
-
-        fn entity(&self, id: &str) -> Arc<Entity> {
-            self.store
-                .get(&EntityId::parse(id).unwrap())
-                .unwrap_or_else(|| panic!("no entity {id}"))
-        }
-
-        fn cover(&self, id: &str) -> (CoverMotion, Option<u8>, bool) {
-            let entity = self.entity(id);
-            match &entity.state {
-                Some(EntityState::Cover { motion, position }) => {
-                    (*motion, *position, entity.available)
-                }
-                other => panic!("{id} is not a cover: {other:?}"),
-            }
-        }
-
-        fn set_message(
-            &self,
-            id: &str,
-            action: Action,
-        ) -> Result<Option<(String, String)>, String> {
-            self.adapter.set_message(&Command {
-                entity: EntityId::parse(id).unwrap(),
-                action,
-            })
+    fn empty(store: &StateStore) -> Mirror {
+        Mirror {
+            store: store.clone(),
+            device: "somfy".into(),
+            shades: BTreeMap::new(),
+            skip_logged: BTreeSet::new(),
         }
     }
 
-    fn sent(topic: &str, payload: &str) -> Result<Option<(String, String)>, String> {
-        Ok(Some((topic.to_owned(), payload.to_owned())))
+    fn list(change: impl FnOnce(&mut Value)) -> ShadeList {
+        let mut shades = serde_json::from_str(SHADES).unwrap();
+        change(&mut shades);
+        ShadeList::parse(&shades.to_string()).unwrap()
+    }
+
+    fn ready() -> (Mirror, StateStore) {
+        let store = StateStore::default();
+        let mut mirror = empty(&store);
+        mirror.replace(list(|_| {}), Timestamp(1));
+        (mirror, store)
+    }
+
+    fn ids(store: &StateStore) -> Vec<String> {
+        store.list().iter().map(|e| e.info.id.to_string()).collect()
+    }
+
+    fn cover(store: &StateStore, id: &str) -> (CoverMotion, Option<u8>, bool) {
+        let entity = store.get(&EntityId::parse(id).unwrap()).unwrap();
+        match &entity.state {
+            Some(EntityState::Cover { motion, position }) => (*motion, *position, entity.available),
+            other => panic!("{id} is not a cover: {other:?}"),
+        }
+    }
+
+    fn press(mirror: &Mirror, id: &str, action: Action) -> Result<Option<(u8, Press)>, String> {
+        mirror.press(&Command {
+            entity: EntityId::parse(id).unwrap(),
+            action,
+        })
     }
 
     #[test]
-    fn shades_become_covers_and_the_rest_is_ignored() {
-        let harness = Harness::ready();
-        let ids: Vec<String> = harness
-            .store
-            .list()
-            .iter()
-            .map(|e| e.info.id.to_string())
-            .collect();
-        // Shade 3 is a one-button garage door; groups are not shown.
-        assert_eq!(ids, [LIVING, AWNING]);
-
-        let living = harness.entity(LIVING);
+    fn listed_shades_become_covers() {
+        let (_, store) = ready();
+        // The one-button garage door only toggles and is left out.
+        assert_eq!(ids(&store), [LIVING, AWNING]);
+        let living = store.get(&EntityId::parse(LIVING).unwrap()).unwrap();
         assert_eq!(living.info.name, "Living room");
-        assert_eq!(living.info.kind, EntityKind::Cover);
-        assert_eq!(living.info.device.manufacturer.as_deref(), Some("Somfy"));
         assert_eq!(
             living.info.device.model.as_deref(),
             Some("RTS roller shade")
         );
         assert_eq!(living.info.commands.len(), 4);
-        assert_eq!(harness.cover(LIVING), (CoverMotion::Open, Some(100), true));
+        assert_eq!(cover(&store, LIVING), (CoverMotion::Open, Some(100), true));
         // The awning has "flip position" set: 30 is already percent open.
         assert_eq!(
-            harness.cover(AWNING),
+            cover(&store, AWNING),
             (CoverMotion::Stopped, Some(30), true)
         );
     }
 
     #[test]
-    fn movement_is_followed() {
-        let mut harness = Harness::ready();
-        harness.publish("shades/1/direction", "1");
+    fn shades_missing_from_the_list_are_removed() {
+        let (mut mirror, store) = ready();
+        mirror.replace(
+            list(|shades| {
+                shades.as_array_mut().unwrap().remove(0);
+            }),
+            Timestamp(2),
+        );
+        assert_eq!(ids(&store), [AWNING]);
+        assert!(press(&mirror, LIVING, Action::Open).is_err());
+
+        // Also one only known from the history of an earlier run.
+        empty(&store).replace(ShadeList::parse("[]").unwrap(), Timestamp(3));
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_shade_is_kept_as_it_was() {
+        let (mut mirror, store) = ready();
+        mirror.replace(
+            list(|shades| shades[0]["position"] = json!(200)),
+            Timestamp(2),
+        );
+        assert_eq!(cover(&store, LIVING), (CoverMotion::Open, Some(100), true));
+    }
+
+    #[test]
+    fn changed_settings_are_taken_over() {
+        let (mut mirror, store) = ready();
+        mirror.replace(
+            list(|shades| {
+                shades[0]["name"] = json!("Lounge");
+                shades[0]["flipPosition"] = json!(true);
+                shades[0]["position"] = json!(100);
+            }),
+            Timestamp(2),
+        );
+        let living = store.get(&EntityId::parse(LIVING).unwrap()).unwrap();
+        assert_eq!(living.info.name, "Lounge");
+        assert_eq!(cover(&store, LIVING), (CoverMotion::Open, Some(100), true));
         assert_eq!(
-            harness.cover(LIVING),
-            (CoverMotion::Closing, Some(100), true)
+            press(&mirror, LIVING, Action::SetPosition { position: 30 }),
+            Ok(Some((1, Press::Target(30))))
         );
-        harness.publish("shades/1/position", "40");
+        // Changed to a type that only toggles, and back.
+        mirror.replace(list(|s| s[0]["shadeType"] = json!(9)), Timestamp(3));
+        assert_eq!(ids(&store), [AWNING]);
+        mirror.replace(list(|_| {}), Timestamp(4));
+        assert_eq!(ids(&store), [LIVING, AWNING]);
+    }
+
+    #[test]
+    fn commands_map_to_presses() {
+        let (mirror, _) = ready();
         assert_eq!(
-            harness.cover(LIVING),
-            (CoverMotion::Closing, Some(60), true)
-        );
-        harness.publish("shades/1/position", "100");
-        harness.publish("shades/1/direction", "0");
-        assert_eq!(harness.cover(LIVING), (CoverMotion::Closed, Some(0), true));
-    }
-
-    #[test]
-    fn nothing_is_available_before_the_bridge_says_online() {
-        let mut harness = Harness::new();
-        harness.adapter.handle(MqttEvent::Connected, Timestamp(0));
-        for (field, payload) in [
-            ("name", "Living room"),
-            ("shadeType", "0"),
-            ("flipPosition", "false"),
-            ("position", "0"),
-        ] {
-            harness.publish(&format!("shades/1/{field}"), payload);
-        }
-        assert_eq!(harness.cover(LIVING), (CoverMotion::Open, Some(100), false));
-        harness.publish("status", "online");
-        assert_eq!(harness.cover(LIVING), (CoverMotion::Open, Some(100), true));
-    }
-
-    #[test]
-    fn bridge_offline_and_broker_loss_make_shades_unavailable() {
-        let mut harness = Harness::ready();
-        harness.publish("status", "offline");
-        assert_eq!(harness.cover(LIVING), (CoverMotion::Open, Some(100), false));
-        assert_eq!(
-            harness.set_message(LIVING, Action::Close),
-            Err("the Somfy bridge is offline".into())
-        );
-        harness.publish("status", "online");
-        assert!(harness.cover(LIVING).2 && harness.cover(AWNING).2);
-
-        harness
-            .adapter
-            .handle(MqttEvent::Disconnected, Timestamp(100));
-        assert!(!harness.cover(LIVING).2 && !harness.cover(AWNING).2);
-        // After reconnect a shade's own topics do not make it available:
-        // only the bridge's status does.
-        harness.adapter.handle(MqttEvent::Connected, Timestamp(101));
-        harness.publish("shades/1/position", "0");
-        assert!(!harness.cover(LIVING).2);
-        harness.publish("status", "online");
-        assert!(harness.cover(LIVING).2 && harness.cover(AWNING).2);
-    }
-
-    #[test]
-    fn rename_keeps_the_entity() {
-        let mut harness = Harness::ready();
-        harness.publish("shades/1/name", "Lounge");
-        let entity = harness.entity(LIVING);
-        assert_eq!(entity.info.name, "Lounge");
-        assert_eq!(harness.cover(LIVING), (CoverMotion::Open, Some(100), true));
-    }
-
-    #[test]
-    fn deleted_shade_is_removed() {
-        let mut harness = Harness::ready();
-        // The firmware clears every retained topic of the shade.
-        for field in ["shadeId", "name", "shadeType", "position", "direction"] {
-            harness.publish(&format!("shades/1/{field}"), "");
-        }
-        assert!(
-            harness
-                .store
-                .get(&EntityId::parse(LIVING).unwrap())
-                .is_none()
-        );
-        assert!(
-            harness
-                .store
-                .get(&EntityId::parse(AWNING).unwrap())
-                .is_some()
-        );
-        assert!(harness.set_message(LIVING, Action::Open).is_err());
-    }
-
-    #[test]
-    fn shade_changed_to_a_toggle_type_disappears() {
-        let mut harness = Harness::ready();
-        harness.publish("shades/1/shadeType", "9");
-        assert!(
-            harness
-                .store
-                .get(&EntityId::parse(LIVING).unwrap())
-                .is_none()
-        );
-        harness.publish("shades/1/shadeType", "0");
-        assert_eq!(harness.cover(LIVING), (CoverMotion::Open, Some(100), true));
-    }
-
-    #[test]
-    fn commands_map_to_set_topics() {
-        let harness = Harness::ready();
-        assert_eq!(
-            harness.set_message(LIVING, Action::Open),
-            sent("somfy/shades/1/direction/set", "-1")
+            press(&mirror, LIVING, Action::Open),
+            Ok(Some((1, Press::Up)))
         );
         assert_eq!(
-            harness.set_message(LIVING, Action::Close),
-            sent("somfy/shades/1/direction/set", "1")
+            press(&mirror, LIVING, Action::Close),
+            Ok(Some((1, Press::Down)))
         );
         // Hub: 30 % open. Bridge: 70 % closed.
+        let position = Action::SetPosition { position: 30 };
         assert_eq!(
-            harness.set_message(LIVING, Action::SetPosition { position: 30 }),
-            sent("somfy/shades/1/target/set", "70")
+            press(&mirror, LIVING, position),
+            Ok(Some((1, Press::Target(70))))
         );
-        // Flipped shade: the bridge takes percent open as is.
         assert_eq!(
-            harness.set_message(AWNING, Action::SetPosition { position: 30 }),
-            sent("somfy/shades/2/target/set", "30")
+            press(&mirror, AWNING, position),
+            Ok(Some((2, Press::Target(30))))
         );
-        assert!(harness.set_message(LIVING, Action::TurnOn).is_err());
+        assert!(press(&mirror, LIVING, Action::TurnOn).is_err());
         // Not shown, so not commandable.
-        assert!(
-            harness
-                .set_message("somfy.somfy.shade_3", Action::Open)
-                .is_err()
-        );
-        assert!(
-            harness
-                .set_message("somfy.other.shade_1", Action::Open)
-                .is_err()
-        );
+        assert!(press(&mirror, "somfy.somfy.shade_3", Action::Open).is_err());
+        assert!(press(&mirror, "somfy.other.shade_1", Action::Open).is_err());
     }
 
     #[test]
-    fn stop_is_only_sent_while_moving() {
-        let mut harness = Harness::ready();
-        assert_eq!(harness.set_message(LIVING, Action::Stop), Ok(None));
-        harness.publish("shades/1/direction", "-1");
+    fn stop_is_only_pressed_while_moving() {
+        let (mut mirror, _) = ready();
+        assert_eq!(press(&mirror, LIVING, Action::Stop), Ok(None));
+        mirror.replace(list(|s| s[0]["direction"] = json!(-1)), Timestamp(2));
         assert_eq!(
-            harness.set_message(LIVING, Action::Stop),
-            sent("somfy/shades/1/direction/set", "0")
+            press(&mirror, LIVING, Action::Stop),
+            Ok(Some((1, Press::My)))
         );
-        harness.publish("shades/1/direction", "0");
-        assert_eq!(harness.set_message(LIVING, Action::Stop), Ok(None));
     }
 }

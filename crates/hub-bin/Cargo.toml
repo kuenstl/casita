@@ -31,6 +31,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 hub-mqtt = { workspace = true, features = ["test-util"] }
 hub-shelly = { workspace = true, features = ["test-util"] }
+hub-somfy = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
 
 [lints]

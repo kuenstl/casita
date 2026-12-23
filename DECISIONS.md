@@ -230,27 +230,28 @@ Short notes on design choices, newest last.
 69. **Matter is parked.** The Shelly devices here already speak a local
     WebSocket API with more detail than Matter gives, and nothing else in
     the house needs Matter. The plan stays in PLAN.md.
-70. **Somfy RTS goes through an ESPSomfy-RTS bridge over MQTT**, not a
-    radio on the Pi: no RTS code, rolling codes or radio driver in the hub,
-    and the bridge is another MQTT client like Zigbee2MQTT.
+70. **Somfy RTS goes through an ESPSomfy-RTS bridge**, not a radio on the
+    Pi: no RTS code, rolling codes or radio driver in the hub. First over
+    MQTT, since then directly (110).
 71. **MQTT publishes choose their delivery.** Zigbee2MQTT commands stay at
-    least once. Somfy commands are at most once and never retained: a
-    repeated "My" press moves a shade that has already stopped.
+    least once. At most once was added for Somfy commands, which no longer
+    go over MQTT (110).
 72. **`stop` on a resting Somfy shade is answered with success and sends
     nothing.** The bridge's stop is the remote's "My" button, which would
     send the shade to its favourite position. The cost: if the bridge
     missed that a shade is moving, the hub's stop does nothing.
 73. **A Somfy shade is shown only when name, type, flip setting and
-    position are all known.** Retained topics arrive in any order; showing
-    earlier could record a position upside down and fire automations on it.
-74. **Somfy entity ids use the root topic and the bridge's shade id**
-    (`somfy.<root>.shade_<id>`): stable across renames. All shades of one
+    position are all known.** A position without the flip setting could be
+    recorded upside down and fire automations. The bridge's list and events
+    always carry all of them; a report that lacks one is dropped.
+74. **Somfy entity ids use the configured id and the bridge's shade id**
+    (`somfy.<id>.shade_<number>`): stable across renames. All shades of one
     bridge share the device part, so rooms list shades one by one.
 75. **Toggle-only Somfy types and groups are not shown.** A cover needs up
     and down; a group has no position of its own.
-76. **Somfy availability is the bridge's status topic** (with its last
-    will) and the broker connection. There is nothing else to go by: RTS
-    motors do not answer.
+76. **Somfy availability is the WebSocket connection to the bridge**, kept
+    honest with pings. There is nothing else to go by: RTS motors do not
+    answer.
 77. **Device-offline alerts are a built-in, not an automation trigger.**
     One setting covers every device, including ones added later; a rule
     per device would be forgotten for the next device.
@@ -388,3 +389,15 @@ Short notes on design choices, newest last.
     framing. DVRIP first, because the one camera known answers it, and a
     DHIP camera loses at most 3 seconds per connection. No setting: the
     hub finds out by itself, and `--check-camera` says which it used.
+110. **The Somfy bridge is reached over its own HTTP and WebSocket
+    interface, not MQTT.** One service less to depend on, and the shades
+    work without a broker. Built from the firmware source (v2.4.7).
+111. **The list of Somfy shades is read after connecting and again every
+    minute.** Events carry the movements, but the firmware does not push
+    saved settings, and an unnoticed "flip position" would send a shade
+    the wrong way. The list also shows which shades were deleted.
+112. **The answer to a Somfy command is only checked for errors.** The
+    firmware reports the "flip commands" setting as `flipPosition` there.
+113. **Remote addresses and rolling codes are cut out of Somfy
+    recordings.** They are enough to build a remote for the motor, and
+    recordings are meant to be shared as test fixtures.

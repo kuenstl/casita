@@ -262,28 +262,47 @@ fn default_weather_name() -> String {
 const WEATHER_LATITUDES: std::ops::RangeInclusive<f64> = 45.51..=49.47;
 const WEATHER_LONGITUDES: std::ops::RangeInclusive<f64> = 8.10..=17.74;
 
-/// Somfy RTS shades through an ESPSomfy-RTS bridge on the MQTT broker.
+/// Somfy RTS shades through an ESPSomfy-RTS bridge.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SomfyConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// The "root topic" set in the bridge's MQTT settings.
-    #[serde(default = "default_somfy_root_topic")]
-    pub root_topic: String,
+    /// The bridge's address on the home network, e.g. `192.168.1.80`.
+    pub host: Option<String>,
+    /// The middle part of the entity ids `somfy.<id>.shade_<number>`.
+    #[serde(default = "default_somfy_id")]
+    pub id: String,
+    /// The ports are fixed in the bridge's firmware; other values are for
+    /// port forwarding and the simulator.
+    #[serde(default = "default_somfy_http_port")]
+    pub http_port: u16,
+    #[serde(default = "default_somfy_ws_port")]
+    pub ws_port: u16,
 }
 
 impl Default for SomfyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            root_topic: default_somfy_root_topic(),
+            host: None,
+            id: default_somfy_id(),
+            http_port: default_somfy_http_port(),
+            ws_port: default_somfy_ws_port(),
         }
     }
 }
 
-fn default_somfy_root_topic() -> String {
+fn default_somfy_id() -> String {
     "somfy".into()
+}
+
+fn default_somfy_http_port() -> u16 {
+    8081
+}
+
+fn default_somfy_ws_port() -> u16 {
+    8080
 }
 
 /// A topic prefix must be a plain topic: usable both to subscribe below
@@ -477,21 +496,22 @@ impl Config {
         }
 
         if self.somfy.enabled {
-            if self.mqtt.is_none() {
-                return invalid("somfy.enabled requires an [mqtt] section".into());
-            }
-            let topic = &self.somfy.root_topic;
-            if !is_plain_topic(topic) {
+            let Some(host) = &self.somfy.host else {
+                return invalid("somfy.enabled requires somfy.host, the bridge's address".into());
+            };
+            if host.trim().is_empty() || host.contains(['/', ' ', '?', '#', '@', ':']) {
                 return invalid(format!(
-                    "somfy.root_topic {topic:?} must be a plain topic without wildcards or leading/trailing '/'"
+                    "somfy.host {host:?} must be a bare host without a port"
                 ));
             }
-            // Zigbee2MQTT's adapter reads everything below its base topic
-            // and would take the bridge's topics for Zigbee devices.
-            let z2m = &self.z2m.base_topic;
-            if self.z2m.enabled && (topic == z2m || topic.starts_with(&format!("{z2m}/"))) {
+            let id = &self.somfy.id;
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+            {
                 return invalid(format!(
-                    "somfy.root_topic {topic:?} must not be inside z2m.base_topic {z2m:?}"
+                    "somfy.id {id:?} may only contain a-z, 0-9, '_' and '-'"
                 ));
             }
         }
@@ -744,32 +764,27 @@ mod tests {
     }
 
     #[test]
-    fn somfy_is_off_by_default_and_needs_mqtt() {
+    fn somfy_is_off_by_default_and_needs_the_bridges_address() {
         let config = Config::parse("", |_| None).unwrap();
         assert!(!config.somfy.enabled);
-        assert_eq!(config.somfy.root_topic, "somfy");
-        assert!(invalid_message("[somfy]\nenabled = true").contains("[mqtt]"));
+        assert!(invalid_message("[somfy]\nenabled = true").contains("somfy.host"));
 
-        let mqtt = "[mqtt]\nhost = \"h\"\n";
-        let config = Config::parse(
-            &format!("{mqtt}[somfy]\nenabled = true\nroot_topic = \"home/shades\""),
-            |_| None,
-        )
-        .unwrap();
-        assert!(config.somfy.enabled);
-        assert_eq!(config.somfy.root_topic, "home/shades");
-        assert!(
-            invalid_message(&format!(
-                "{mqtt}[somfy]\nenabled = true\nroot_topic = \"somfy/\""
-            ))
-            .contains("root_topic")
-        );
-        assert!(
-            invalid_message(&format!(
-                "{mqtt}[z2m]\nenabled = true\n[somfy]\nenabled = true\nroot_topic = \"zigbee2mqtt/somfy\""
-            ))
-            .contains("must not be inside")
-        );
+        // No [mqtt] section needed.
+        let config =
+            Config::parse("[somfy]\nenabled = true\nhost = \"192.168.1.80\"", |_| None).unwrap();
+        assert!(config.mqtt.is_none());
+        assert_eq!(config.somfy.id, "somfy");
+        assert_eq!((config.somfy.http_port, config.somfy.ws_port), (8081, 8080));
+
+        for host in ["", "http://192.168.1.80", "192.168.1.80:8081", "a b"] {
+            let text = format!("[somfy]\nenabled = true\nhost = {host:?}");
+            assert!(invalid_message(&text).contains("somfy.host"), "{host}");
+        }
+        let text = "[somfy]\nenabled = true\nhost = \"h\"\nid = \"My shades\"";
+        assert!(invalid_message(text).contains("somfy.id"));
+        // From when the bridge was read over MQTT.
+        let err = Config::parse("[somfy]\nroot_topic = \"somfy\"", |_| None).unwrap_err();
+        assert!(err.to_string().contains("root_topic"), "{err}");
     }
 
     #[test]
