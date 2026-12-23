@@ -59,6 +59,7 @@ enabled = false
 # host = "192.168.1.70"
 # user = "admin"
 # notify = true
+# protocol = "app"   # for cameras that only answer to the DMSS app (port 37777): no pictures
 
 [shelly]
 enabled = true

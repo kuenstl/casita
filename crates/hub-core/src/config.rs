@@ -196,9 +196,24 @@ pub struct CameraConfig {
     /// `CASITA_CAMERA_PASSWORD`.
     #[serde(default = "default_camera_user")]
     pub user: String,
-    /// Whether a detected person raises a notification with a picture.
+    /// How to talk to the camera.
+    #[serde(default)]
+    pub protocol: CameraProtocol,
+    /// Whether a detected person raises a notification (with a picture
+    /// where the protocol offers one).
     #[serde(default = "default_true")]
     pub notify: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CameraProtocol {
+    /// The camera's web interface on port 80: events and pictures.
+    #[default]
+    Http,
+    /// The protocol of Dahua's own app on port 37777, for cameras without
+    /// a web interface: events, no pictures.
+    App,
 }
 
 impl CameraConfig {
@@ -846,6 +861,10 @@ mod tests {
         assert_eq!(config.cameras[0].device_id(), "door");
         assert_eq!(config.cameras[0].user, "admin");
         assert!(config.cameras[0].notify);
+        assert_eq!(config.cameras[0].protocol, CameraProtocol::Http);
+        let app = Config::parse(&format!("{text}\nprotocol = \"app\""), password).unwrap();
+        assert_eq!(app.cameras[0].protocol, CameraProtocol::App);
+        assert!(Config::parse(&format!("{text}\nprotocol = \"rtsp\""), password).is_err());
         assert!(!format!("{config:?}").contains("s3cret"));
         assert!(invalid_message(text).contains(ENV_CAMERA_PASSWORD));
         // The password belongs in the environment, not in the file.

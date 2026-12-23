@@ -524,7 +524,7 @@ built.
 **Changed since:** the hub now talks to the bridge directly, over its
 WebSocket (port 8080) and HTTP interface (port 8081), and no longer over
 MQTT. `[somfy]` takes `host` and `id` instead of `root_topic`. What follows
-is the plan as built first; see DECISIONS.md 104 to 107 and the README.
+is the plan as built first; see DECISIONS.md 110 to 113 and the README.
 
 Status: **implemented, not yet tried on a real bridge.** Differences from
 the plan as written below:
@@ -752,3 +752,43 @@ tried on the Dahua P5D-5F-PV, whose local interface is unconfirmed.
   event code it sends for a person (`--record`), which channel number the
   right lens has, and that the picture shows in the notification on the
   phone.
+
+### Cameras that only speak the app protocol
+
+Status: **implemented**. Login, event subscription and keep-alive tried
+on the real P5D-5F-PV (firmware 2.860, 2026-12-20); a person event and the
+picture not yet.
+
+- Found at home: the P5D-5F-PV has no web interface (80 closed, no ONVIF);
+  only 37777 (app protocol) and 554 (video) are open, and DMSS has no
+  switch for it.
+- `protocol = "app"` speaks the app protocol on 37777 in either framing:
+  DVRIP (binary login `a0 01` / `a0 05`, then JSON behind `f6` headers),
+  tried first, or DHIP. The P5D-5F-PV ignores DHIP entirely and answers
+  DVRIP. DHIP: login in two rounds (MD5 of
+  user, realm, password and the camera's random number), then
+  `eventManager.attach`, `global.keepAlive` every 5 seconds, events as
+  `client.notifyEventStream`. Sources: `vto.py` of the Home Assistant
+  Dahua integration and DahuaConsole, read 2026-12-20.
+- `casita --check-camera [user@]host` logs in and prints the events for a
+  minute, to try on the real camera before configuring anything.
+- Seen on the real camera: model `DH-P5D-5F-PV`, plain
+  `eventManager.attach` with `codes: ["All"]` accepted, keep-alive
+  answered; its product definition lists `SmartMotionHuman`,
+  `SmartMotionVehicle`, `SmartMotionAnimal` and `VideoMotion`. Its JSON
+  headers carry `78` in the fourth byte, where DahuaConsole writes `00`.
+- Tried for a still over the app protocol and given up:
+  `snapManager.snapshot` answers `true` but sends nothing back;
+  `snapManager.attachFileProc` answers "internal error" to every parameter
+  set tried (the documented HTTP form `Flags`/`Events`/`channel`).
+- Unknown until tried: which event it sends for a person, and whether its
+  RTSP stream gives `ffmpeg` a frame. On 2026-12-20 at night `ffmpeg`
+  failed with "Invalid data" and port 554 then stopped answering for a
+  while, though 37777 kept answering; it may be a battery or solar
+  model that sleeps.
+- Picture: one frame from the RTSP main stream
+  (`/cam/realmonitor?channel=N&subtype=0`, port 554), taken by running
+  `ffmpeg` once per detected person. The Docker image carries a static
+  `ffmpeg` copied from `mwader/static-ffmpeg`. Checked with the real
+  `ffmpeg` against a real RTSP server with a password; the image itself
+  could not be built here.
