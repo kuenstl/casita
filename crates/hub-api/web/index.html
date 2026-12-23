@@ -21,6 +21,7 @@
     <a class="brand" href="#home">casita</a>
     <nav class="tabs" aria-label="Ansichten">
       <a href="#home" data-view="home"><svg class="icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5M6 10v10h12V10M10 20v-5h4v5"/></svg><span>Zuhause</span></a>
+      <a href="#cameras" data-view="cameras" id="tab-cameras" hidden><svg class="icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M3.5 7h11v10h-11zM14.5 11l6-3v8l-6-3"/></svg><span>Kameras</span></a>
       <a href="#automations" data-view="automations"><svg class="icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M12 7.5V12l3 2"/></svg><span>Automatisierungen</span></a>
       <a href="#settings" data-view="settings"><svg class="icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg><span>Einstellungen</span></a>
     </nav>
@@ -33,6 +34,12 @@
       <p class="notice alarm" id="alarm" role="alert" hidden></p>
       <p class="notice" id="mode" hidden></p>
       <div id="rooms"><p class="empty">Geräte werden geladen</p></div>
+    </section>
+
+    <section id="view-cameras" class="view" aria-label="Kameras" hidden>
+      <h1>Kameras</h1>
+      <p class="notice" id="cameras-notice" hidden></p>
+      <div id="cameras"></div>
     </section>
 
     <section id="view-automations" class="view" aria-label="Automatisierungen" hidden>

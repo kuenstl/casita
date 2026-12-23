@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use hub_api::{AppState, PushInfo, router, serve};
 use hub_core::automation::{AutomationBoard, AutomationStatus};
 use hub_core::command::{ActionKind, CommandGate, CommandRouter};
@@ -16,6 +16,7 @@ use hub_core::notify::EndpointPolicy;
 use hub_core::rooms::{DashboardConfig, RoomConfig, Rooms};
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
+use hub_core::video::{CameraFeeds, Feed, LensFeeds, Packet};
 use hub_history::History;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -91,6 +92,7 @@ async fn app(name: &str) -> TestApp {
             rooms: Default::default(),
             notifier: Default::default(),
             push: None,
+            cameras: Default::default(),
             store,
             shutdown,
         },
@@ -866,6 +868,89 @@ async fn websocket_refuses_other_websites_and_too_many_clients() {
     .expect("the place is free again");
 
     drop(clients);
+    app.trigger.trigger();
+    let _ = timeout(Duration::from_secs(5), server).await.unwrap();
+}
+
+#[tokio::test]
+async fn live_video_needs_the_token_and_begins_at_a_key_frame() {
+    let token = "0123456789abcdef";
+    let mut app = app("video").await;
+    let lens = LensFeeds::default();
+    app.state.cameras = [CameraFeeds {
+        id: "door".into(),
+        name: "Haustür".into(),
+        lenses: vec![lens.clone()],
+    }]
+    .into();
+    app.state.api_token = Some(token.into());
+    let (_, body) = get(&app, "/cameras").await;
+    assert_eq!(
+        body,
+        json!({ "cameras": [{ "id": "door", "name": "Haustür", "lenses": 1 }] })
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(listener, app.state.clone()));
+    let open = async |path: &str| {
+        tokio_tungstenite::connect_async(format!("ws://{address}/cameras/{path}")).await
+    };
+    for unknown in ["door/0/live", "door/2/live", "garden/1/live"] {
+        assert!(open(unknown).await.is_err(), "{unknown}");
+    }
+    let hello = |token: &str| Message::text(json!({ "token": token }).to_string());
+    let watched = |feed: &Feed| {
+        let feed = feed.clone();
+        async move {
+            timeout(Duration::from_millis(100), feed.wanted())
+                .await
+                .is_ok()
+        }
+    };
+
+    for wrong in [hello("0123456789abcdeX"), Message::text("hello")] {
+        let (mut socket, _) = open("door/1/live").await.unwrap();
+        socket.send(wrong).await.unwrap();
+        match timeout(Duration::from_secs(3), socket.next()).await {
+            Ok(Some(Ok(Message::Close(Some(frame))))) => {
+                assert_eq!(u16::from(frame.code), 4401);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(!watched(&lens.large).await);
+
+    let packet = |bytes: &'static [u8], key| Packet {
+        bytes: bytes.into(),
+        key,
+    };
+    lens.large.start("hvc1.1.6.L150", b"head"[..].into());
+    lens.large.send(packet(b"old", true));
+    lens.large.send(packet(b"key", true));
+    let (mut socket, _) = open("door/1/live").await.unwrap();
+    socket.send(hello(token)).await.unwrap();
+    assert!(watched(&lens.large).await && !watched(&lens.small).await);
+    lens.large.send(packet(b"next", false));
+    let start = next_json(&mut socket).await;
+    assert_eq!(start, json!({ "type": "video", "codec": "hvc1.1.6.L150" }));
+    for expected in [&b"head"[..], b"key", b"next"] {
+        match timeout(Duration::from_secs(3), socket.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) => assert_eq!(bytes, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+    drop(socket);
+    timeout(
+        Duration::from_secs(3),
+        lens.large.unwanted_for(Duration::from_millis(10)),
+    )
+    .await
+    .expect("a viewer who leaves is noticed");
+
+    let (mut socket, _) = open("door/1/live?size=small").await.unwrap();
+    socket.send(hello(token)).await.unwrap();
+    assert!(watched(&lens.small).await);
     app.trigger.trigger();
     let _ = timeout(Duration::from_secs(5), server).await.unwrap();
 }

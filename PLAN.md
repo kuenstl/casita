@@ -814,7 +814,11 @@ Status of step 2: **implemented** (2026-12-23) and run on the real camera for
 45 seconds: both lenses, a piece every half second, 11 seconds kept in 0.8
 and 1.2 MB, a picture in 0.4 seconds; about 1 % of a desktop's processor per
 lens. Not yet tried: on the Pi, over days, and through a real break.
-The video is `hev1`; Safari wants `hvc1`, to be seen to in step 3.
+
+Status of step 3: **implemented** (2026-12-24), tried with the real camera.
+Firefox 149 on Linux plays both large pictures, Chrome 159 there has no H.265
+and gets the small ones; both 1 to 2.5 seconds behind. Not yet tried: Safari
+and iPhones, Android, over Tailscale, and hours of watching.
 
 1. Check the video at home with `casita --check-camera`, by day and at
    night. Everything below depends on port 554 holding up. If it does not,
@@ -822,7 +826,8 @@ The video is `hev1`; Safari wants `hvc1`, to be seen to in step 3.
 2. One `ffmpeg` per lens copies the stream (no re-encoding) into MP4 pieces;
    the hub keeps the last 10 seconds in memory. Pictures for notifications
    are cut from there.
-3. Live view: a WebSocket behind the API token and a "Kameras" tab.
+3. Live view: a WebSocket behind the API token and a "Kameras" tab. H.265
+   as the camera sends it, or its small H.264 stream for browsers without.
 4. Recordings: a clip from 10 seconds before a person appears until 10
    seconds after, at most 2 minutes per file; kept 14 days or 10 GB.
 5. README: how to take the camera off the internet, and the rules for a
