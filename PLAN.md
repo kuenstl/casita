@@ -756,8 +756,8 @@ tried on the Dahua P5D-5F-PV, whose local interface is unconfirmed.
 ### Cameras that only speak the app protocol
 
 Status: **implemented**. Login, event subscription and keep-alive tried
-on the real P5D-5F-PV (firmware 2.860, 2026-12-20); a person event and the
-picture not yet.
+on the real P5D-5F-PV (firmware 2.860, 2026-12-20), the picture too
+(2026-12-23, both lenses); a person event not yet.
 
 - Found at home: the P5D-5F-PV has no web interface (80 closed, no ONVIF);
   only 37777 (app protocol) and 554 (video) are open, and DMSS has no
@@ -783,11 +783,11 @@ picture not yet.
   `snapManager.snapshot` answers `true` but sends nothing back;
   `snapManager.attachFileProc` answers "internal error" to every parameter
   set tried (the documented HTTP form `Flags`/`Events`/`channel`).
-- Unknown until tried: which event it sends for a person, and whether its
-  RTSP stream gives `ffmpeg` a frame. On 2026-12-20 at night `ffmpeg`
-  failed with "Invalid data" and port 554 then stopped answering for a
-  while, though 37777 kept answering; it may be a battery or solar
-  model that sleeps.
+- Unknown until tried: which event it sends for a person.
+- Port 554 wants TLS (setting `MediaEncrypt.RTSPOverTls`, on) and resets
+  every plain connection. Inside TLS it answers only `rtsp://` addresses
+  and ignores `rtsps://`, which is what `ffmpeg` asks for over TLS. Hence
+  the relay in `relay.rs`. TLS 1.2 only, certificate signed by itself.
 - Picture: one frame from the RTSP main stream
   (`/cam/realmonitor?channel=N&subtype=0`, port 554), taken by running
   `ffmpeg` once per detected person. The Docker image carries a static
@@ -797,7 +797,13 @@ picture not yet.
 
 ### In place of DMSS: live view and recordings
 
-Status: **step 1 implemented**, waiting for its result on the real camera.
+Status: **step 1 done at night** (2026-12-23), the run by day is still to
+come. Both main streams: H.265, 2880x1620, 15 pictures/s, 0.5 and 0.8
+Mbit/s, a key frame every 2 seconds, no sound; sub streams H.264, 640x360.
+One run was steady (longest pause 0.3 s). The run before it, while the same
+computer was compiling, had both main streams pause for 10 seconds at once
+and one sub stream not start; the cause is not known, so step 2 has to
+cope with such a pause.
 Goal: Casita replaces the DMSS app, so that the camera can be cut off from
 the internet (first in the router, later in a VLAN of its own).
 

@@ -436,9 +436,8 @@ async fn the_picture_is_cut_from_the_video_stream() {
     );
     let called = std::fs::read_to_string(&called).unwrap();
     assert!(
-        called.contains(
-            "rtsp://admin:correct%20horse@127.0.0.1:554/cam/realmonitor?channel=2&subtype=0"
-        ),
+        called.contains("rtsp://admin:correct%20horse@127.0.0.1:")
+            && called.contains("/cam/realmonitor?channel=2&subtype=0"),
         "{called}"
     );
     assert!(called.contains("-rtsp_transport tcp") && called.contains("-frames:v 1"));
