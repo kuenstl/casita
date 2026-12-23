@@ -397,6 +397,7 @@ app's own protocol:
 name = "Haustür"
 host = "192.168.1.70"    # port 37777 unless you add one
 protocol = "app"
+lenses = 2               # how many the camera has; 1 unless you say so
 ```
 
 Try it by hand first. This logs in, watches the camera's events and its
@@ -425,10 +426,13 @@ use up one of the camera's connections. The last lines are the result:
   the password.
 
 - **The picture is cut from the video stream.** The app protocol hands
-  out events, not stills. When a person is detected the hub runs `ffmpeg`
-  once to take one frame from the camera's port 554 (the main stream,
-  scaled to 1280 wide). That takes two to three seconds, so the picture
-  is that much later than the event. The Docker image brings `ffmpeg`
+  out events, not stills. So the hub keeps each lens's video (port 554, the
+  main stream) running through `ffmpeg` and holds about the last 10 seconds
+  in memory: 1 to 2 MB per lens with a P5D-5F-PV, never more than 32 MB,
+  nothing on disk. When a person is detected, `ffmpeg` turns the newest
+  frame into a picture 1280 wide. If the video is away at that moment, or
+  with `lenses = 0`, the camera is asked for a frame instead, which takes
+  two to three seconds. The Docker image brings `ffmpeg`
   along; without Docker, install it (`sudo apt install ffmpeg`). Without
   it the notification goes out as text.
 - **Video over TLS.** The P5D-5F-PV refuses unencrypted video. `ffmpeg`
@@ -436,8 +440,8 @@ use up one of the camera's connections. The last lines are the result:
   a port on its own machine for `ffmpeg` and does the encryption itself.
   Cameras without TLS are spoken to plainly. The camera's certificate is
   not checked, because it is signed by the camera itself.
-- While `ffmpeg` runs, the camera's user name and password are in its
-  command line, visible to anyone who can list processes on the Pi (inside
+- While `ffmpeg` runs, and that is now all the time, the camera's user
+  name and password are in its command line, visible to anyone who can list processes on the Pi (inside
   the container: nobody else). It is kept out of the hub's log.
 - **Dahua does not describe this protocol.** It follows two open projects
   that speak it (the Home Assistant Dahua integration and DahuaConsole).

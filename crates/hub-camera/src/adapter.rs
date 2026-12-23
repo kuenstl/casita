@@ -13,12 +13,14 @@ use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::dhip::{self, DhipError, Session, Step};
 use crate::digest::Challenge;
 use crate::events::{Event, EventParser};
+use crate::live::{self, Lens};
 use crate::still::{StillError, VideoStream};
 
 const ADAPTER: &str = "camera";
@@ -201,6 +203,9 @@ pub struct CameraSpec {
     pub protocol: Protocol,
     /// Whether a person raises a notification.
     pub notify: bool,
+    /// How many lenses' video runs all the time; only over the app
+    /// protocol.
+    pub lenses: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,6 +324,9 @@ struct Follower {
     spec: CameraSpec,
     password: String,
     video: VideoStream,
+    lenses: Vec<Lens>,
+    /// Tells the lenses whether the camera is there and takes the password.
+    logged_in: watch::Sender<bool>,
     /// Whether the missing ffmpeg has been mentioned.
     no_ffmpeg_said: Arc<std::sync::atomic::AtomicBool>,
     camera: Camera,
@@ -335,6 +343,7 @@ struct Follower {
 
 impl Follower {
     fn set_unavailable(&mut self) {
+        self.logged_in.send_replace(false);
         let now = Timestamp::now();
         for sensor in [&mut self.person, &mut self.motion] {
             sensor.on = false;
@@ -375,14 +384,19 @@ impl Follower {
         self.last_notified = Some(now);
         if self.spec.protocol == Protocol::Dhip {
             // The app protocol hands out no pictures; the video does.
-            let (video, notifier, name) = (
+            let (video, lens, notifier, name) = (
                 self.video.clone(),
+                self.lenses.get(index as usize).cloned(),
                 self.notifier.clone(),
                 self.spec.name.clone(),
             );
             let said = Arc::clone(&self.no_ffmpeg_said);
             tokio::spawn(async move {
-                match video.still(index.saturating_add(1)).await {
+                let picture = match lens {
+                    Some(lens) => lens.picture().await,
+                    None => video.still(index.saturating_add(1)).await,
+                };
+                match picture {
                     Ok(jpeg) => {
                         notifier.send_with_picture(ADAPTER, "Person erkannt", &name, jpeg);
                         return;
@@ -457,6 +471,7 @@ impl Follower {
             info!(camera = %self.spec.name, "following the camera's events");
         }
         self.silent = false;
+        self.logged_in.send_replace(true);
         // The camera reports what is going on right now as it connects;
         // until then nothing is.
         self.person.set(&self.store, false);
@@ -561,22 +576,38 @@ impl CameraAdapter {
                 backoff: (Duration::from_secs(1), Duration::from_secs(60)),
             }
         };
+        let live_timing = if options.fast {
+            live::Timing {
+                stall: timing.silence_limit,
+                refused_pause: timing.refused_pause,
+                backoff: timing.backoff,
+            }
+        } else {
+            live::Timing::default()
+        };
         let followers = options
             .cameras
             .iter()
             .map(|spec| {
+                let ffmpeg = if options.ffmpeg.is_empty() {
+                    "ffmpeg"
+                } else {
+                    &options.ffmpeg
+                };
+                let video = VideoStream::new(ffmpeg, &spec.host, &spec.user, &options.password);
+                let lenses = match spec.protocol {
+                    Protocol::Http => 0,
+                    Protocol::Dhip => spec.lenses,
+                };
+                let lens = |channel| {
+                    let name = format!("{} {channel}", spec.name);
+                    Lens::new(name, video.clone(), channel, live_timing)
+                };
                 Ok(Follower {
                     password: options.password.clone(),
-                    video: VideoStream::new(
-                        if options.ffmpeg.is_empty() {
-                            "ffmpeg"
-                        } else {
-                            &options.ffmpeg
-                        },
-                        &spec.host,
-                        &spec.user,
-                        &options.password,
-                    ),
+                    lenses: (1..=lenses).map(lens).collect(),
+                    logged_in: watch::Sender::new(false),
+                    video,
                     no_ffmpeg_said: Arc::default(),
                     camera: Camera::with_silence_limit(
                         &spec.host,
@@ -626,6 +657,10 @@ impl CameraAdapter {
         self.register();
         let mut tasks = tokio::task::JoinSet::new();
         for follower in self.followers {
+            for lens in &follower.lenses {
+                let logged_in = follower.logged_in.subscribe();
+                tasks.spawn(lens.clone().run(logged_in, shutdown.clone()));
+            }
             tasks.spawn(follower.run(shutdown.clone()));
         }
         while tasks.join_next().await.is_some() {}

@@ -5,6 +5,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::relay::Relay;
@@ -92,21 +93,13 @@ impl VideoStream {
         )
     }
 
-    fn arguments(&self, port: u16, channel: u32) -> Vec<String> {
+    /// What makes a JPEG of the first frame that gets through `filter`.
+    fn jpeg_arguments(filter: &str) -> Vec<String> {
         [
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            // UDP loses packets on Wi-Fi, and a damaged frame is a grey one.
-            "-rtsp_transport",
-            "tcp",
-            "-i",
-            &self.url(port, channel, 0),
             "-frames:v",
             "1",
             "-vf",
-            &format!("scale='min({MAX_WIDTH},iw)':-2"),
+            &format!("{filter}scale='min({MAX_WIDTH},iw)':-2"),
             "-q:v",
             "4",
             "-f",
@@ -133,9 +126,39 @@ impl VideoStream {
             .relay()
             .await
             .map_err(|err| StillError::Start(err.kind()))?;
-        let child = Command::new(&self.program)
-            .args(self.arguments(relay.port(), channel))
-            .stdin(Stdio::null())
+        let mut command = Command::new(&self.program);
+        command
+            // UDP loses packets on Wi-Fi, and a damaged frame is a grey one.
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+            .args(["-rtsp_transport", "tcp", "-i"])
+            .arg(self.url(relay.port(), channel, 0))
+            .args(Self::jpeg_arguments(""));
+        let outcome = self.picture(command, Vec::new()).await;
+        match (outcome, relay.trouble()) {
+            (Err(StillError::Failed(_)), Some(trouble)) => Err(StillError::Failed(trouble)),
+            (outcome, _) => outcome,
+        }
+    }
+
+    /// One JPEG of the last of the `frames` in an MP4 file.
+    pub(crate) async fn last_frame(
+        &self,
+        file: Vec<u8>,
+        frames: u32,
+    ) -> Result<Vec<u8>, StillError> {
+        let last = format!("select='gte(n,{})',", frames.saturating_sub(1));
+        let mut command = Command::new(&self.program);
+        command
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(["-f", "mp4", "-i", "pipe:0"])
+            .args(Self::jpeg_arguments(&last));
+        self.picture(command, file).await
+    }
+
+    /// Runs `ffmpeg` on `input` and returns what it wrote.
+    async fn picture(&self, mut command: Command, input: Vec<u8>) -> Result<Vec<u8>, StillError> {
+        let mut child = command
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // Also when the time runs out below.
@@ -145,15 +168,20 @@ impl VideoStream {
                 std::io::ErrorKind::NotFound => StillError::NotInstalled,
                 kind => StillError::Start(kind),
             })?;
-        let output = tokio::time::timeout(LIMIT, child.wait_with_output())
+        let stdin = child.stdin.take();
+        let feed = async move {
+            if let Some(mut stdin) = stdin {
+                // It may have seen enough before the end.
+                let _ = stdin.write_all(&input).await;
+            }
+        };
+        let run = async { tokio::join!(child.wait_with_output(), feed).0 };
+        let output = tokio::time::timeout(LIMIT, run)
             .await
             .map_err(|_| StillError::Timeout)?
             .map_err(|err| StillError::Start(err.kind()))?;
         if output.status.success() && !output.stdout.is_empty() {
             return Ok(output.stdout);
-        }
-        if let Some(trouble) = relay.trouble() {
-            return Err(StillError::Failed(trouble));
         }
         let said = String::from_utf8_lossy(&output.stderr);
         let last = said

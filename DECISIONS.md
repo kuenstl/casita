@@ -443,3 +443,15 @@ Short notes on design choices, newest last.
 122. **The camera's certificate is not checked.** It is signed by the camera
     itself. Someone in the home network could pose as the camera, as with
     plain RTSP; the password is sent only as a digest.
+123. **Each lens's video runs all the time**, in pieces of half a second that
+    `ffmpeg` copies without decoding. The picture for a notification then
+    shows the moment of the event and does not wait for a connection. Live
+    view and recordings will use the same pieces. `lenses` says how many
+    there are, rather than trying: a lens that does not exist looks like
+    one that is broken.
+124. **The hub reads the MP4 pieces itself**, only as far as needed: where a
+    piece ends, whether it starts with a key frame, how many frames it has.
+    A crate for that would be larger than the 50 lines.
+125. **Video connects only while the event connection is logged in.** That
+    one tries a wrong password every 10 minutes; `ffmpeg` for each lens on
+    top of it could lock the account.

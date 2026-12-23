@@ -196,6 +196,7 @@ impl Rig {
                 user: USER.into(),
                 protocol: Protocol::Http,
                 notify,
+                ..CameraSpec::default()
             }],
             password: password.into(),
             ffmpeg: String::new(),

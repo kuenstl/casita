@@ -14,6 +14,7 @@ pub const ENV_API_TOKEN: &str = "CASITA_API_TOKEN";
 pub const ENV_RADIO_PIN: &str = "CASITA_RADIO_PIN";
 pub const ENV_CAMERA_PASSWORD: &str = "CASITA_CAMERA_PASSWORD";
 pub const ENV_VAPID_PRIVATE_KEY: &str = "CASITA_VAPID_PRIVATE_KEY";
+const MAX_CAMERA_LENSES: u32 = 4;
 /// Shorter tokens are refused; they would be guessable.
 pub const MIN_API_TOKEN_LEN: usize = 16;
 
@@ -199,6 +200,10 @@ pub struct CameraConfig {
     /// How to talk to the camera.
     #[serde(default)]
     pub protocol: CameraProtocol,
+    /// How many lenses the camera has. With `protocol = "app"` the video of
+    /// each runs all the time; 0 fetches video only for a picture.
+    #[serde(default = "default_camera_lenses")]
+    pub lenses: u32,
     /// Whether a detected person raises a notification (with a picture
     /// where the protocol offers one).
     #[serde(default = "default_true")]
@@ -225,6 +230,10 @@ impl CameraConfig {
 
 fn default_camera_user() -> String {
     "admin".into()
+}
+
+fn default_camera_lenses() -> u32 {
+    1
 }
 
 /// Rain from GeoSphere Austria's nowcast for one place.
@@ -588,6 +597,9 @@ impl Config {
                     "camera.user {user:?} may only contain letters, digits, '_', '-' and '.'"
                 ));
             }
+            if camera.lenses > MAX_CAMERA_LENSES {
+                return invalid(format!("camera.lenses must be at most {MAX_CAMERA_LENSES}"));
+            }
             let id = crate::entity::EntityId::new("camera", camera.device_id(), "person");
             if !camera_ids.insert(id.clone()) {
                 return invalid(format!(
@@ -887,6 +899,7 @@ mod tests {
         assert_eq!(config.cameras[0].device_id(), "door");
         assert_eq!(config.cameras[0].user, "admin");
         assert!(config.cameras[0].notify);
+        assert_eq!(config.cameras[0].lenses, 1);
         assert_eq!(config.cameras[0].protocol, CameraProtocol::Http);
         let app = Config::parse(&format!("{text}\nprotocol = \"app\""), password).unwrap();
         assert_eq!(app.cameras[0].protocol, CameraProtocol::App);
@@ -904,6 +917,7 @@ mod tests {
         assert!(bad("host = \"admin:pw@h\"").contains("camera.host"));
         assert!(bad("host = \"http://h\"").contains("camera.host"));
         assert!(bad("host = \"h\"\nuser = \"a\\\"b\"").contains("camera.user"));
+        assert!(bad("host = \"h\"\nlenses = 5").contains("camera.lenses"));
         assert!(bad("host = \"h\"\nid = \"A\"").contains("camera.id"));
         assert!(bad("host = \"h\"\n[[camera]]\nname = \"A\"\nhost = \"i\"").contains("camera.a"));
     }
