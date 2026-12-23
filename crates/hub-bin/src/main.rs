@@ -279,6 +279,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         rooms: Arc::new(config.rooms().map_err(anyhow::Error::msg)?),
         notifier: notifier.clone(),
         push: push_info,
+        allowed_hosts: config.api.allowed_hosts.clone().into(),
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),
         shutdown: shutdown.clone(),
     };

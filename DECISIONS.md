@@ -338,7 +338,9 @@ Short notes on design choices, newest last.
 98. **`/pictures/<id>` needs no token.** A phone showing a push
     notification fetches the picture without any way to send one. The id
     is 128 random bits, handed out only inside the (encrypted) push
-    message and the token-protected notification list.
+    message and, to requests with the token, in the notification list. The
+    list itself stays open like every other read; without the token it
+    leaves the ids out.
 99. **Cameras are followed over Dahua's HTTP event stream, from another
     project's source.** Dahua's description was not reachable; the Home
     Assistant Dahua integration is the reference. The hub listens for
@@ -401,3 +403,25 @@ Short notes on design choices, newest last.
 113. **Remote addresses and rolling codes are cut out of Somfy
     recordings.** They are enough to build a remote for the motor, and
     recordings are meant to be shared as test fixtures.
+114. **The hub answers only to names that cannot be a website's.** Reads need
+    no token, so a web page could otherwise point its own domain at the hub
+    and read it (DNS rebinding). Addresses, single-label names, private
+    suffixes and `.ts.net` always pass; others go into `api.allowed_hosts`.
+    `.fritz.box` is not built in because `.box` is a public domain ending.
+    `/ws` also checks `Origin`, which browsers do not do for WebSockets.
+115. **Push endpoints are checked with the `url` crate**, the parser reqwest
+    itself uses. The earlier check of the text could be passed with
+    `https://192.168.1.1?.push.apple.com`. No new code in the binary.
+116. **The Shelly password is only used with devices from the config file.**
+    Over WebSocket, Shelly's digest covers neither the method nor the
+    address, so a pretend device could pass a real one's challenge to the
+    hub and use the answer there. mDNS announcements are not proof of
+    anything. Devices without a password are still found by themselves.
+117. **Answers from devices have a size limit**, and at most 64 WebSocket
+    clients are served, so that one broken device or client cannot take the
+    hub's memory.
+118. **Zigbee2MQTT's frontend needs a token and may not load JavaScript; MQTT
+    accounts are limited by an ACL.** Both could otherwise do what
+    `read_only` and the API token are there to prevent. The settings are
+    environment variables in `compose.yaml`, so they also reach
+    installations whose `configuration.yaml` already exists.

@@ -166,10 +166,14 @@ impl EventParser {
             None => return None,
         };
 
-        let end = match (length, next) {
+        // The length is whatever the camera wrote, up to `usize::MAX`.
+        let announced_end = length
+            .and_then(|length| body_start.checked_add(length))
+            .filter(|end| *end <= limit);
+        let end = match (announced_end, next) {
             // The length says the part is complete: no need to wait for
             // the next boundary, which may be a heartbeat away.
-            (Some(length), _) if body_start + length <= limit => body_start + length,
+            (Some(end), _) => end,
             (_, Some(next)) => next,
             _ => return None,
         };
@@ -304,6 +308,18 @@ mod tests {
         assert_eq!(
             parser.push(b"--b\r\n"),
             ["Code=VideoMotion;action=Stop;index=0"]
+        );
+    }
+
+    #[test]
+    fn an_absurd_length_is_survived() {
+        let mut parser = EventParser::new("b");
+        let huge = format!("--b\r\nContent-Length: {}\r\n\r\nx\r\n", usize::MAX);
+        assert!(parser.push(huge.as_bytes()).is_empty());
+        // The next boundary ends the part, and the stream goes on.
+        assert_eq!(
+            parser.push(b"--b\r\nContent-Length: 2\r\n\r\nok\r\n"),
+            ["x", "ok"]
         );
     }
 

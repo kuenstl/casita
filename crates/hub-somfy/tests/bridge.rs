@@ -287,3 +287,18 @@ async fn read_only_hub_sends_no_command() {
     assert_eq!(bridge.requests(), ["/shades"]);
     hub.stop().await;
 }
+
+#[tokio::test]
+async fn an_endless_list_is_not_read_to_its_end() {
+    let mut shades = shades();
+    shades[0]["name"] = json!("x".repeat(300 * 1024));
+    let bridge = FakeBridge::start(shades).await;
+    let hub = Hub::start(&bridge, true, timing());
+    until("the hub asked again", || bridge.requests().len() >= 3).await;
+    assert!(hub.store.list().is_empty());
+    hub.trigger.trigger();
+    timeout(Duration::from_secs(5), hub.task)
+        .await
+        .unwrap()
+        .unwrap();
+}

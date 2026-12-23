@@ -393,6 +393,11 @@ pub struct ApiConfig {
     /// through the API must carry it as a bearer token.
     #[serde(skip)]
     pub token: Option<Secret>,
+    /// Further names the hub is reached by. Addresses, names without a
+    /// dot, `.local`, `.lan` and Tailscale names always work; any other is
+    /// refused, or a website could pose as the hub ("DNS rebinding").
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for ApiConfig {
@@ -400,6 +405,7 @@ impl Default for ApiConfig {
         Self {
             listen: default_listen(),
             token: None,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -635,6 +641,16 @@ impl Config {
             }
             _ => {}
         }
+        if let Some(host) = self.api.allowed_hosts.iter().find(|host| {
+            host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        }) {
+            return invalid(format!(
+                "api.allowed_hosts {host:?} must be a bare host name such as \"hub.example.org\""
+            ));
+        }
         if self
             .timezone
             .as_deref()
@@ -714,6 +730,16 @@ mod tests {
         assert!(!config.shelly.enabled);
         assert_eq!(config.log.level, LogLevel::Info);
         assert_eq!(config.api.listen.port(), 8080);
+    }
+
+    #[test]
+    fn allowed_hosts_are_bare_names() {
+        let config = parse("[api]\nallowed_hosts = [\"pi.fritz.box\"]").unwrap();
+        assert_eq!(config.api.allowed_hosts, ["pi.fritz.box"]);
+        for bad in ["", "*", "http://pi.example", "pi.example:8080"] {
+            let message = invalid_message(&format!("[api]\nallowed_hosts = [{bad:?}]"));
+            assert!(message.contains("allowed_hosts"), "{bad}: {message}");
+        }
     }
 
     #[test]

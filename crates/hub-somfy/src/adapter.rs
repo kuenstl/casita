@@ -14,11 +14,12 @@ use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 
-use crate::bridge::{Bridge, BridgeError, Event, Press, ShadeList, parse_frame};
+use crate::bridge::{Bridge, BridgeError, Event, MAX_ANSWER_BYTES, Press, ShadeList, parse_frame};
 use crate::shade::Shade;
 
 /// Adapter name; the first part of every entity id it owns.
@@ -271,9 +272,12 @@ impl SomfyAdapter {
         commands: &mut Option<mpsc::Receiver<CommandRequest>>,
         connected: &mut Option<Instant>,
     ) -> Result<std::convert::Infallible, SessionError> {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_ANSWER_BYTES))
+            .max_frame_size(Some(MAX_ANSWER_BYTES));
         let (mut socket, _) = timeout(
             self.timing.connect_timeout,
-            connect_async(self.ws_url.as_str()),
+            connect_async_with_config(self.ws_url.as_str(), Some(config), false),
         )
         .await
         .map_err(|_| SessionError::ConnectTimeout)?

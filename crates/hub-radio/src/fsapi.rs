@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use hub_core::body::LimitedBody;
 use hub_core::command::WriteToken;
 
 pub const POWER: &str = "netRemote.sys.power";
@@ -16,6 +17,8 @@ pub const NAV_STATE: &str = "netRemote.nav.state";
 pub const SELECT_PRESET: &str = "netRemote.nav.action.selectPreset";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// An answer is a few lines of XML.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
@@ -65,7 +68,7 @@ impl Radio {
     }
 
     async fn request(&self, url: String) -> Result<String, FsError> {
-        let response = self
+        let mut response = self
             .client
             .get(url)
             .send()
@@ -76,10 +79,15 @@ impl Radio {
             403 => return Err(FsError::WrongPin),
             other => return Err(FsError::Http(other)),
         }
-        let body = response
-            .text()
+        let mut body = LimitedBody::new(MAX_ANSWER_BYTES);
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|err| FsError::Unreachable(err.without_url()))?;
+            .map_err(|err| FsError::Unreachable(err.without_url()))?
+        {
+            body.push(&chunk).map_err(|_| FsError::Malformed)?;
+        }
+        let body = body.into_text();
         match element(&body, "status") {
             Some("FS_OK") => Ok(body),
             Some(status) => Err(FsError::Status(status.to_owned())),

@@ -15,7 +15,8 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use tracing::{debug, info, warn};
 
 use crate::ADAPTER;
@@ -46,6 +47,8 @@ impl Default for Timing {
 
 /// How often one call answers a `stale` challenge before giving up.
 const MAX_STALE_RETRIES: u8 = 2;
+/// A full status or config is some ten kilobytes.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -63,6 +66,13 @@ pub enum SessionError {
     Silent,
     #[error("device requires a password; set CASITA_SHELLY_PASSWORD")]
     PasswordMissing,
+    /// Anyone on the network can announce a "Shelly", pass on a real
+    /// device's challenge and use our answer to log in there.
+    #[error(
+        "device wants the password but was only found on the network; \
+         list its address under [[shelly.device]] if it is yours"
+    )]
+    PasswordWithheld,
     #[error("device rejected the password")]
     PasswordRejected,
     #[error("device is throttling logins (too many failed attempts)")]
@@ -83,7 +93,10 @@ impl SessionError {
     pub fn is_auth_failure(&self) -> bool {
         matches!(
             self,
-            Self::PasswordMissing | Self::PasswordRejected | Self::Throttled
+            Self::PasswordMissing
+                | Self::PasswordWithheld
+                | Self::PasswordRejected
+                | Self::Throttled
         )
     }
 }
@@ -105,6 +118,9 @@ struct Connection<'a> {
     socket: Socket,
     ctx: &'a SessionContext,
     address: &'a str,
+    /// Whether the address is from the config file, so that the device
+    /// behind it may see our answer to a login challenge.
+    listed: bool,
     next_id: u64,
     auth: Option<auth::Session>,
     last_inbound: Instant,
@@ -179,6 +195,9 @@ impl Connection<'_> {
                     let Some(password) = &self.ctx.password else {
                         return Err(SessionError::PasswordMissing);
                     };
+                    if !self.listed {
+                        return Err(SessionError::PasswordWithheld);
+                    }
                     let challenge = Challenge::parse(&error.message)?;
                     if answered {
                         if !challenge.stale || stale_left == 0 {
@@ -314,20 +333,27 @@ impl Mirror {
 }
 
 /// Runs one session. Commands arriving on `commands` are sent to the
-/// device between notifications. `claim` is called once the device has identified
-/// itself; returning false means another session already serves it.
+/// device between notifications. `listed` says whether the address comes from
+/// the config file; only then is the password used. `claim` is called once the
+/// device has identified itself and may end the session, e.g. because another
+/// one already serves the device.
 ///
 /// Returns `Ok(())` only on shutdown; every other end is an error the
 /// caller turns into a reconnect.
 pub async fn run_session(
     address: &str,
+    listed: bool,
     ctx: &SessionContext,
     commands: &mut mpsc::Receiver<CommandRequest>,
-    claim: impl FnOnce(&DeviceMeta) -> bool,
+    claim: impl FnOnce(&DeviceMeta) -> Result<(), SessionError>,
     on_identified: impl FnOnce(&DeviceMeta),
 ) -> Result<(), SessionError> {
     let url = format!("ws://{address}/rpc");
-    let (socket, _) = timeout(ctx.timing.connect_timeout, connect_async(url.as_str()))
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let connect = connect_async_with_config(url.as_str(), Some(config), false);
+    let (socket, _) = timeout(ctx.timing.connect_timeout, connect)
         .await
         .map_err(|_| SessionError::ConnectTimeout)?
         .map_err(|err| SessionError::Connect(err.to_string()))?;
@@ -335,6 +361,7 @@ pub async fn run_session(
         socket,
         ctx,
         address,
+        listed,
         next_id: 1,
         auth: None,
         last_inbound: Instant::now(),
@@ -344,9 +371,7 @@ pub async fn run_session(
     let info = connection.call(Method::GetDeviceInfo).await?;
     let meta =
         DeviceMeta::parse(&info).ok_or(SessionError::BadReply(Method::GetDeviceInfo.as_str()))?;
-    if !claim(&meta) {
-        return Err(SessionError::Duplicate(meta.id));
-    }
+    claim(&meta)?;
     on_identified(&meta);
     let mut mirror = Mirror::sync(&mut connection, meta).await?;
     info!(

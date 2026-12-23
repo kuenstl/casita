@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use hub_core::body::LimitedBody;
 use hub_core::command::WriteToken;
 use serde_json::Value;
 
@@ -16,6 +17,9 @@ use crate::shade::Shade;
 /// Short enough that the bridge's silence is reported before the command
 /// router gives up waiting (5 s).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The full list of the 32 shades a bridge can have is well below this.
+pub(crate) const MAX_ANSWER_BYTES: usize = 256 * 1024;
 
 /// What identifies the hub's shades to a motor. With both, anyone could
 /// build a remote for it, so neither goes into a recording.
@@ -176,14 +180,19 @@ impl Bridge {
     }
 
     async fn get(&self, path: &str) -> Result<String, BridgeError> {
-        let response = self
+        let mut response = self
             .client
             .get(format!("{}{path}", self.base))
             .send()
             .await
             .map_err(BridgeError::Unreachable)?;
         let status = response.status().as_u16();
-        let body = response.text().await.map_err(BridgeError::Unreachable)?;
+        let mut body = LimitedBody::new(MAX_ANSWER_BYTES);
+        while let Some(chunk) = response.chunk().await.map_err(BridgeError::Unreachable)? {
+            body.push(&chunk)
+                .map_err(|_| BridgeError::Malformed("far too long".into()))?;
+        }
+        let body = body.into_text();
         if status == 200 {
             return Ok(body);
         }

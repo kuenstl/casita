@@ -6,3 +6,5 @@
 *.db-wal
 /deploy/mosquitto/passwd
 /deploy/zigbee2mqtt/data/
+# Captures of --record: they say where you live.
+/recorded/

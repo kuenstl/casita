@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hub_core::backoff::Backoff;
+use hub_core::body::LimitedBody;
 use hub_core::entity::{DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, Timestamp};
-use hub_core::notify::Notifier;
+use hub_core::notify::{MAX_PICTURE_BYTES, Notifier};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
@@ -44,7 +45,7 @@ pub enum CameraError {
     UnknownLogin,
     #[error("the camera answered HTTP {0}")]
     Http(u16),
-    #[error("the camera sent no picture")]
+    #[error("the camera sent no usable picture")]
     NoPicture,
     #[error("the camera did not answer in time")]
     Timeout,
@@ -160,14 +161,18 @@ impl Camera {
     /// count from 1.
     pub async fn snapshot(&self, channel: u32) -> Result<Vec<u8>, CameraError> {
         let fetch = async {
-            let response = self
+            let mut response = self
                 .get(&format!("/cgi-bin/snapshot.cgi?channel={channel}"))
                 .await?;
-            let bytes = response.bytes().await.map_err(unreachable)?;
-            if bytes.is_empty() {
+            let mut picture = LimitedBody::new(MAX_PICTURE_BYTES);
+            while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+                picture.push(&chunk).map_err(|_| CameraError::NoPicture)?;
+            }
+            let picture = picture.into_bytes();
+            if picture.is_empty() {
                 return Err(CameraError::NoPicture);
             }
-            Ok(bytes.to_vec())
+            Ok(picture)
         };
         tokio::time::timeout(SNAPSHOT_TIMEOUT, fetch)
             .await
@@ -377,7 +382,7 @@ impl Follower {
             );
             let said = Arc::clone(&self.no_ffmpeg_said);
             tokio::spawn(async move {
-                match video.still(index + 1).await {
+                match video.still(index.saturating_add(1)).await {
                     Ok(jpeg) => {
                         notifier.send_with_picture(ADAPTER, "Person erkannt", &name, jpeg);
                         return;
@@ -400,7 +405,7 @@ impl Follower {
             self.spec.name.clone(),
         );
         tokio::spawn(async move {
-            match camera.snapshot(index + 1).await {
+            match camera.snapshot(index.saturating_add(1)).await {
                 Ok(jpeg) => {
                     notifier.send_with_picture(ADAPTER, "Person erkannt", &name, jpeg);
                 }

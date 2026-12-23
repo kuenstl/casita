@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use url::Url;
 
 use crate::entity::Timestamp;
 
@@ -190,12 +191,9 @@ pub struct PushSubscription {
 
 impl PushSubscription {
     /// The `scheme://host[:port]` part of the endpoint.
-    pub fn origin(&self) -> Option<&str> {
-        let after_scheme = self.endpoint.find("://")? + 3;
-        let end = self.endpoint[after_scheme..]
-            .find('/')
-            .map_or(self.endpoint.len(), |i| after_scheme + i);
-        Some(&self.endpoint[..end])
+    pub fn origin(&self) -> Option<String> {
+        let origin = Url::parse(&self.endpoint).ok()?.origin();
+        origin.is_tuple().then(|| origin.ascii_serialization())
     }
 
     pub fn validate(&self, policy: EndpointPolicy) -> Result<(), String> {
@@ -207,19 +205,24 @@ impl PushSubscription {
         {
             return Err("endpoint is not a plain URL".into());
         }
-        let origin = self.origin().ok_or("endpoint is not a URL")?;
+        // Read by the parser that also decides where the request goes:
+        // a check of the text alone can be tricked with `?`, `#` or `\`.
+        let url = Url::parse(endpoint).map_err(|_| "endpoint is not a URL")?;
+        let host = url.host_str().ok_or("endpoint is not a URL")?;
         if policy == EndpointPolicy::KnownServices {
-            let host = origin
-                .strip_prefix("https://")
-                .ok_or("endpoint must use https")?;
+            if url.scheme() != "https" {
+                return Err("endpoint must use https".into());
+            }
             let known = PUSH_HOSTS
                 .iter()
                 .any(|known| match known.strip_prefix('.') {
                     Some(_) => host.ends_with(known),
                     None => host == *known,
                 });
-            // No port, no user info: the host must be exactly a known one.
-            if !known || host.contains(['@', ':']) {
+            // No port, no user info: exactly a known host and nothing else.
+            let plain =
+                url.port().is_none() && url.username().is_empty() && url.password().is_none();
+            if !known || !plain {
                 return Err(format!("{host:?} is not a known push service"));
             }
         }
@@ -291,6 +294,11 @@ mod tests {
             "https://fcm.googleapis.com:8443/x",
             "https://evilnotify.windows.com.example/x",
             "https://fcm.googleapis.com/a b",
+            "https://127.0.0.1?.push.apple.com/x",
+            "https://127.0.0.1#.push.apple.com/x",
+            "https://127.0.0.1\\.push.apple.com/x",
+            "https://evil.example?.notify.windows.com",
+            "https://user:pw@fcm.googleapis.com/x",
             "fcm.googleapis.com/x",
         ] {
             assert!(
@@ -322,7 +330,9 @@ mod tests {
                 .contains("p256dh")
         );
         assert_eq!(
-            subscription("https://fcm.googleapis.com/x").origin(),
+            subscription("https://fcm.googleapis.com/x")
+                .origin()
+                .as_deref(),
             Some("https://fcm.googleapis.com")
         );
     }

@@ -7,7 +7,8 @@
 //! - `GET /commands?limit=<n>` — the audit log, newest first
 //! - `GET /automations` — each rule and when it last fired
 //! - `GET /rooms` — entities grouped the way the dashboard shows them
-//! - `GET /notifications?limit=<n>` — newest first
+//! - `GET /notifications?limit=<n>` — newest first; the ids of pictures only
+//!   with the bearer token
 //! - `GET /push/key` — whether Web Push is on, and the key to subscribe with
 //! - `GET /ws` — a snapshot, then every change as it happens
 //! - `GET /` and a few static files — the dashboard
@@ -17,6 +18,7 @@
 //! - `POST` / `DELETE /push/subscriptions`, `POST /push/test` — need the
 //!   bearer token too, but touch no device and work while read-only.
 
+mod guard;
 mod web;
 
 use std::sync::Arc;
@@ -29,7 +31,7 @@ use axum::http::header::{self, AUTHORIZATION};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router, middleware};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{Action, Command, CommandError, CommandRouter};
 use hub_core::entity::{Entity, EntityId, Timestamp};
@@ -41,6 +43,7 @@ use hub_history::{History, HistoryQuery};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -48,6 +51,10 @@ use tracing::{debug, warn};
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// A client that cannot take a message for this long is dropped.
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Far more dashboards than a household has open. Each one costs the hub a
+/// task and a buffer, and opening one needs no token.
+const MAX_WS_CLIENTS: usize = 64;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -62,6 +69,8 @@ pub struct AppState {
     /// The bearer token that authorizes commands. Without one, no command
     /// is accepted.
     pub api_token: Option<Arc<str>>,
+    /// Names the hub goes by besides those that are always accepted.
+    pub allowed_hosts: Arc<[String]>,
     pub shutdown: Shutdown,
 }
 
@@ -92,6 +101,11 @@ pub fn router(state: AppState) -> Router {
         .route("/push/test", post(push_test))
         .route("/ws", get(websocket))
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
+        .layer(Extension(Arc::new(Semaphore::new(MAX_WS_CLIENTS))))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard::check_host,
+        ))
         .with_state(state)
 }
 
@@ -302,10 +316,11 @@ async fn list_rooms(State(app): State<AppState>) -> Json<Value> {
 
 async fn list_notifications(
     State(app): State<AppState>,
+    headers: HeaderMap,
     params: Result<Query<CommandsParams>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Query(params) = params.map_err(|err| ApiError::BadRequest(err.body_text()))?;
-    let notifications = app
+    let mut notifications = app
         .history
         .notifications(params.limit)
         .await
@@ -313,6 +328,12 @@ async fn list_notifications(
             warn!("notifications query failed: {err}");
             ApiError::Internal
         })?;
+    // Whoever has a picture's id can fetch it, so only the token gets ids.
+    if authorize(&app, &headers, Purpose::Notifications).is_err() {
+        for notification in &mut notifications {
+            notification.picture = None;
+        }
+    }
     Ok(Json(json!({ "notifications": notifications })))
 }
 
@@ -442,9 +463,31 @@ async fn push_test(
     Ok(Json(json!({ "status": "sent", "notification": sent })))
 }
 
-async fn websocket(State(app): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+async fn websocket(
+    State(app): State<AppState>,
+    Extension(slots): Extension<Arc<Semaphore>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if !guard::same_origin(&headers, &app.allowed_hosts) {
+        return ApiError::Command(
+            StatusCode::FORBIDDEN,
+            "foreign_origin",
+            "only the hub's own dashboard may connect from a browser".into(),
+        )
+        .into_response();
+    }
+    let Ok(slot) = slots.try_acquire_owned() else {
+        return ApiError::Command(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many",
+            "too many open connections".into(),
+        )
+        .into_response();
+    };
     upgrade.on_upgrade(move |socket| async move {
         stream(socket, app).await;
+        drop(slot);
         debug!("websocket client gone");
     })
 }
