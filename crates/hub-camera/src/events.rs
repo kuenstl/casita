@@ -48,6 +48,27 @@ impl Event {
         })
     }
 
+    /// The events in a `client.notifyEventStream` message of the app
+    /// protocol, which carries the same fields as JSON.
+    pub fn from_notification(message: &Value) -> Vec<Self> {
+        if message["method"] != "client.notifyEventStream" {
+            return Vec::new();
+        }
+        let events = message["params"]["eventList"].as_array();
+        events
+            .into_iter()
+            .flatten()
+            .filter_map(|event| {
+                Some(Self {
+                    code: event["Code"].as_str()?.to_owned(),
+                    action: event["Action"].as_str()?.to_owned(),
+                    index: event["Index"].as_u64().unwrap_or(0) as u32,
+                    data: event.get("Data").filter(|data| !data.is_null()).cloned(),
+                })
+            })
+            .collect()
+    }
+
     pub fn is_motion(&self) -> bool {
         self.code == "VideoMotion"
     }
@@ -221,6 +242,32 @@ mod tests {
         let odd = Event::parse("Code=VideoMotion;action=Start;index=0;data={oops").unwrap();
         assert_eq!(odd.data, None);
         assert!(odd.is_motion());
+    }
+
+    /// The shape is from a message quoted in the Home Assistant
+    /// integration's source.
+    #[test]
+    fn reads_events_of_the_app_protocol() {
+        let message = json!({
+            "id": 8,
+            "method": "client.notifyEventStream",
+            "params": { "SID": 513, "eventList": [
+                { "Action": "Start", "Code": "CrossRegionDetection", "Index": 0,
+                  "Data": { "Object": { "ObjectType": "Human" } } },
+                { "Action": "State", "Code": "VideoMotionInfo", "Index": 0, "Data": [{ "Id": 0 }] },
+                { "Action": "Pulse", "Code": "IntelliFrame" },
+            ]},
+            "session": 1722306858
+        });
+        let events = Event::from_notification(&message);
+        assert_eq!(events.len(), 3);
+        assert!(events[0].is_person());
+        assert!(!events[1].is_person() && !events[1].is_motion());
+        assert_eq!(
+            (events[2].action.as_str(), events[2].index, &events[2].data),
+            ("Pulse", 0, &None)
+        );
+        assert!(Event::from_notification(&json!({"id": 3, "result": true})).is_empty());
     }
 
     #[test]
