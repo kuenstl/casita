@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::relay::Relay;
+
 const RTSP_PORT: u16 = 554;
 /// Connecting, waiting for the next full frame and encoding.
 const LIMIT: Duration = Duration::from_secs(12);
@@ -75,18 +77,22 @@ impl VideoStream {
         &self.program
     }
 
-    /// Dahua's address for a channel's main (0) or sub stream (1). Channels
-    /// count from 1.
-    pub(crate) fn url(&self, channel: u32, subtype: u8) -> String {
+    /// The way to the camera, for one run of `ffmpeg`.
+    pub(crate) async fn relay(&self) -> std::io::Result<Relay> {
+        Relay::open(format!("{}:{RTSP_PORT}", self.host)).await
+    }
+
+    /// Dahua's address for a channel's main (0) or sub stream (1), through
+    /// the relay on `port`. Channels count from 1.
+    pub(crate) fn url(&self, port: u16, channel: u32, subtype: u8) -> String {
         format!(
-            "rtsp://{}:{}@{}:{RTSP_PORT}/cam/realmonitor?channel={channel}&subtype={subtype}",
+            "rtsp://{}:{}@127.0.0.1:{port}/cam/realmonitor?channel={channel}&subtype={subtype}",
             escape(&self.user),
             escape(&self.password),
-            self.host,
         )
     }
 
-    fn arguments(&self, channel: u32) -> Vec<String> {
+    fn arguments(&self, port: u16, channel: u32) -> Vec<String> {
         [
             "-nostdin",
             "-hide_banner",
@@ -96,7 +102,7 @@ impl VideoStream {
             "-rtsp_transport",
             "tcp",
             "-i",
-            &self.url(channel, 0),
+            &self.url(port, channel, 0),
             "-frames:v",
             "1",
             "-vf",
@@ -123,8 +129,12 @@ impl VideoStream {
 
     /// One JPEG of what the camera sees now.
     pub async fn still(&self, channel: u32) -> Result<Vec<u8>, StillError> {
+        let relay = self
+            .relay()
+            .await
+            .map_err(|err| StillError::Start(err.kind()))?;
         let child = Command::new(&self.program)
-            .args(self.arguments(channel))
+            .args(self.arguments(relay.port(), channel))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -141,6 +151,9 @@ impl VideoStream {
             .map_err(|err| StillError::Start(err.kind()))?;
         if output.status.success() && !output.stdout.is_empty() {
             return Ok(output.stdout);
+        }
+        if let Some(trouble) = relay.trouble() {
+            return Err(StillError::Failed(trouble));
         }
         let said = String::from_utf8_lossy(&output.stderr);
         let last = said
@@ -164,16 +177,16 @@ mod tests {
     fn the_address_is_dahuas_with_the_login_escaped() {
         let stream = VideoStream::new("ffmpeg", "192.168.1.70:37777", "admin", "p@ss/w:rd #1");
         assert_eq!(
-            stream.url(2, 0),
-            "rtsp://admin:p%40ss%2Fw%3Ard%20%231@192.168.1.70:554/cam/realmonitor?channel=2&subtype=0"
+            stream.url(4000, 2, 0),
+            "rtsp://admin:p%40ss%2Fw%3Ard%20%231@127.0.0.1:4000/cam/realmonitor?channel=2&subtype=0"
         );
         let plain = VideoStream::new("ffmpeg", "cam.lan", "viewer", "abc");
         assert!(
             plain
-                .url(1, 1)
-                .starts_with("rtsp://viewer:abc@cam.lan:554/")
+                .url(4000, 1, 1)
+                .starts_with("rtsp://viewer:abc@127.0.0.1:4000/")
         );
-        assert!(plain.url(1, 1).ends_with("subtype=1"));
+        assert!(plain.url(4000, 1, 1).ends_with("subtype=1"));
     }
 
     #[test]

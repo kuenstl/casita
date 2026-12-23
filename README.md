@@ -419,19 +419,24 @@ use up one of the camera's connections. The last lines are the result:
   seconds each. For each you get codec, size, how often a key frame comes
   and every interruption, with the camera's own words when it refuses. The
   video is neither shown nor stored. This needs `ffmpeg`, see below.
-- Run it **once by day and once at night**: the camera's video port has
-  already stopped answering at night once. To keep the output, add
+- Run it **once by day and once at night**: the picture changes with the
+  light, and with it how much the camera has to send. To keep the output, add
   `| tee camera-night.txt`. It holds the camera's address and model, not
   the password.
 
 - **The picture is cut from the video stream.** The app protocol hands
   out events, not stills. When a person is detected the hub runs `ffmpeg`
-  once to take one frame from `rtsp://<camera>:554` (the main stream,
+  once to take one frame from the camera's port 554 (the main stream,
   scaled to 1280 wide). That takes two to three seconds, so the picture
   is that much later than the event. The Docker image brings `ffmpeg`
   along; without Docker, install it (`sudo apt install ffmpeg`). Without
   it the notification goes out as text.
-- While `ffmpeg` runs, the camera's address with the password is in its
+- **Video over TLS.** The P5D-5F-PV refuses unencrypted video. `ffmpeg`
+  cannot ask it for encrypted video in the way it wants, so the hub opens
+  a port on its own machine for `ffmpeg` and does the encryption itself.
+  Cameras without TLS are spoken to plainly. The camera's certificate is
+  not checked, because it is signed by the camera itself.
+- While `ffmpeg` runs, the camera's user name and password are in its
   command line, visible to anyone who can list processes on the Pi (inside
   the container: nobody else). It is kept out of the hub's log.
 - **Dahua does not describe this protocol.** It follows two open projects
@@ -439,9 +444,8 @@ use up one of the camera's connections. The last lines are the result:
   It comes in two framings, and the hub tries both: the older binary
   login (DVRIP) first, then the newer one (DHIP). The P5D-5F-PV
   (firmware 2.860) answers only DVRIP; with it, login, the event
-  subscription and keep-alive were tried on the real camera. A person
-  event, and the picture, have not been seen on it yet. A firmware update
-  can change all of this.
+  subscription, keep-alive, a person event and the picture were tried on
+  the real camera. A firmware update can change all of this.
 - The password is not sent; the camera gets a hash of it mixed with a
   number it chose (MD5, which is what the camera asks for). Events travel
   unencrypted on the home network.

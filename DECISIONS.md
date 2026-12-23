@@ -434,3 +434,12 @@ Short notes on design choices, newest last.
     decoding, and the Docker image has no `ffprobe`. A login the camera
     refuses is not tried again, on either port, because cameras lock
     accounts.
+121. **The hub puts TLS between `ffmpeg` and the camera itself.** The
+    P5D-5F-PV takes video connections only over TLS but ignores requests for
+    `rtsps://`, the only kind `ffmpeg` sends over TLS. A relay on 127.0.0.1,
+    one per run of `ffmpeg`, avoids a patched `ffmpeg` and changing the
+    camera's settings. It uses `tokio-rustls`, which reqwest already brings.
+    When the camera does not speak TLS, the relay goes on in plain RTSP.
+122. **The camera's certificate is not checked.** It is signed by the camera
+    itself. Someone in the home network could pose as the camera, as with
+    plain RTSP; the password is sent only as a digest.

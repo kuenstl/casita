@@ -333,7 +333,11 @@ async fn follow(
     stall: Duration,
     seen: &mut Seen,
 ) -> Result<(), (Broken, VecDeque<String>)> {
-    let url = video.url(channel, quality.subtype());
+    let relay = video
+        .relay()
+        .await
+        .map_err(|err| (Broken::Start(err.kind()), VecDeque::new()))?;
+    let url = video.url(relay.port(), channel, quality.subtype());
     let mut child = Command::new(video.program())
         .args(["-nostdin", "-hide_banner", "-loglevel", "level+debug"])
         .args(["-rtsp_transport", "tcp", "-i", &url])
@@ -397,7 +401,12 @@ async fn follow(
         if kept.iter().any(|line| line.contains("401 Unauthorized")) {
             return Broken::Refused;
         }
-        Broken::Ended(reason(&kept).unwrap_or_else(|| "the camera ended the video".to_owned()))
+        Broken::Ended(
+            relay
+                .trouble()
+                .or_else(|| reason(&kept))
+                .unwrap_or_else(|| "the camera ended the video".to_owned()),
+        )
     });
     Err((broken, kept))
 }

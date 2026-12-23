@@ -32,6 +32,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 mdns-sd = "0.23"
 # HTTPS to the push services and the weather service.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# TLS to cameras' video port; what reqwest uses anyway.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # Pinned to 0.25.x on purpose; no TLS because the broker is local.
 rumqttc = { version = "~0.25.1", default-features = false }
 serde_json = "1"
