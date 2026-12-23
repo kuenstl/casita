@@ -1,0 +1,12 @@
+# WebSocket text frames as an ESPSomfy-RTS bridge sends them, one per line.
+# Written from the firmware source (Sockets.cpp, WResp.cpp, Somfy.cpp of
+# rstrouse/ESPSomfy-RTS v2.4.7), not captured from a real bridge; so is
+# shades.json, the answer to GET /shades.
+Connected
+42[wifiStrength,{"ssid":"home","strength":-61,"channel":6}]
+42[shadeState,{"shadeId":1,"type":0,"remoteAddress":1118481,"name":"Living room","direction":1,"position":45,"target":100,"myPos":-1,"tiltType":0,"flipCommands":false,"flipPosition":false,"flags":0,"sunSensor":false,"light":false,"sortOrder":0}]
+42[shadeState,{"shadeId":2,"type":3,"remoteAddress":1118482,"name":"Terrace, south\/west [2]","direction":0,"position":30,"target":30,"myPos":-1,"tiltType":0,"flipCommands":false,"flipPosition":true,"flags":0,"sunSensor":false,"light":false,"sortOrder":1}]
+42[shadeCommand,{"shadeId":1,"remoteAddress":1118481,"cmd":"Down","source":"remote","rcode":143,"sourceAddress":2236962}]
+42[groupState,{"groupId":1,"remoteAddress":1118490,"name":"All shades","sunSensor":false}]
+42[shadeAdded,{"shadeId":3,"type":5,"remoteAddress":1118483,"name":"Garage","direction":0,"position":100,"target":100,"myPos":-1,"tiltType":0,"flipCommands":false,"flipPosition":false,"flags":0,"sunSensor":false,"light":false,"sortOrder":2}]
+42[shadeRemoved,{"shadeId":3,"type":5,"remoteAddress":1118483,"name":"Garage","direction":0,"position":100,"target":100,"myPos":-1,"tiltType":0,"flipCommands":false,"flipPosition":false,"flags":0,"sunSensor":false,"light":false,"sortOrder":2}]
