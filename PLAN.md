@@ -772,6 +772,8 @@ picture not yet.
   Dahua integration and DahuaConsole, read 2026-12-20.
 - `casita --check-camera [user@]host` logs in and prints the events for a
   minute, to try on the real camera before configuring anything.
+- The check also watches the video: both main streams at once for a minute,
+  then the sub streams. It decides whether the next step can be built.
 - Seen on the real camera: model `DH-P5D-5F-PV`, plain
   `eventManager.attach` with `codes: ["All"]` accepted, keep-alive
   answered; its product definition lists `SmartMotionHuman`,
@@ -792,3 +794,24 @@ picture not yet.
   `ffmpeg` copied from `mwader/static-ffmpeg`. Checked with the real
   `ffmpeg` against a real RTSP server with a password; the image itself
   could not be built here.
+
+### In place of DMSS: live view and recordings
+
+Status: **step 1 implemented**, waiting for its result on the real camera.
+Goal: Casita replaces the DMSS app, so that the camera can be cut off from
+the internet (first in the router, later in a VLAN of its own).
+
+1. Check the video at home with `casita --check-camera`, by day and at
+   night. Everything below depends on port 554 holding up. If it does not,
+   stop here and decide anew; video over port 37777 would be the next idea.
+2. One `ffmpeg` per lens copies the stream (no re-encoding) into MP4 pieces;
+   the hub keeps the last 10 seconds in memory. Pictures for notifications
+   are cut from there.
+3. Live view: a WebSocket behind the API token and a "Kameras" tab.
+4. Recordings: a clip from 10 seconds before a person appears until 10
+   seconds after, at most 2 minutes per file; kept 14 days or 10 GB.
+5. README: how to take the camera off the internet, and the rules for a
+   smart home VLAN.
+
+Left out: pan and tilt, light, siren, talking, playback from the camera's
+SD card.

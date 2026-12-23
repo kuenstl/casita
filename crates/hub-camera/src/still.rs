@@ -71,10 +71,15 @@ impl VideoStream {
         }
     }
 
-    /// Dahua's address for a channel's main stream. Channels count from 1.
-    fn url(&self, channel: u32) -> String {
+    pub(crate) fn program(&self) -> &str {
+        &self.program
+    }
+
+    /// Dahua's address for a channel's main (0) or sub stream (1). Channels
+    /// count from 1.
+    pub(crate) fn url(&self, channel: u32, subtype: u8) -> String {
         format!(
-            "rtsp://{}:{}@{}:{RTSP_PORT}/cam/realmonitor?channel={channel}&subtype=0",
+            "rtsp://{}:{}@{}:{RTSP_PORT}/cam/realmonitor?channel={channel}&subtype={subtype}",
             escape(&self.user),
             escape(&self.password),
             self.host,
@@ -91,7 +96,7 @@ impl VideoStream {
             "-rtsp_transport",
             "tcp",
             "-i",
-            &self.url(channel),
+            &self.url(channel, 0),
             "-frames:v",
             "1",
             "-vf",
@@ -108,7 +113,7 @@ impl VideoStream {
         .to_vec()
     }
 
-    fn without_secrets(&self, text: &str) -> String {
+    pub(crate) fn without_secrets(&self, text: &str) -> String {
         let mut clean = text.replace(&escape(&self.password), "***");
         if !self.password.is_empty() {
             clean = clean.replace(&self.password, "***");
@@ -159,11 +164,16 @@ mod tests {
     fn the_address_is_dahuas_with_the_login_escaped() {
         let stream = VideoStream::new("ffmpeg", "192.168.1.70:37777", "admin", "p@ss/w:rd #1");
         assert_eq!(
-            stream.url(2),
+            stream.url(2, 0),
             "rtsp://admin:p%40ss%2Fw%3Ard%20%231@192.168.1.70:554/cam/realmonitor?channel=2&subtype=0"
         );
         let plain = VideoStream::new("ffmpeg", "cam.lan", "viewer", "abc");
-        assert!(plain.url(1).starts_with("rtsp://viewer:abc@cam.lan:554/"));
+        assert!(
+            plain
+                .url(1, 1)
+                .starts_with("rtsp://viewer:abc@cam.lan:554/")
+        );
+        assert!(plain.url(1, 1).ends_with("subtype=1"));
     }
 
     #[test]

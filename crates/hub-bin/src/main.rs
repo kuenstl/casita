@@ -8,6 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use hub_api::{AppState, PushInfo};
 use hub_automation::{Engine, OfflineAlerts, SystemClock, parse_rules};
+use hub_camera::check;
+use hub_camera::still::VideoStream;
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{CommandGate, CommandRouter};
@@ -42,9 +44,10 @@ Options:
       --generate-vapid-key
                        Print a new key for CASITA_VAPID_PRIVATE_KEY and exit
       --check-camera [user@]host[:port]
-                       Log in to a camera over its app protocol (port 37777,
-                       password from CASITA_CAMERA_PASSWORD), print the
-                       events it sends for a minute and exit
+                       Try a camera that speaks the app protocol: watch its
+                       events (port 37777) and video (port 554, needs
+                       ffmpeg) for about a minute and a half, say what was
+                       seen and exit. Password from CASITA_CAMERA_PASSWORD
   -h, --help           Show this help
   -V, --version        Show version";
 
@@ -553,12 +556,13 @@ async fn main() -> ExitCode {
             };
             println!("Connecting to {host} as {user} ...");
             let say = |line: String| println!("{line}");
-            return match hub_camera::dhip::check(&host, &user, &password, 60, say).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    println!("Failed: {err}");
-                    ExitCode::FAILURE
-                }
+            let video = VideoStream::new("ffmpeg", &host, &user, &password);
+            let plan = check::Plan::default();
+            let verdict = check::check(&host, &video, &user, &password, plan, say).await;
+            return if verdict.events && verdict.video {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             };
         }
         Cli::Run { config, record } => (config, record),

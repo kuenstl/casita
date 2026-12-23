@@ -3,6 +3,7 @@
 //! from a camera; it changes nothing on it.
 
 mod adapter;
+pub mod check;
 pub mod dhip;
 pub mod digest;
 mod events;

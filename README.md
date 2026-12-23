@@ -399,8 +399,8 @@ host = "192.168.1.70"    # port 37777 unless you add one
 protocol = "app"
 ```
 
-Try it by hand first. This logs in, prints every event the camera sends
-for a minute and changes nothing:
+Try it by hand first. This logs in, watches the camera's events and its
+video for about a minute and a half, says what it saw and changes nothing:
 
 ```sh
 CASITA_CAMERA_PASSWORD='...' casita --check-camera 192.168.1.70
@@ -408,9 +408,21 @@ CASITA_CAMERA_PASSWORD='...' casita --check-camera 192.168.1.70
 # with Docker: docker compose run --rm casita --check-camera 192.168.1.70
 ```
 
-Walk past the camera while it runs. Lines marked "counts as a person" are
-what raises the notification; if a person shows up as a different event,
-the line below it shows what the camera calls it.
+Walk past the camera when it says so. Close DMSS first, so that it does not
+use up one of the camera's connections. The last lines are the result:
+
+- **Events.** Lines marked "counts as a person" are what raises the
+  notification; if a person shows up as a different event, the line below
+  it shows what the camera calls it.
+- **Video.** Both lenses' main streams run at the same time for a minute, as
+  a live view with recordings would need, then the small streams for 15
+  seconds each. For each you get codec, size, how often a key frame comes
+  and every interruption, with the camera's own words when it refuses. The
+  video is neither shown nor stored. This needs `ffmpeg`, see below.
+- Run it **once by day and once at night**: the camera's video port has
+  already stopped answering at night once. To keep the output, add
+  `| tee camera-night.txt`. It holds the camera's address and model, not
+  the password.
 
 - **The picture is cut from the video stream.** The app protocol hands
   out events, not stills. When a person is detected the hub runs `ffmpeg`

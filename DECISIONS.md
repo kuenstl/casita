@@ -425,3 +425,12 @@ Short notes on design choices, newest last.
     `read_only` and the API token are there to prevent. The settings are
     environment variables in `compose.yaml`, so they also reach
     installations whose `configuration.yaml` already exists.
+119. **The camera's video is tried by hand before anything is built on
+    it.** Port 554 of the real camera has failed once. `--check-camera`
+    runs both main streams together, as a live view with recordings would,
+    and says how long a stream stays away after a break.
+120. **The check reads the video through `ffmpeg`'s `framecrc` output.** One
+    line of text per frame gives codec, size, rate and key frames without
+    decoding, and the Docker image has no `ffprobe`. A login the camera
+    refuses is not tried again, on either port, because cameras lock
+    accounts.

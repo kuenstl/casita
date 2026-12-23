@@ -599,15 +599,14 @@ impl Session {
     }
 }
 
-/// Logs in over the app protocol, subscribes to events and reports in
-/// plain words what happens, for `seconds`. For trying a camera by hand.
-pub async fn check(
+/// Logs in over the app protocol and says what answered. For trying a
+/// camera by hand; see [`crate::check`].
+pub async fn check_login(
     host: &str,
     user: &str,
     password: &str,
-    seconds: u64,
-    mut say: impl FnMut(String),
-) -> Result<(), DhipError> {
+    say: impl Fn(String),
+) -> Result<Session, DhipError> {
     let timeouts = Timeouts {
         connect: Duration::from_secs(5),
         answer: Duration::from_secs(10),
@@ -627,40 +626,46 @@ pub async fn check(
         },
         Err(err) => say(format!("Asked for the model: {err}")),
     }
+    Ok(session)
+}
+
+/// Says every event that arrives during `time`. Returns how many of them
+/// counted as a person appearing.
+pub async fn check_events(
+    mut session: Session,
+    time: Duration,
+    say: impl Fn(String),
+) -> Result<Option<u32>, DhipError> {
+    let started = Instant::now();
     session.attach_events().await?;
-    say(format!(
-        "Subscribed to events. Walk past the camera now; listening for {seconds} seconds."
-    ));
-    let end = Instant::now() + Duration::from_secs(seconds);
-    let (mut events, mut persons) = (0u32, 0u32);
+    let mut persons = 0;
     loop {
-        match session.next(Some(end)).await? {
-            Step::Deadline => break,
+        match session.next(Some(started + time)).await? {
+            Step::Deadline => return Ok(Some(persons)),
             Step::Messages(messages) => {
                 for (text, message) in messages {
+                    let at = started.elapsed().as_secs();
                     for event in crate::Event::from_notification(&message) {
-                        events += 1;
                         let counts = if event.is_person() {
-                            persons += 1;
+                            persons += u32::from(event.action != "Stop");
                             "  <- counts as a person"
                         } else if event.is_motion() {
                             "  <- counts as motion"
                         } else {
                             ""
                         };
-                        say(format!("{} {}{counts}", event.code, event.action));
+                        say(format!(
+                            "[{at:>3} s] Event: {} {}{counts}",
+                            event.code, event.action
+                        ));
                         if counts.is_empty() {
-                            say(format!("    {text}"));
+                            say(format!("        {text}"));
                         }
                     }
                 }
             }
         }
     }
-    say(format!(
-        "Done: {events} events, {persons} of them counted as a person."
-    ));
-    Ok(())
 }
 
 /// The camera's own words for a refusal. Never contains what was sent.

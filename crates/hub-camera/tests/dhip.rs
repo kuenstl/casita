@@ -5,7 +5,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hub_camera::check::{Plan, Verdict, check};
 use hub_camera::dhip::{Frames, dvrip_hash, encode, encode_dvrip, password_hash};
+use hub_camera::still::VideoStream;
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::entity::{EntityId, EntityState};
 use hub_core::notify::{Notification, Notifier};
@@ -244,6 +246,9 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
                     fake.keepalives += 1;
                     json!({ "id": id, "params": { "timeout": 60 }, "result": true, "session": SESSION })
                 }
+                "magicBox.getDeviceType" => {
+                    json!({ "id": id, "params": { "type": "DH-PRETEND" }, "result": true, "session": SESSION })
+                }
                 other => panic!("unexpected method {other}"),
             };
             let pieces = fake.lock().unwrap().in_pieces;
@@ -261,6 +266,7 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
 }
 
 struct Rig {
+    host: String,
     store: StateStore,
     fake: Arc<Mutex<Fake>>,
     say: broadcast::Sender<Say>,
@@ -295,7 +301,7 @@ impl Rig {
             cameras: vec![CameraSpec {
                 id: "door".into(),
                 name: "Haustür".into(),
-                host,
+                host: host.clone(),
                 user: USER.into(),
                 protocol: Protocol::Dhip,
                 notify: true,
@@ -308,6 +314,7 @@ impl Rig {
         let (trigger, shutdown) = shutdown::channel();
         let adapter = tokio::spawn(adapter.run(shutdown));
         Self {
+            host,
             store,
             fake,
             say,
@@ -589,4 +596,151 @@ async fn a_wrong_password_over_dvrip_is_not_tried_over_and_over() {
     }
     assert_eq!(rig.on("person"), None);
     rig.stop().await;
+}
+
+/// Runs `--check-camera` with a shell script in place of ffmpeg. The
+/// script finds the stream's address in `$url`.
+#[cfg(unix)]
+async fn run_check(name: &str, password: &str, script: &str) -> (Verdict, Vec<String>, u32) {
+    let dir = std::env::temp_dir().join(format!("casita-check-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("ffmpeg");
+    // Written by another process: were this one to hold the file open while
+    // a test next to it starts a program, running it would fail as "busy".
+    let written = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s\\n' \"$1\" > \"$2\" && chmod +x \"$2\"",
+            "sh",
+        ])
+        .arg(format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case $a in rtsp:*) url=$a;; esac; done\n\
+             echo \"$url\" >> '{}'\n{script}",
+            dir.join("called").display()
+        ))
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(written.success());
+
+    let rig = Rig::connected(Fake {
+        dvrip: true,
+        ..Fake::default()
+    })
+    .await;
+    let host = rig.host.clone();
+    let video = VideoStream::new(program.to_str().unwrap(), &host, USER, password);
+    let plan = Plan {
+        watch: Duration::from_millis(1200),
+        glance: Duration::from_millis(300),
+        stall: Duration::from_millis(800),
+        pause: Duration::from_millis(50),
+        stagger: Duration::from_millis(20),
+    };
+    let said = Mutex::new(Vec::new());
+    let say = |line: String| said.lock().unwrap().push(line);
+    let verdict = {
+        let run = check(&host, &video, USER, password, plan, say);
+        let walk = async {
+            // The rig's own adapter is one subscriber, the check the other.
+            rig.until("the check's subscription", |rig| {
+                rig.fake.lock().unwrap().attached == 2
+            })
+            .await;
+            rig.events(human("Start"));
+            rig.events(human("Stop"));
+        };
+        if password == PASSWORD {
+            tokio::join!(run, walk).0
+        } else {
+            run.await
+        }
+    };
+    rig.stop().await;
+    let calls = std::fs::read_to_string(dir.join("called")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let said = said.into_inner().unwrap();
+    assert!(
+        !said.iter().any(|line| line.contains("correct")),
+        "the password was printed: {said:#?}"
+    );
+    (verdict, said, calls.lines().count() as u32)
+}
+
+/// Prints frames as ffmpeg's framecrc does, 20 a second.
+#[cfg(unix)]
+const FRAMES: &str = "echo '#tb 0: 1/20'; echo '#codec_id 0: hevc'; echo '#dimensions 0: 64x48'
+i=0; while [ $i -lt ${count:-1000} ]; do
+if [ $((i % 10)) = 0 ]; then echo \"0, $i, $i, 1, 900, 0x1\"; else echo \"0, $i, $i, 1, 90, 0x1, F=0x0\"; fi
+i=$((i + 1)); sleep 0.05; done";
+
+#[cfg(unix)]
+fn has(said: &[String], text: &str) -> bool {
+    said.iter().any(|line| line.contains(text))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_check_reports_a_person_and_steady_video() {
+    let (verdict, said, calls) = run_check("good", PASSWORD, FRAMES).await;
+    assert_eq!(
+        verdict,
+        Verdict {
+            events: true,
+            video: true
+        },
+        "{said:#?}"
+    );
+    assert!(has(&said, "a person was reported 1 times"), "{said:#?}");
+    assert!(
+        has(&said, "Video 2 (main): H.265 64x48, sound: none"),
+        "{said:#?}"
+    );
+    assert!(has(&said, "key frame every 0.5 s"), "{said:#?}");
+    // Both main and both sub streams, each once.
+    assert_eq!(calls, 4, "{said:#?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_check_notices_a_stream_that_breaks_and_a_lens_that_is_missing() {
+    let script = format!(
+        "case $url in *channel=2*) echo \"[rtsp @ 0x1] [error] method DESCRIBE failed: 404 Not Found\" >&2; \
+         echo \"[error] Error opening input file $url.\" >&2; exit 1;; esac\ncount=8\n{FRAMES}"
+    );
+    let (verdict, said, _) = run_check("broken", PASSWORD, &script).await;
+    assert_eq!((verdict.events, verdict.video), (true, false), "{said:#?}");
+    assert!(
+        has(&said, "Video 1 (main): the camera ended the video"),
+        "{said:#?}"
+    );
+    assert!(has(&said, "INTERRUPTED"), "{said:#?}");
+    assert!(has(&said, "away for up to"), "{said:#?}");
+    assert!(
+        has(&said, "Video 2 (main): given up after 3 attempts"),
+        "{said:#?}"
+    );
+    assert!(!has(&said, "Video 2 (sub)"), "{said:#?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_check_notices_silence() {
+    let (verdict, said, _) = run_check("silent", PASSWORD, "exec sleep 5").await;
+    assert_eq!((verdict.events, verdict.video), (true, false), "{said:#?}");
+    assert!(has(&said, "never began"), "{said:#?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wrong_password_is_tried_once_and_never_on_the_video() {
+    let (verdict, said, calls) = run_check("wrong", "incorrect", FRAMES).await;
+    assert_eq!(verdict, Verdict::default());
+    assert_eq!(calls, 0, "{said:#?}");
+
+    // Right for the app protocol but refused for video: no second try.
+    let refuse = "echo '[in#0 @ 0x1] [error] Server returned 401 Unauthorized' >&2; exit 1";
+    let (verdict, said, calls) = run_check("refused", PASSWORD, refuse).await;
+    assert_eq!((verdict.events, verdict.video), (true, false), "{said:#?}");
+    assert!(calls <= 2, "{said:#?}");
 }
