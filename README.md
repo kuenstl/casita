@@ -70,7 +70,7 @@ curl localhost:8080/health
 | --- | --- | --- |
 | casita | `http://<host>:8080` | host networking, for mDNS |
 | Zigbee2MQTT frontend | `http://<host>:8081` | pair devices here; asks for `Z2M_FRONTEND_TOKEN` from `.env` |
-| Mosquitto | `<host>:1883` | users `casita`, `zigbee2mqtt`, `homeassistant`, `somfy`; what each may do is in `deploy/mosquitto/acl` |
+| Mosquitto | `<host>:1883` | users `casita`, `zigbee2mqtt`, `homeassistant`; what each may do is in `deploy/mosquitto/acl` |
 
 Building the image on a Pi takes a while the first time. casita's database
 is in the `casita-data` volume; its config is `deploy/casita.toml`.
@@ -91,10 +91,11 @@ off in `compose.yaml`: they let whoever reaches its frontend or the broker
 run code on the Pi. If you use one, that line has to go.
 
 The broker has no encryption: the MQTT passwords travel readable over the
-network from devices such as the Somfy bridge. `deploy/mosquitto/acl` keeps
-such a password from opening more than that device's own topics. **An MQTT
-user you added yourself can do nothing until it is listed there.** If you
-change `base_topic` or `root_topic`, change them there too.
+network from any device that logs in to it. `deploy/mosquitto/acl` keeps
+such a password from opening more than that account's own topics. **An MQTT
+user you added yourself can do nothing until it is listed there**, and
+neither can a `somfy` user from an earlier version. If you change
+`base_topic`, change it there too.
 
 ### Moving Zigbee from ZHA to Zigbee2MQTT
 
@@ -245,8 +246,9 @@ Not supported yet: Gen1 devices and battery devices that sleep.
 
 RTS is Somfy's one-way 433.42 MHz radio. The hub does not speak it. An
 [ESPSomfy-RTS](https://github.com/rstrouse/ESPSomfy-RTS) bridge does, and
-the hub talks to the bridge over MQTT. Motors labelled io (io-homecontrol)
-do not work with it.
+the hub talks to the bridge directly over your network: it follows the
+bridge's WebSocket and sends commands over HTTP. MQTT is not involved.
+Motors labelled io (io-homecontrol) do not work with it.
 
 What you need, about 15 to 25 EUR: an ESP32 board with at least 4 MB flash,
 a CC1101 radio module (the bridge's wiki recommends the E07-M1101D with an
@@ -256,49 +258,50 @@ SMA antenna), 8 jumper wires and a USB power supply.
    "Installing the Firmware").
 2. On the bridge's web page add each shade, pair it with its motor, link
    the existing remote so its presses are tracked, and set the travel times.
-3. In the bridge's MQTT settings enter the Pi as broker, user `somfy` with
-   `SOMFY_MQTT_PASSWORD` from `.env`, and root topic `somfy`. If
-   `deploy/setup.sh` ran before this user existed, add it (the command
-   asks for a password of your choice) and restart Mosquitto:
-
-   ```sh
-   docker compose exec mosquitto mosquitto_passwd /mosquitto/config/passwd somfy
-   docker compose restart mosquitto
-   ```
-
-4. In `casita.toml`:
+3. Give the bridge a fixed address in your router, and in `casita.toml`:
 
    ```toml
    [somfy]
    enabled = true
-   root_topic = "somfy"
+   host = "192.168.1.80"
    ```
 
+   The bridge's MQTT settings can stay off.
+
+Coming from a version that read the bridge over MQTT: replace `root_topic`
+with `host`; the hub does not start while the old key is there. If your root
+topic was not `somfy`, set `id` to the middle part of your existing entity
+ids so that they stay the same. The Mosquitto user `somfy` is no longer used.
+
 Each shade becomes a cover such as `somfy.somfy.shade_1` (the middle part is
-the root topic, the number is the bridge's shade id) with `open`, `close`,
+`id` from the config, the number is the bridge's shade id) with `open`, `close`,
 `stop` and `set_position`. Put a single shade into a room with its full id.
 
 - **Position is the bridge's estimate.** The motor reports nothing back; the
   bridge counts run time. It is right when the travel times are set and the
   bridge hears every press of the remote. A missed press, or a shade
   stopped by an obstacle, leaves it wrong until the next full open or close.
-- **Available means the bridge is online**, not that the motor got the
-  command.
+- **Available means the hub is connected to the bridge**, not that the motor
+  got the command. A bridge that loses power is noticed within a minute.
+- **The bridge asks nobody for a password on these ports**, also with a PIN
+  set on its web page (firmware v2.4.7). Anyone on your network can move the
+  shades without the hub.
 - Positions are percent open (0 closed, 100 open) like every other cover,
   whatever the shade's "flip position" setting on the bridge is.
 - `stop` is the remote's "My" button, which sends a resting shade to its
   favourite position. The hub therefore only passes `stop` on while the
   bridge reports the shade as moving; at rest it answers `ok` and sends
   nothing.
-- A shade shows up once the bridge has published its name, type, flip
-  setting and position. If one stays missing, check the bridge's firmware
-  is current and look at the topics with
-  `mosquitto_sub -v -t 'somfy/#'`.
+- Movements arrive at once. A new name or a changed "flip position" setting
+  is not pushed by the bridge and takes up to a minute.
+- If no shade shows up, open `http://<bridge>:8081/shades`: it must list
+  them. The bridge serves only a few WebSocket connections at a time, and
+  every open tab of its web page takes one.
 - Not shown: groups, and shade types that only toggle (one-button garage
   doors and gates, dry contacts). Not supported: tilt, the favourite
   position, sun and wind flags.
-- The hub sends commands once (QoS 0, not retained), as the bridge asks. A
-  command sent in the moment the bridge is restarting is lost.
+- The hub sends a command once and does not repeat it: a second "My" press
+  would move a shade that has already stopped.
 
 ## Internet radio
 
@@ -853,10 +856,12 @@ cargo run -p hub-bin -- --config sim.toml  # with the printed config saved as si
 curl localhost:8080/entities             # or open http://localhost:8080/
 ```
 
-The simulator is an MQTT broker with a pretend Zigbee2MQTT bridge, a pretend
-ESPSomfy-RTS bridge with two shades, plus one fake Shelly Plus 1PM. Humidity rises and falls, and the printed config has
-two rooms and two automations that switch the Shelly with it and raise a
-notification. The pretend Zigbee plug and blind and the two Somfy shades answer commands. The simulator prints every
+The simulator is an MQTT broker with a pretend Zigbee2MQTT bridge, plus a
+pretend ESPSomfy-RTS bridge with two shades and one fake Shelly Plus 1PM.
+Humidity rises and falls, and the printed config has rooms and two
+automations that switch the Shelly with it and raise a notification. The
+pretend Zigbee plug and blind and the two Somfy shades answer commands. The
+simulator prints every
 command it receives (`COMMAND ...`); with `read_only = true` there are none.
 To see real commands, set `read_only = false` and start the hub with
 `CASITA_API_TOKEN=some-long-token-here`.
@@ -871,6 +876,8 @@ appends every raw inbound device message to `./recorded/<adapter>.jsonl`.
 These captures are what the test fixtures should be built from. They hold no
 passwords but are private (home coordinates, Wi-Fi name, addresses, when
 someone was at the door): replace such values before publishing any of it.
+From the Somfy bridge the remotes' addresses and rolling codes are left out:
+with them a motor could be controlled by someone else.
 
 ## Development
 

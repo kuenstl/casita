@@ -28,11 +28,13 @@ keepalive_secs = 30
 enabled = true
 base_topic = "zigbee2mqtt"
 
-# Somfy RTS shades through an ESPSomfy-RTS bridge (ESP32 + CC1101) that is
-# connected to the same MQTT broker. root_topic is the bridge's "root topic".
+# Somfy RTS shades through an ESPSomfy-RTS bridge (ESP32 + CC1101). Give the
+# bridge a fixed address in your router. id is the middle part of the entity
+# ids (somfy.somfy.shade_1).
 [somfy]
 enabled = false
-root_topic = "somfy"
+# host = "192.168.1.80"
+# id = "somfy"
 
 # Rain for one place from GeoSphere Austria's nowcast (15-minute steps on a
 # 1 km grid, Austria and its surroundings). The place is sent to the weather

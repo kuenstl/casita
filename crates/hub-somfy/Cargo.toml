@@ -5,16 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Fake ESPSomfy-RTS bridge (HTTP and WebSocket server) for tests.
+test-util = []
+
 [dependencies]
 hub-core.workspace = true
-hub-mqtt.workspace = true
 
-tokio = { workspace = true, features = ["macros", "sync"] }
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-hub-mqtt = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+hub-somfy = { path = ".", features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

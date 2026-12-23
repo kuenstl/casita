@@ -2,27 +2,18 @@
 # could do everything, and the weakest device's password would open the house.
 # After a change: docker compose restart mosquitto
 #
-# The topics follow the defaults: `zigbee2mqtt` ([z2m] base_topic), `somfy`
-# ([somfy] root_topic) and `homeassistant` (discovery). If you changed one of
-# them, change it here too.
+# The topics follow the defaults: `zigbee2mqtt` ([z2m] base_topic) and
+# `homeassistant` (discovery). If you changed one of them, change it here too.
 
-# The hub reads everything its adapters need and commands devices, but does
-# not administer Zigbee2MQTT.
+# The hub reads and commands the devices, but does not administer
+# Zigbee2MQTT.
 user casita
 topic deny zigbee2mqtt/bridge/request/#
 topic readwrite zigbee2mqtt/#
-topic readwrite somfy/#
 
 user zigbee2mqtt
 topic readwrite zigbee2mqtt/#
 topic readwrite homeassistant/#
-
-# The Somfy bridge: its own topics, and announcing its shades to Home
-# Assistant.
-user somfy
-topic readwrite somfy/#
-topic write homeassistant/cover/+/config
-topic write homeassistant/switch/+/config
 
 # Home Assistant may run other MQTT devices, so it is not limited.
 user homeassistant

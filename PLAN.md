@@ -521,6 +521,11 @@ built.
 
 # Somfy RTS shades through an ESP32 bridge: plan
 
+**Changed since:** the hub now talks to the bridge directly, over its
+WebSocket (port 8080) and HTTP interface (port 8081), and no longer over
+MQTT. `[somfy]` takes `host` and `id` instead of `root_topic`. What follows
+is the plan as built first; see DECISIONS.md 110 to 113 and the README.
+
 Status: **implemented, not yet tried on a real bridge.** Differences from
 the plan as written below:
 

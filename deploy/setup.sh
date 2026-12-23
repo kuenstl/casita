@@ -24,8 +24,6 @@ CASITA_MQTT_PASSWORD=$(random)
 Z2M_MQTT_PASSWORD=$(random)
 # For Home Assistant's MQTT integration (user: homeassistant).
 HA_MQTT_PASSWORD=$(random)
-# For an ESPSomfy-RTS bridge (user: somfy), if you have Somfy RTS shades.
-SOMFY_MQTT_PASSWORD=$(random)
 # Only if your Shelly devices have a password set.
 CASITA_SHELLY_PASSWORD=
 CASITA_RADIO_PIN=
@@ -57,9 +55,8 @@ if [ ! -f deploy/mosquitto/passwd ]; then
         mosquitto_passwd -b -c /mosquitto/config/passwd casita '$CASITA_MQTT_PASSWORD' &&
         mosquitto_passwd -b /mosquitto/config/passwd zigbee2mqtt '$Z2M_MQTT_PASSWORD' &&
         mosquitto_passwd -b /mosquitto/config/passwd homeassistant '$HA_MQTT_PASSWORD' &&
-        mosquitto_passwd -b /mosquitto/config/passwd somfy '$SOMFY_MQTT_PASSWORD' &&
         chown mosquitto:mosquitto /mosquitto/config/passwd && chmod 600 /mosquitto/config/passwd"
-    echo "wrote deploy/mosquitto/passwd (users: casita, zigbee2mqtt, homeassistant, somfy)"
+    echo "wrote deploy/mosquitto/passwd (users: casita, zigbee2mqtt, homeassistant)"
 fi
 
 if [ ! -f deploy/zigbee2mqtt/data/configuration.yaml ]; then
