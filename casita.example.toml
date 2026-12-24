@@ -68,6 +68,7 @@ mdns = true
 # Devices that mDNS does not find can be listed explicitly:
 # [[shelly.device]]
 # host = "192.168.1.50"
+# name = "Schlafzimmer Rollladen"   # shown instead of the name stored on the device
 
 [history]
 path = "casita.db"

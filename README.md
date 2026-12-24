@@ -227,6 +227,9 @@ configured on the devices. Entities look like
   each of them under `[[shelly.device]]`** with a fixed address. The hub does
   not log in to a device it only found via mDNS: anyone on the network can
   announce a "Shelly" and use the hub's login on a real one.
+- A `name` under `[[shelly.device]]` is shown instead of the one stored on
+  the device, and of `shelly2pmg4-aabbccddeeff` where none is stored. The
+  device itself is not changed, and entity ids stay the same.
 - A device that refuses the password is retried only every 10 minutes,
   because newer firmware throttles all clients after repeated failed logins.
   Restart the hub after fixing the password.

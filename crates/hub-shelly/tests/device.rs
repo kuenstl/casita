@@ -751,3 +751,17 @@ async fn an_uncalibrated_cover_cannot_be_positioned() {
     .await;
     hub.stop().await;
 }
+
+#[tokio::test]
+async fn a_name_from_the_config_is_used() {
+    let device = plus1pm(0, None).await;
+    let mut options = options(&[device.address()], None);
+    options.names = [(device.address(), "Heizung".to_owned())].into();
+    let hub = Hub::start(options, None);
+    until("the switch is mirrored", || hub.switch().is_some()).await;
+
+    let entity = hub.entity(SWITCH).unwrap();
+    assert_eq!(entity.info.name, "Heizung Switch 0");
+    assert_eq!(entity.info.device.name, "Heizung");
+    hub.stop().await;
+}

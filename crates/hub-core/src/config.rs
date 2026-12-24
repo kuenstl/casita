@@ -373,6 +373,8 @@ impl Default for ShellyConfig {
 pub struct ShellyDeviceConfig {
     /// IP address or hostname, optionally with `:port`.
     pub host: String,
+    /// Shown instead of the name stored on the device.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -650,6 +652,17 @@ impl Config {
         }) {
             return invalid(format!(
                 "shelly.device host {:?} must be a bare host or host:port",
+                device.host
+            ));
+        }
+        if let Some(device) = self
+            .shelly
+            .devices
+            .iter()
+            .find(|d| d.name.as_ref().is_some_and(|name| name.trim().is_empty()))
+        {
+            return invalid(format!(
+                "shelly.device {:?}: name must not be empty; leave it out to use the device's own",
                 device.host
             ));
         }
@@ -972,11 +985,17 @@ mod tests {
     #[test]
     fn static_shelly_devices_parse() {
         let config = parse(
-            "[shelly]\nenabled = true\nmdns = false\n[[shelly.device]]\nhost = \"192.168.1.50\"",
+            "[shelly]\nenabled = true\nmdns = false\n[[shelly.device]]\nhost = \"192.168.1.50\"\n[[shelly.device]]\nhost = \"192.168.1.51\"\nname = \"Schlafzimmer Rollladen\"",
         )
         .unwrap();
         assert!(!config.shelly.mdns);
         assert_eq!(config.shelly.devices[0].host, "192.168.1.50");
+        assert_eq!(config.shelly.devices[0].name, None);
+        assert_eq!(
+            config.shelly.devices[1].name.as_deref(),
+            Some("Schlafzimmer Rollladen")
+        );
+        assert!(invalid_message("[[shelly.device]]\nhost = \"h\"\nname = \" \"").contains("name"));
     }
 
     #[test]

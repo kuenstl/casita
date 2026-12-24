@@ -533,3 +533,7 @@ Short notes on design choices, newest last.
     (read in its source, v1.106.8). Funnel and most other proxies are told
     apart by the same header. Requests straight to the Pi's 100.x address do
     not count: the sender's address alone does not prove which way it came.
+146. **A Shelly can be named in the config file** instead of on the device,
+    because a read-only hub must not write to it. If the device has just one
+    switch or cover, the device's own name for that is dropped too, so the
+    dashboard says "Schlafzimmer Rollladen" once.
