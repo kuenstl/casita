@@ -955,6 +955,53 @@ async fn live_video_needs_the_token_and_begins_at_a_key_frame() {
     let _ = timeout(Duration::from_secs(5), server).await.unwrap();
 }
 
+/// Everything between quotes in `text` that is a path on the hub.
+fn quoted_paths(text: &str) -> Vec<&str> {
+    text.split('"')
+        .filter(|s| s.starts_with('/') && !s.contains(char::is_whitespace))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_service_worker_keeps_all_the_dashboard_needs_to_open() {
+    let app = app("worker").await;
+    let text = async |path: &str| {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = router(app.state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        String::from_utf8_lossy(&body).into_owned()
+    };
+    let worker = text("/sw.js").await;
+    // Filled in by the hub: a browser notices a new version by it.
+    let cache = worker.split("\"casita-shell-").nth(1).unwrap();
+    let fingerprint = cache.split('"').next().unwrap();
+    assert!(
+        fingerprint.len() == 16 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{fingerprint}"
+    );
+
+    let list = worker.split("const SHELL = [").nth(1).unwrap();
+    let kept = quoted_paths(list.split(']').next().unwrap());
+    // One missing file and the browser refuses the whole worker.
+    for path in &kept {
+        text(path).await;
+    }
+    for source in ["/", "/style.css"] {
+        for path in quoted_paths(&text(source).await) {
+            // iOS copies its icon when the app is installed.
+            if path != "/apple-touch-icon.png" {
+                assert!(kept.contains(&path), "{source} needs {path}");
+            }
+        }
+    }
+
+    let manifest: Value = serde_json::from_str(&text("/manifest.webmanifest").await).unwrap();
+    for icon in manifest["icons"].as_array().unwrap() {
+        text(icon["src"].as_str().unwrap()).await;
+    }
+}
+
 #[tokio::test]
 async fn dashboard_files_are_served_with_a_strict_policy() {
     let app = app("web").await;
@@ -968,6 +1015,8 @@ async fn dashboard_files_are_served_with_a_strict_policy() {
         ("/icon.svg", "image/svg+xml"),
         ("/icon-192.png", "image/png"),
         ("/icon-512.png", "image/png"),
+        ("/icon-maskable-512.png", "image/png"),
+        ("/badge-96.png", "image/png"),
         ("/apple-touch-icon.png", "image/png"),
     ] {
         let request = Request::builder().uri(path).body(Body::empty()).unwrap();

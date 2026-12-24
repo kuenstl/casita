@@ -26,6 +26,8 @@ const state = {
   // name of the room jumped to, until the reader scrolls on
   jumped: null,
   cameras: [],
+  // the last attempt to connect failed
+  unreachable: false,
 };
 
 // ---------- small helpers ----------
@@ -614,7 +616,7 @@ function renderRooms() {
     container.replaceChildren(
       h("p", {
         class: "empty",
-        text: state.online ? "Noch keine Geräte. Sie erscheinen hier, sobald der Hub sie findet." : "Geräte werden geladen",
+        text: state.online ? "Noch keine Geräte. Sie erscheinen hier, sobald der Hub sie findet." : state.unreachable ? UNREACHABLE : "Geräte werden geladen",
       }),
     );
     return;
@@ -659,25 +661,45 @@ function loadRoomsSoon() {
 
 // ---------- live connection ----------
 
+const UNREACHABLE =
+  "Der Hub ist nicht erreichbar. Unterwegs braucht es die Verbindung nach Hause (zum Beispiel Tailscale). Die Geräte erscheinen, sobald er antwortet.";
+// Away from home nothing answers, not even with a refusal.
+const CONNECT_MS = 10000;
+// Waiting for the next attempt to connect.
+let reconnect = null;
+
 function setOnline(online) {
   state.online = online;
+  state.unreachable = !online;
   const link = $("link");
   link.textContent = online ? "Verbunden" : "Verbinde neu";
   // Said aloud, but only shown while it is missing.
   link.classList.toggle("on", online);
 }
 
+/** The phone was woken or has a network again: do not sit out the wait. */
+function connectNow() {
+  if (reconnect === null) return;
+  clearTimeout(reconnect);
+  connect();
+}
+
 function connect(attempt = 0) {
+  reconnect = null;
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   const socket = new WebSocket(`${scheme}://${location.host}/ws`);
   let opened = false;
+  const giveUp = setTimeout(() => socket.close(), CONNECT_MS);
   socket.onopen = () => {
+    clearTimeout(giveUp);
     opened = true;
     setOnline(true);
     loadHealth();
-    // The hub may have been set up differently since.
+    // The hub may have been set up differently since, or be a new version.
     loadCameras();
     loadNotifications();
+    if (!push.hub) refreshPush();
+    if (push.registration) push.registration.update().catch(() => {});
   };
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
@@ -701,9 +723,11 @@ function connect(attempt = 0) {
     }
   };
   socket.onclose = () => {
+    clearTimeout(giveUp);
     setOnline(false);
+    if (!state.entities.size) renderRooms();
     const wait = Math.min(15000, 1000 * 2 ** (opened ? 0 : attempt));
-    setTimeout(() => connect(opened ? 0 : attempt + 1), wait);
+    reconnect = setTimeout(() => connect(opened ? 0 : attempt + 1), wait);
   };
 }
 
@@ -1246,6 +1270,62 @@ async function loadLog() {
   );
 }
 
+// ---------- the installed app ----------
+
+const IDLE_MS = 60000;
+const app = {
+  // what the browser hands over when it can install the dashboard
+  prompt: null,
+  touched: -IDLE_MS,
+  // this page is older than the files the service worker now has
+  outdated: false,
+};
+
+const isInstalled = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+// iPads call themselves Macs, but no Mac has a touch screen.
+const isApple = () =>
+  /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+function renderInstall() {
+  $("install").hidden = isInstalled();
+  $("install-start").hidden = !app.prompt;
+  $("install-state").textContent = installHint();
+}
+
+function installHint() {
+  if (app.prompt) return "Als App hat das Dashboard ein eigenes Symbol und ein eigenes Fenster.";
+  if (!window.isSecureContext) {
+    return "Als App installieren lässt sich das Dashboard nur über HTTPS. Dazu seine https-Adresse öffnen (zum Beispiel mit tailscale serve).";
+  }
+  if (isApple()) return "Zum Installieren „Teilen“ und dann „Zum Home-Bildschirm“ wählen.";
+  return "Zum Installieren im Menü des Browsers „Installieren“ oder „Zum Startbildschirm hinzufügen“ wählen. Wenn beides fehlt, ist die App schon installiert, oder dieser Browser kann es nicht.";
+}
+
+/**
+ * Changes to a new version of the dashboard by reloading, but only while
+ * nobody is using it: in the background, or untouched for a minute.
+ */
+function renewWhenIdle() {
+  const idle = document.visibilityState !== "visible" || performance.now() - app.touched >= IDLE_MS;
+  if (!idle || $("token").value) return;
+  if (app.outdated) location.reload();
+  else if (push.registration && push.registration.waiting) push.registration.waiting.postMessage("activate");
+}
+
+function watchForUpdates(registration) {
+  const watch = (worker) => worker && worker.addEventListener("statechange", renewWhenIdle);
+  watch(registration.installing);
+  registration.addEventListener("updatefound", () => watch(registration.installing));
+  // The very first worker takes over a page that is as new as itself.
+  let first = !navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    app.outdated = !first;
+    first = false;
+    renewWhenIdle();
+  });
+  renewWhenIdle();
+}
+
 // ---------- messages, more and settings ----------
 
 const push = { supported: false, hub: null, subscription: null, registration: null };
@@ -1260,6 +1340,7 @@ async function initPush() {
   if ("serviceWorker" in navigator && window.isSecureContext) {
     try {
       push.registration = await navigator.serviceWorker.register("/sw.js");
+      watchForUpdates(push.registration);
     } catch {
       push.supported = false;
     }
@@ -1389,6 +1470,7 @@ function renderSettings() {
     ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Livebilder ansehen und Benachrichtigungen verwalten."
     : "Ohne Token zeigt das Dashboard nur an, und Kamerabilder fehlen. Das Token wird nur in diesem Browser gespeichert.";
   $("token-remove").hidden = !token();
+  renderInstall();
   $("push-state").textContent = pushStatus();
   $("push-test").hidden = !token();
   const health = state.health;
@@ -1475,6 +1557,24 @@ $("token-remove").addEventListener("click", () => {
   loadNotifications();
 });
 
+window.addEventListener("beforeinstallprompt", (event) => {
+  // The button in the settings asks instead of the browser.
+  event.preventDefault();
+  app.prompt = event;
+  renderInstall();
+});
+window.addEventListener("appinstalled", () => {
+  app.prompt = null;
+  renderInstall();
+});
+$("install-start").addEventListener("click", async () => {
+  // Good for one question only; the browser hands over a new one.
+  const { prompt } = app;
+  app.prompt = null;
+  await prompt.prompt();
+  renderInstall();
+});
+
 $("push-toggle").addEventListener("click", async (event) => {
   event.target.disabled = true;
   try {
@@ -1542,6 +1642,16 @@ new ResizeObserver(() => {
   const covers = getComputedStyle(top).position === "sticky" ? top.offsetHeight : 0;
   document.documentElement.style.setProperty("--top", `${covers}px`);
 }).observe($("top"));
+
+for (const event of ["pointerdown", "keydown"]) {
+  window.addEventListener(event, () => (app.touched = performance.now()), { passive: true, capture: true });
+}
+window.addEventListener("online", connectNow);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") connectNow();
+  else renewWhenIdle();
+});
+setInterval(renewWhenIdle, 15000);
 
 // Each view has its own idea of where it should open.
 history.scrollRestoration = "manual";

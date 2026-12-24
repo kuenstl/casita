@@ -752,7 +752,7 @@ internet is down.
 - **Messages** ("Meldungen") lists what the hub has notified about, with
   pictures. The tab counts what is new since this browser last showed them.
 - **More** ("Mehr") leads to the automations with their last run, the command
-  log and the settings (API token, notifications on this device), and shows
+  log and the settings (API token, app, notifications on this device), and shows
   the hub's state.
 
 A smoke, gas or water alarm is named at the top of every view.
@@ -782,8 +782,20 @@ order, everything unassigned under "Other". `hidden` takes a device, an
 entity or `*.<key>` for one value on every device. Ids are shown by
 `GET /entities`.
 
-To install it as an app, the dashboard must be opened over HTTPS (see
-below); then use "Install" / "Add to Home Screen" in the browser.
+### As an app
+
+The dashboard can be installed on a phone or computer, with its own icon
+and window. Browsers allow that only over HTTPS: with Tailscale on the Pi,
+`sudo tailscale serve --bg 8080` gives it an address that works (see step 4
+under [Notifications](#notifications)). Open that address, then:
+
+- **Android, Chrome or Edge:** More, Settings, "App installieren".
+- **iPhone or iPad:** in Safari "Teilen", then "Zum Home-Bildschirm".
+
+The app opens from the device, also when the hub cannot be reached; it then
+says so and connects as soon as the hub answers. It shows no old values.
+After an update of the hub it renews itself while nobody is using it: in the
+background, or after a minute without a touch.
 
 ## Notifications
 

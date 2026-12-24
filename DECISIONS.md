@@ -510,3 +510,16 @@ Short notes on design choices, newest last.
     has shown, kept in its local storage. The hub knows devices, not
     readers. The count is asked for every 15 seconds while the page is
     visible.
+141. **The installed app opens from the device, not from the hub** (the
+    worker asked the hub first until now). Away from home the hub does not
+    refuse, it stays silent, and the app was a blank page for as long as
+    the browser waited. Values are still never kept: without the hub the
+    app says that it is unreachable instead of showing old ones.
+142. **The hub writes a fingerprint of all dashboard files into `sw.js`.**
+    Browsers look for a new version by comparing that one file. A number
+    raised by hand would, once forgotten, now leave every device on the old
+    dashboard.
+143. **A new version is taken over while nobody is looking**: in the
+    background, or after a minute without a touch, and never with a
+    half-typed token. No "please reload" message; a tablet on the wall
+    renews itself.
