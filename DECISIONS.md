@@ -468,3 +468,22 @@ Short notes on design choices, newest last.
 129. **`hev1` is relabelled `hvc1`** in the MP4's head, because Safari plays
     only that. `ffmpeg` could do it, but not without knowing beforehand
     that the camera sends H.265.
+130. **The dashboard is light and quiet, without cards.** User's wish. One
+    card per value made a plug with six readings seven equal boxes. Now a
+    device is one entry with its readings under it, and rooms are kept
+    apart by space and a thin line. Rooms painted in bright colours came
+    too close to the household's other app; rooms in dark colours were
+    rejected as too dark and too colourful.
+131. **Colour is information.** Green is on, red is danger (decision 89),
+    and nothing else has a colour. The switch and the word "Ein" say "on"
+    without it.
+132. **The icons are gone** (replaces decision 88). Next to "Temperatur
+    21,5 °C" a thermometer says nothing. The one drawing left carries a
+    value: a window with its blind as far down as the cover reports.
+133. **Readings that never arrived share one line** ("Nicht verfügbar:
+    Batterie, Temperatur"), and the header mentions the connection only
+    while it is missing. The settings still show it always.
+134. **The typeface Commissioner is part of the binary** (37 kB, SIL Open Font
+    License, next to it in `web/`). It is narrow enough for German words
+    and looks the same on every device; still nothing is loaded from
+    elsewhere. Letters outside the Latin subset use the system's font.

@@ -739,11 +739,13 @@ Open `http://<hub>:8080/` in a browser. The dashboard is part of the binary:
 plain HTML, CSS and JavaScript, no external files, so it also works when the
 internet is down.
 
-- **Home** shows the devices by room. Tap a switch to toggle it; covers
-  have open, stop, close and a position slider if the device is calibrated;
-  tap a number to see its history (24 hours or 7 days). A tile always shows
-  what the device reported, never what was merely requested: after a tap it
-  says "Waiting for the device" until the report arrives.
+- **Home** shows the devices by room. Tap a switch to toggle it; what is on
+  has a green background. Covers have open, stop, close and a position
+  slider if the device is calibrated, and a small window shows how far down
+  they are. Tap an underlined number to see its history (24 hours or 7
+  days). The dashboard always shows what the device reported, never what
+  was merely requested: after a tap it says "Warte auf das Gerät" until the
+  report arrives.
 - **Cameras** ("Kameras") shows live pictures; the tab is only there if a
   camera has them. See the section on cameras above.
 - **Automations** lists the rules with their last run, and the command log.

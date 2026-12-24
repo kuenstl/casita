@@ -16,8 +16,8 @@ const state = {
   pending: new Map(),
   // id of the cover whose slider is being dragged
   dragging: null,
-  // "<adapter>.<device>" of every device that has something to control
-  controlled: new Set(),
+  // "<adapter>.<device>" -> what can be controlled on it
+  controls: new Map(),
   view: "home",
   cameras: [],
 };
@@ -214,10 +214,6 @@ function sendPositionSoon(entity, position) {
 
 const deviceOf = (id) => id.slice(0, id.lastIndexOf("."));
 
-/** A reading of a device that is controlled by another tile: shown smaller. */
-const isDetail = (entity) =>
-  (entity.kind === "sensor" || entity.kind === "binary_sensor") && state.controlled.has(deviceOf(entity.id));
-
 /** Splits "bathroom Humidity" into the device and what is measured. */
 function label(entity) {
   const device = (entity.device && entity.device.name) || "";
@@ -280,125 +276,86 @@ function nameOf(entity) {
   return device ? `${device} ${what}` : what;
 }
 
-// Drawn on a 24 grid, as outlines; the stroke comes from the style sheet.
-const ICONS = {
-  plug: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
-  bulb: "M9.5 18h5M10.5 21h3M12 3a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.3 1.1 2.2h5c0-.9.4-1.6 1.1-2.2A6 6 0 0 0 12 3z",
-  blind: "M3 4h18M6 4v16h12V4M6 9h12M6 14h12M12 14v3",
-  thermometer: "M10 14.5V5a2 2 0 0 1 4 0v9.5a4 4 0 1 1-4 0zM12 9v8",
-  drop: "M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z",
-  bolt: "M13 3 5 13.5h6L10 21l9-10.5h-6z",
-  meter: "M4.5 17a9 9 0 1 1 15 0M12 14l4-5M11 14a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
-  wave: "M2 12c2.5-7 5-7 7.5 0s5 7 7.5 0 3.5-5 5-3",
-  flow: "M3 8h14M13 4l4 4-4 4M21 16H7M11 12l-4 4 4 4",
-  battery: "M3 8h15v8H3zM21 11v2M6.5 11v2M10 11v2",
-  door: "M7 21V4h10v17M4 21h16M14 12v1.5",
-  signal: "M5 20v-3M10 20v-7M15 20V9M20 20V4",
-  sun: "M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4",
-  walk: "M11 5a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0M12 9l-3 3v3M12 9v5l3 3v4M12 14l-2 3-2 3M12 10l3 2h2",
-  radio: "M4 9h16v11H4zM7 9l9-5M6.5 14.5a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M15 13h2M15 16h2",
-  rain: "M7 15a4 4 0 0 1-.5-8 5.5 5.5 0 0 1 10.6 1.2A3.5 3.5 0 0 1 17 15zM8.5 18l-1 2.5M12.5 18l-1 2.5M16.5 18l-1 2.5",
-  flame: "M12 3c1 3.2 5 5.6 5 10.2a5 5 0 0 1-10 0c0-2 .9-3.6 2-4.7.3 1.6 1 2.4 2 2.6-.5-3 .2-5.7 1-8.1z",
-  dot: "M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M10.5 12a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0",
-};
-
-const SENSOR_ICONS = {
-  temperature: "thermometer",
-  humidity: "drop",
-  power: "bolt",
-  energy: "meter",
-  voltage: "wave",
-  current: "flow",
-  battery: "battery",
-  battery_low: "battery",
-  contact: "door",
-  door: "door",
-  linkquality: "signal",
-  illuminance: "sun",
-  occupancy: "walk",
-  person: "walk",
-  motion: "walk",
-  smoke: "flame",
-  rain: "rain",
-  rain_next_hour: "rain",
-  gas: "flame",
-  carbon_monoxide: "flame",
-  water_leak: "drop",
-};
-
-function iconFor(entity) {
-  if (entity.class === "radio") return "radio";
-  if (entity.kind === "switch") return "plug";
-  if (entity.kind === "light") return "bulb";
-  if (entity.kind === "cover") return "blind";
-  return SENSOR_ICONS[classOf(entity)] || "dot";
+/** The control a reading belongs to, on a device that has any. */
+function controlOf(entity) {
+  const controls = state.controls.get(deviceOf(entity.id)) || [];
+  const named = controls.filter((control) => entity.name.startsWith(`${control.name} `));
+  if (named.length) return named.reduce((a, b) => (b.name.length > a.name.length ? b : a));
+  return controls.length === 1 ? controls[0] : null;
 }
 
-function icon(name) {
-  return h(
+/** What a reading measures, without repeating what stands above it. */
+function measured(entity) {
+  const control = controlOf(entity);
+  if (control && entity.name.startsWith(`${control.name} `)) return german(entity.name.slice(control.name.length + 1));
+  const { device, what } = label(entity);
+  // "Eingang Test Name 0" on the device "Test Name"
+  return device ? what.replace(` ${device} `, " ") : what;
+}
+
+/** The second part of a control's name, if it says more than its kind. */
+function partOf(entity) {
+  const { device, what } = label(entity);
+  if (!device) return "";
+  const alone = (state.controls.get(deviceOf(entity.id)) || []).length < 2;
+  // "Schalter Test Name 0" on the device "Test Name" says nothing new.
+  const rest = what.toLowerCase().replace(device.toLowerCase(), "").replace(/\s+/g, " ").trim();
+  return alone && /^(schalter|licht|rollladen)( 0)?$/.test(rest) ? "" : what;
+}
+
+function heading(entity, tag) {
+  const { device, what } = label(entity);
+  const part = partOf(entity);
+  return h(tag, { class: "name" }, device || what, part ? h("span", { class: "part", text: ` ${part}` }) : null);
+}
+
+/** A window with the blind drawn as far down as the device reports. */
+function windowDrawing(entity) {
+  const s = entity.state;
+  const open = s && (s.position ?? { open: 100, closed: 0 }[s.motion]);
+  const drawing = h(
     "svg",
-    { class: "icon", viewBox: "0 0 24 24", width: 24, height: 24, "aria-hidden": "true" },
-    h("path", { svg: true, d: ICONS[name] }),
+    { class: "window", viewBox: "0 0 44 52", width: 44, height: 52, "aria-hidden": "true" },
+    h("path", { svg: true, class: "bars", d: "M22 4v44M4 20h36" }),
+    h("path", { svg: true, class: "frame", d: "M3 3h38v46H3z" }),
   );
+  if (open == null) return drawing;
+  const drop = (44 * (100 - open)) / 100;
+  drawing.append(h("rect", { svg: true, class: "blind", x: 4, y: 4, width: 36, height: drop }));
+  for (let y = 9; y < 4 + drop; y += 5) {
+    drawing.append(h("line", { svg: true, class: "slat", x1: 4, x2: 40, y1: y, y2: y }));
+  }
+  return drawing;
 }
 
+/** Never heard from, and not reachable now. */
+const isSilent = (entity) => !entity.available && !entity.state;
+
+/** One entity as it is shown: a switch, a cover or a reading. */
 function tile(entity) {
   let { value, unit } = reading(entity);
   // Nothing to show and no way to get it: say that once.
-  const silent = !entity.available && !entity.state;
+  const silent = isSilent(entity);
   if (silent) value = "Nicht verfügbar";
   const pending = state.pending.has(entity.id);
-  const classes = ["tile", entity.kind];
-  if (isDetail(entity)) classes.push("detail");
+  const classes = [entity.kind];
   if (!entity.available) classes.push("away");
   if (!entity.state) classes.push("blank");
   if (isOn(entity) && entity.kind !== "binary_sensor") classes.push("lit");
   if (pending) classes.push("pending");
   if (isAlarm(entity)) classes.push("alarm");
-
-  const { device, what } = label(entity);
-  const name = h(
-    "span",
-    { class: "name" },
-    device ? h("span", { class: "device", text: device }) : null,
-    h("span", { class: "what", text: what }),
-  );
-  name.prepend(icon(iconFor(entity)));
-  if (isNumeric(entity)) {
-    // Marks the tiles that open a history chart. It stays with the last
-    // word, so it never lands on a line of its own.
-    const cut = what.lastIndexOf(" ") + 1;
-    name.lastChild.replaceChildren(
-      what.slice(0, cut),
-      h(
-        "span",
-        { class: "keep" },
-        what.slice(cut),
-        h("svg", { class: "more", viewBox: "0 0 8 12", width: 8, height: 12, "aria-hidden": "true" },
-          h("path", { svg: true, d: "M1.5 1.5 6 6l-4.5 4.5" })),
-      ),
-    );
-  }
-  const valueLine = h(
-    "span",
-    { class: "value" },
-    h("span", { class: "figure", text: value }),
-    unit ? h("span", { class: "unit", text: ` ${unit}` }) : null,
-  );
-  const status = entity.available
-    ? pending
-      ? h("span", { class: "status", text: "Warte auf das Gerät" })
-      : null
-    : silent
-      ? null
-      : h("span", { class: "status", text: "Nicht verfügbar" });
-  const attrs = { class: classes.join(" "), "data-id": entity.id };
+  const attrs = (kind) => ({ class: [kind, ...classes].join(" "), "data-id": entity.id });
+  const doing = () =>
+    h("span", {
+      class: "doing",
+      text: pending ? "Warte auf das Gerät" : entity.available || silent ? value : `${value}, nicht verfügbar`,
+    });
 
   if (entity.kind === "switch" && can(entity, "toggle")) {
     return h(
       "button",
       {
-        ...attrs,
+        ...attrs("device"),
         type: "button",
         role: "switch",
         "aria-label": nameOf(entity),
@@ -411,9 +368,9 @@ function tile(entity) {
             ? command(entity, { action: isOn(entity) ? "turn_off" : "turn_on" })
             : toast(`${nameOf(entity)} ist gerade nicht erreichbar.`),
       },
-      name,
-      valueLine,
-      status,
+      heading(entity, "span"),
+      doing(),
+      h("span", { class: "toggle" }),
     );
   }
 
@@ -429,60 +386,97 @@ function tile(entity) {
           })
         : null;
     const position = entity.state && entity.state.position;
-    const slider = can(entity, "set_position")
-      ? h(
-          "label",
-          { class: "slider" },
-          h("span", { text: position == null ? "Position" : `Position: ${position} % offen` }),
-          h("input", {
-            type: "range",
-            min: 0,
-            max: 100,
-            step: 5,
-            value: position == null ? 0 : position,
-            disabled: !entity.available,
-            "aria-valuetext": position == null ? "unbekannt" : `${position} % offen`,
-            // The tile is not redrawn while the slider is in use.
-            onpointerdown: () => (state.dragging = entity.id),
-            onpointercancel: () => (state.dragging = null),
-            oninput: (event) => {
-              state.dragging = entity.id;
-              event.target.previousElementSibling.textContent = `Position: ${event.target.value} % offen`;
-            },
-            // One command for where the slider ends up: arrow keys fire
-            // a change per step, and each command would start the motor.
-            onchange: (event) => sendPositionSoon(entity, Number(event.target.value)),
-            onblur: () => sendPositionNow(),
-          }),
-        )
-      : null;
+    let slider = null;
+    if (can(entity, "set_position")) {
+      const input = h("input", {
+        type: "range",
+        min: 0,
+        max: 100,
+        step: 5,
+        value: position == null ? 0 : position,
+        disabled: !entity.available,
+        "aria-valuetext": position == null ? "unbekannt" : `${position} % offen`,
+        // Not redrawn while the slider is in use.
+        onpointerdown: () => (state.dragging = entity.id),
+        onpointercancel: () => (state.dragging = null),
+        oninput: (event) => {
+          state.dragging = entity.id;
+          event.target.closest(".device").querySelector(".doing").textContent = `Position: ${event.target.value} % offen`;
+          event.target.style.setProperty("--fill", `${event.target.value}%`);
+        },
+        // One command for where the slider ends up: arrow keys fire
+        // a change per step, and each command would start the motor.
+        onchange: (event) => sendPositionSoon(entity, Number(event.target.value)),
+        onblur: () => sendPositionNow(),
+      });
+      input.style.setProperty("--fill", `${position || 0}%`);
+      slider = h(
+        "label",
+        { class: "slider" },
+        h("span", { class: "sr-only", text: "Position" }),
+        input,
+      );
+    }
     return h(
       "div",
-      attrs,
-      name,
-      valueLine,
-      status,
+      attrs("device"),
+      heading(entity, "h3"),
+      doing(),
+      windowDrawing(entity),
       h("div", { class: "controls" }, button("open", "Öffnen"), button("stop", "Stopp"), button("close", "Schließen")),
       slider,
     );
   }
 
-  if (isNumeric(entity)) {
-    return h(
-      "button",
-      {
-        ...attrs,
-        class: `${attrs.class} history`,
+  // Everything else is only read. A number opens its history.
+  const numeric = isNumeric(entity);
+  return h(
+    numeric ? "button" : "div",
+    {
+      ...attrs("reading"),
+      ...(numeric && {
         type: "button",
-        "aria-label": `${nameOf(entity)}: ${value}${unit ? ` ${unit}` : ""}. Verlauf anzeigen`,
+        "aria-label": `${nameOf(entity)}: ${value}${unit ? ` ${unit}` : ""}${entity.available ? "" : ", nicht verfügbar"}. Verlauf anzeigen`,
         onclick: () => openChart(entity.id),
-      },
-      name,
-      valueLine,
-      status,
-    );
+      }),
+    },
+    h(
+      "span",
+      { class: "value" },
+      h("span", { class: "figure", text: value }),
+      unit ? h("span", { class: "unit-sign", text: ` ${unit}` }) : null,
+    ),
+    h("span", { class: "what", text: measured(entity) }),
+    entity.available || silent ? null : h("span", { class: "status", text: "Nicht verfügbar" }),
+  );
+}
+
+/** What a room shows: each control with its own readings under
+    it, then the readings that belong to no control, by device. */
+function units(entities) {
+  const isControl = (entity) => entity.kind === "cover" || (entity.kind === "switch" && can(entity, "toggle"));
+  const blocks = new Map();
+  for (const entity of entities) {
+    const control = isControl(entity) ? entity : controlOf(entity);
+    const owner = control && isControl(control) && entities.includes(control) ? control : null;
+    const key = owner ? owner.id : deviceOf(entity.id);
+    if (!blocks.has(key)) blocks.set(key, { control: owner, readings: [] });
+    if (entity !== owner) blocks.get(key).readings.push(entity);
   }
-  return h("div", attrs, name, valueLine, status);
+  return [...blocks.values()].map(({ control, readings }) => {
+    const named = !control && readings.map(label).find((part) => part.device);
+    // Readings that never came are named in one line. When one arrives it
+    // has no place yet, and the rooms are drawn again.
+    const missing = readings.filter(isSilent).map(measured);
+    const known = readings.filter((entity) => !isSilent(entity));
+    return h(
+      "div",
+      { class: "unit" },
+      control ? tile(control) : named ? h("h3", { class: "name", text: named.device }) : null,
+      known.length ? h("div", { class: control ? "readings" : "readings main" }, ...known.map(tile)) : null,
+      missing.length ? h("p", { class: "missing", text: `Nicht verfügbar: ${[...new Set(missing)].join(", ")}` }) : null,
+    );
+  });
 }
 
 function renderTile(id) {
@@ -515,7 +509,7 @@ const ORDER = { switch: 0, light: 0, cover: 1, binary_sensor: 2, sensor: 3 };
 /** Controls first, each followed by its own readings; then plain sensors. */
 function byDevice(a, b) {
   const [da, db] = [deviceOf(a.id), deviceOf(b.id)];
-  const [ca, cb] = [state.controlled.has(da), state.controlled.has(db)];
+  const [ca, cb] = [state.controls.has(da), state.controls.has(db)];
   if (ca !== cb) return ca ? -1 : 1;
   if (da !== db) return da.localeCompare(db);
   return ORDER[a.kind] - ORDER[b.kind] || a.name.localeCompare(b.name, LOCALE);
@@ -533,9 +527,12 @@ function renderRooms() {
     );
     return;
   }
-  state.controlled = new Set(
-    [...state.entities.values()].filter((e) => (e.commands || []).length).map((e) => deviceOf(e.id)),
-  );
+  state.controls = new Map();
+  for (const entity of state.entities.values()) {
+    if (!(entity.commands || []).length) continue;
+    const device = deviceOf(entity.id);
+    state.controls.set(device, [...(state.controls.get(device) || []), entity]);
+  }
   container.replaceChildren(
     ...state.rooms.map((room) => {
       const entities = room.entities
@@ -547,7 +544,7 @@ function renderRooms() {
         { class: "room" },
         h("h2", { class: "room-name", text: room.name === "Other" ? "Sonstiges" : room.name }),
         entities.length
-          ? h("div", { class: "tiles" }, ...entities.map(tile))
+          ? h("div", {}, ...units(entities))
           : h("p", { class: "empty", text: "Hier ist noch nichts. Die Zuordnung des Raums in casita.toml prüfen." }),
       );
     }),
@@ -573,7 +570,8 @@ function setOnline(online) {
   state.online = online;
   const link = $("link");
   link.textContent = online ? "Verbunden" : "Verbinde neu";
-  link.classList.toggle("off", !online);
+  // Said aloud, but only shown while it is missing.
+  link.classList.toggle("on", online);
 }
 
 function connect(attempt = 0) {
@@ -966,7 +964,7 @@ function drawChart() {
 
   const width = Math.max(300, plot.clientWidth);
   const height = 220;
-  const pad = { left: 44, right: 12, top: 10, bottom: 24 };
+  const pad = { left: 48, right: 12, top: 10, bottom: 24 };
   let low = Math.min(...values.map((p) => p.v));
   let high = Math.max(...values.map((p) => p.v));
   if (low === high) {
