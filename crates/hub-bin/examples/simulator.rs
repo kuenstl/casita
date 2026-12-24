@@ -169,7 +169,9 @@ async fn main() {
          [[room]]\nname = \"Living room\"\n\
          members = [\"z2m.0xa4c138f06a1b2c3d\", \"z2m.0x00158d00018255df\"]\n\
          [[room]]\nname = \"Bedroom\"\nmembers = [\"somfy.somfy.shade_1\"]\n\
-         [[room]]\nname = \"Terrace\"\nmembers = [\"somfy.somfy.shade_2\"]",
+         [[room]]\nname = \"Terrace\"\nmembers = [\"somfy.somfy.shade_2\"]\n\
+         [[group]]\nname = \"First floor\"\n\
+         members = [\"z2m.0xa4c138f06a1b2c3d\", \"somfy.somfy.shade_1\"]",
         broker.port(),
         somfy.http_port(),
         somfy.ws_port(),

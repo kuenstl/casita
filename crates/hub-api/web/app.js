@@ -12,6 +12,8 @@ const SVG = "http://www.w3.org/2000/svg";
 const state = {
   entities: new Map(),
   rooms: [],
+  // covers that are moved together: { name, entities }
+  groups: [],
   health: null,
   runs: [],
   online: false,
@@ -193,20 +195,31 @@ function setPending(id, on) {
   renderTile(id);
 }
 
-async function command(entity, body) {
+const command = (entity, body) => commandAll([entity], body);
+
+/** The same command to several devices at once. Each answers for itself. */
+async function commandAll(entities, body) {
   if (!state.health) return problem("Der Hub ist noch nicht verbunden.");
   if (!token()) {
     problem("Zum Steuern der Geräte das API-Token unter „Mehr“ in den Einstellungen eintragen.");
     return;
   }
-  setPending(entity.id, true);
-  try {
-    await api(`/entities/${entity.id}/command`, { method: "POST", body, auth: true });
-    if ($("toast").classList.contains("problem")) hideToast();
-  } catch (error) {
-    setPending(entity.id, false);
-    problem(`${nameOf(entity)}: ${explain(error)}`);
-  }
+  // What went wrong -> the names of the devices where it did
+  const failed = new Map();
+  await Promise.all(
+    entities.map(async (entity) => {
+      setPending(entity.id, true);
+      try {
+        await api(`/entities/${entity.id}/command`, { method: "POST", body, auth: true });
+      } catch (error) {
+        setPending(entity.id, false);
+        const reason = explain(error);
+        failed.set(reason, [...(failed.get(reason) || []), nameOf(entity)]);
+      }
+    }),
+  );
+  if (failed.size) problem([...failed].map(([reason, names]) => `${names.join(", ")}: ${reason}`).join(" "));
+  else if ($("toast").classList.contains("problem")) hideToast();
 }
 
 let positionTimer;
@@ -499,6 +512,7 @@ function units(entities) {
 }
 
 function renderTile(id) {
+  if (state.groups.some((group) => group.entities.includes(id))) renderGroups();
   const old = document.querySelector(`[data-id="${CSS.escape(id)}"]`);
   const entity = state.entities.get(id);
   if (!old || !entity) return false;
@@ -522,6 +536,64 @@ function showAlarms() {
   // Only touch it on a change, so a screen reader announces it once.
   if ($("alarm").textContent !== text) $("alarm").textContent = text;
   $("alarm").hidden = !names;
+}
+
+// ---------- groups of covers ----------
+
+/** What the covers of a group do, as far as they have reported. */
+function groupReading(covers) {
+  const all = (is) => covers.every((entity) => entity.state && is(entity.state));
+  const some = (motion) => covers.some((entity) => entity.available && entity.state && entity.state.motion === motion);
+  const isClosed = (s) => s.motion === "closed" || s.position === 0;
+  const away = covers.filter((entity) => !entity.available).length;
+  const [opening, closing] = [some("opening"), some("closing")];
+  let words;
+  if (opening || closing) words = opening && closing ? "In Bewegung" : opening ? "Öffnet" : "Schließt";
+  // Only while nothing moves: one that is there already never reports.
+  else if (covers.some((entity) => state.pending.has(entity.id))) return "Warte auf die Geräte";
+  else if (all(isClosed)) words = "Alle geschlossen";
+  else if (all((s) => s.position === 100 || (s.motion === "open" && s.position == null))) words = "Alle offen";
+  else words = `${covers.filter((entity) => entity.state && isClosed(entity.state)).length} von ${covers.length} geschlossen`;
+  return away ? `${words}, ${away} nicht verfügbar` : words;
+}
+
+function groupTile(group) {
+  const covers = group.entities.map((id) => state.entities.get(id)).filter(Boolean);
+  const button = (action, label) => {
+    const able = covers.filter((entity) => can(entity, action));
+    return able.length
+      ? h("button", {
+          type: "button",
+          text: label,
+          "aria-label": `${group.name}, alle: ${label}`,
+          disabled: readOnly() || !able.some((entity) => entity.available),
+          // Also to those that are away: the answer names them.
+          onclick: () => commandAll(able, { action }),
+        })
+      : null;
+  };
+  return h(
+    "div",
+    { class: "device cover group" },
+    h("h2", { class: "name", text: group.name }),
+    h("span", {
+      class: "doing",
+      text: covers.length ? groupReading(covers) : "Hier ist noch kein Rollladen. Die Gruppe in casita.toml prüfen.",
+    }),
+    covers.length
+      ? h("div", { class: "controls" }, button("open", "Öffnen"), button("stop", "Stopp"), button("close", "Schließen"))
+      : null,
+  );
+}
+
+function renderGroups() {
+  const container = $("groups");
+  container.hidden = !state.groups.length;
+  // Keep keyboard focus on the same button across the redraw.
+  const buttons = () => [...container.querySelectorAll("button")];
+  const focused = buttons().indexOf(document.activeElement);
+  container.replaceChildren(...state.groups.map(groupTile));
+  if (focused >= 0) buttons()[focused]?.focus();
 }
 
 // ---------- the bar of rooms ----------
@@ -617,6 +689,7 @@ function byDevice(a, b) {
 
 function renderRooms() {
   showAlarms();
+  renderGroups();
   const container = $("rooms");
   renderRoomBar();
   if (!state.rooms.length) {
@@ -658,7 +731,7 @@ function loadRoomsSoon() {
   clearTimeout(roomsTimer);
   roomsTimer = setTimeout(async () => {
     try {
-      state.rooms = (await api("/rooms")).rooms;
+      ({ rooms: state.rooms, groups: state.groups } = await api("/rooms"));
       renderRooms();
     } catch {
       /* the next change tries again */

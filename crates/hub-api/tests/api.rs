@@ -13,6 +13,7 @@ use hub_core::config::ControlFrom;
 use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
+use hub_core::groups::{GroupConfig, Groups};
 use hub_core::notify::EndpointPolicy;
 use hub_core::recordings::{Clip, Recordings};
 use hub_core::rooms::{DashboardConfig, RoomConfig, Rooms};
@@ -95,6 +96,7 @@ async fn app(name: &str) -> TestApp {
             control_from: ControlFrom::Anywhere,
             automations: AutomationBoard::default(),
             rooms: Default::default(),
+            groups: Default::default(),
             notifier: Default::default(),
             push: None,
             cameras: Default::default(),
@@ -755,7 +757,21 @@ async fn rooms_group_the_entities() {
     let (_, body) = get(&app, "/rooms").await;
     assert_eq!(
         body,
-        json!({"rooms": [{"name": "Bath", "entities": [HUMIDITY]}]})
+        json!({"rooms": [{"name": "Bath", "entities": [HUMIDITY]}], "groups": []})
+    );
+
+    let mut blind = info("cover", EntityKind::Cover);
+    blind.commands = vec![ActionKind::Open, ActionKind::Close];
+    app.state.store.upsert(blind);
+    let groups = [GroupConfig {
+        name: "First floor".into(),
+        members: vec!["z2m.0x01".into()],
+    }];
+    app.state.groups = Groups::new(&groups).unwrap().into();
+    let (_, body) = get(&app, "/rooms").await;
+    assert_eq!(
+        body["groups"],
+        json!([{"name": "First floor", "entities": ["z2m.0x01.cover"]}])
     );
 }
 

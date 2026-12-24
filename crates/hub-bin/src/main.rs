@@ -399,6 +399,7 @@ async fn run_hub(
         commands: commands.clone(),
         automations: automations.clone(),
         rooms: Arc::new(config.rooms().map_err(anyhow::Error::msg)?),
+        groups: Arc::new(config.groups().map_err(anyhow::Error::msg)?),
         notifier: notifier.clone(),
         push: push_info,
         cameras: camera_adapter

@@ -7,7 +7,8 @@
 //! - `GET /entities/{id}/history?from=<ms>&to=<ms>&limit=<n>`
 //! - `GET /commands?limit=<n>` — the audit log, newest first
 //! - `GET /automations` — each rule and when it last fired
-//! - `GET /rooms` — entities grouped the way the dashboard shows them
+//! - `GET /rooms` — entities grouped the way the dashboard shows them,
+//!   and the groups of covers it moves with one control
 //! - `GET /notifications?limit=<n>` — newest first; the ids of pictures
 //!   and recordings only with the bearer token
 //! - `GET /push/key` — whether Web Push is on, and the key to subscribe with
@@ -49,6 +50,7 @@ use hub_core::automation::AutomationBoard;
 use hub_core::command::{Action, Command, CommandError, CommandRouter};
 use hub_core::config::ControlFrom;
 use hub_core::entity::{Entity, EntityId, Timestamp};
+use hub_core::groups::Groups;
 use hub_core::notify::{EndpointPolicy, Notifier, PushSubscription};
 use hub_core::recordings::Recordings;
 use hub_core::rooms::Rooms;
@@ -85,6 +87,7 @@ pub struct AppState {
     pub commands: CommandRouter,
     pub automations: AutomationBoard,
     pub rooms: Arc<Rooms>,
+    pub groups: Arc<Groups>,
     pub notifier: Notifier,
     /// Cameras with live video.
     pub cameras: Arc<[CameraFeeds]>,
@@ -409,8 +412,11 @@ async fn list_automations(State(app): State<AppState>) -> Json<Value> {
 
 async fn list_rooms(State(app): State<AppState>) -> Json<Value> {
     let entities = app.store.list();
-    let rooms = app.rooms.arrange(entities.iter().map(|e| e.as_ref()));
-    Json(json!({ "rooms": rooms }))
+    let entities = entities.iter().map(|e| e.as_ref());
+    Json(json!({
+        "rooms": app.rooms.arrange(entities.clone()),
+        "groups": app.groups.arrange(entities),
+    }))
 }
 
 async fn list_notifications(
