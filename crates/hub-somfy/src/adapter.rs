@@ -11,6 +11,7 @@ use hub_core::command::{Action, ActionKind, Command, CommandRequest, CommandRout
 use hub_core::entity::{DeviceInfo, EntityId, EntityInfo, EntityKind, Timestamp};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
 use hub_core::store::StateStore;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
@@ -208,6 +209,7 @@ pub struct SomfyAdapter {
     recorder: Option<Arc<Recorder>>,
     /// Present only if the adapter was told to take commands.
     commands: Option<mpsc::Receiver<CommandRequest>>,
+    status: Reporter,
 }
 
 impl SomfyAdapter {
@@ -228,7 +230,14 @@ impl SomfyAdapter {
             timing: options.timing,
             recorder,
             commands: None,
+            status: Reporter::default(),
         })
+    }
+
+    /// Reports whether the bridge is connected.
+    pub fn with_status(mut self, status: Reporter) -> Self {
+        self.status = status;
+        self
     }
 
     /// Lets the adapter take commands for its entities from `router`. Not
@@ -252,6 +261,7 @@ impl SomfyAdapter {
                 Err(ended) = self.follow(&mut commands, &mut connected) => ended,
             };
             self.mirror.set_all_unavailable();
+            self.status.down(ended.to_string());
             if connected.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
                 backoff.reset();
             }
@@ -286,6 +296,7 @@ impl SomfyAdapter {
         // first pushed event.
         self.refresh().await?;
         info!(shades = self.mirror.shades.len(), "somfy bridge connected");
+        self.status.up();
 
         let mut last_inbound = Instant::now();
         *connected = Some(last_inbound);

@@ -11,6 +11,7 @@ const state = {
   entities: new Map(),
   rooms: [],
   health: null,
+  runs: [],
   online: false,
   // entity id -> timer, while a command waits for the device to report
   pending: new Map(),
@@ -645,6 +646,7 @@ async function loadHealth() {
   const before = readOnly();
   try {
     state.health = await api("/health");
+    if (state.view === "settings") state.runs = (await api("/status")).runs;
   } catch {
     return;
   }
@@ -1352,6 +1354,29 @@ async function loadNotifications() {
   );
 }
 
+// What the hub depends on, by its name in /health.
+const PARTS = {
+  history: "Datenbank",
+  mqtt: "MQTT-Broker",
+  somfy: "Somfy-Bridge",
+  weather: "Wettervorhersage",
+  z2m: "Zigbee2MQTT",
+};
+
+function troubles(problems) {
+  if (!problems.length) return "Keine";
+  return problems.map(({ name, since }) => `${PARTS[name] ?? name} seit ${dayTimeFormat.format(since)}`).join("; ");
+}
+
+/** How often the hub ended without being asked to, as far as it remembers. */
+function breakdowns(runs) {
+  if (!runs.length) return "Unbekannt";
+  const broken = runs.filter(({ outcome }) => outcome === "failed" || outcome === "lost");
+  const starts = runs.length === 1 ? "beim letzten Start" : `bei den letzten ${runs.length} Starts`;
+  if (!broken.length) return `Keine ${starts}`;
+  return `${broken.length} ${starts}, zuletzt ${dayTimeFormat.format(broken[0].last_alive)}`;
+}
+
 function renderSettings() {
   $("token-state").textContent = token()
     ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Livebilder ansehen und Benachrichtigungen verwalten."
@@ -1367,6 +1392,9 @@ function renderSettings() {
         ["Modus", health.read_only ? "Nur lesen" : "Befehle erlaubt"],
         ["Geräte", `${health.available} von ${health.entities} Werten verfügbar`],
         ["Automatisierungen", String(health.automations)],
+        ["Läuft seit", dayTimeFormat.format(health.started)],
+        ["Störungen", troubles(health.problems)],
+        ["Abbrüche", breakdowns(state.runs)],
         ["Verbindung", state.online ? "Verbunden" : "Verbinde neu"],
       ]
     : [["Verbindung", "Verbinde neu"]];

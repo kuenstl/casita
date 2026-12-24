@@ -7,6 +7,7 @@ use hub_core::backoff::Backoff;
 use hub_core::command::{Action, ActionKind, Command, CommandError, CommandGate, CommandRouter};
 use hub_core::entity::{CoverMotion, Entity, EntityId, EntityState, SensorValue};
 use hub_core::shutdown::{self, ShutdownTrigger};
+use hub_core::status::{Part, PartState, StatusBoard};
 use hub_core::store::StateStore;
 use hub_shelly::fake_device::FakeShelly;
 use hub_shelly::{Discovered, ShellyAdapter, ShellyOptions};
@@ -53,6 +54,7 @@ fn options(devices: &[String], password: Option<&str>) -> ShellyOptions {
 struct Hub {
     store: StateStore,
     router: CommandRouter,
+    board: StatusBoard,
     trigger: ShutdownTrigger,
     task: JoinHandle<()>,
 }
@@ -74,12 +76,14 @@ impl Hub {
             CommandGate::new(read_only),
             Duration::from_millis(1500),
         );
+        let board = options.status.clone();
         let adapter =
             ShellyAdapter::new(store.clone(), options, None, shutdown).with_commands(&router);
         let task = tokio::spawn(adapter.run(discovered));
         Self {
             store,
             router,
+            board,
             trigger,
             task,
         }
@@ -521,6 +525,53 @@ async fn an_announcement_cannot_redirect_a_listed_device() {
     })
     .await;
     assert_eq!(rogue.login_count(), 0);
+    hub.stop().await;
+}
+
+fn parts(hub: &Hub) -> Vec<(String, PartState, u64)> {
+    let brief = |part: Part| (part.name, part.state, part.interruptions);
+    hub.board.list().into_iter().map(brief).collect()
+}
+
+#[tokio::test]
+async fn the_board_says_which_device_is_away_and_why() {
+    const PLUG: &str = "shelly.shellyplus1pm-aabbccddeeff";
+    let device = plus1pm(0, None).await;
+    let (found, discovered) = mpsc::channel(4);
+    let hub = Hub::start(options(&[device.address()], None), Some(discovered));
+    until("the device is up", || {
+        parts(&hub) == [(PLUG.to_owned(), PartState::Up, 0)]
+    })
+    .await;
+
+    // The same device under a second address: a dead one, so that this task
+    // keeps failing while the other one serves the device.
+    let stale = Discovered {
+        name: "shellyplus1pm-aabbccddeeff".into(),
+        address: "127.0.0.1:1".into(),
+    };
+    found.send(stale).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(parts(&hub), [(PLUG.to_owned(), PartState::Up, 0)]);
+
+    device.stop().await;
+    until("the device is down", || {
+        parts(&hub) == [(PLUG.to_owned(), PartState::Down, 1)]
+    })
+    .await;
+    let problem = hub.board.list()[0].last_problem.clone().unwrap();
+    assert!(!problem.message.is_empty());
+    assert!(hub.board.problems().is_empty(), "one device is not the hub");
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn a_device_never_reached_is_listed_by_its_address() {
+    let hub = Hub::start(options(&["127.0.0.1:1".into()], None), None);
+    until("the failure is reported", || {
+        parts(&hub) == [("shelly.127.0.0.1:1".to_owned(), PartState::Down, 0)]
+    })
+    .await;
     hub.stop().await;
 }
 

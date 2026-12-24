@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use hub_core::notify::{EndpointPolicy, Notifier, PushSubscription, base64url};
 use hub_core::shutdown::{self, ShutdownTrigger};
+use hub_core::status::{PartState, StatusBoard};
 use hub_history::History;
 use hub_notify::crypto::{decrypt, public_bytes, random, random_secret};
 use hub_notify::{Push, VapidKey};
@@ -78,6 +79,7 @@ struct Setup {
     vapid_public: String,
     task: JoinHandle<()>,
     trigger: ShutdownTrigger,
+    board: StatusBoard,
     db: PathBuf,
 }
 
@@ -110,8 +112,15 @@ impl Setup {
                 .unwrap()
                 .with_test_settings(policy, &[Duration::from_millis(20); 2])
         });
+        let board = StatusBoard::default();
         let (trigger, shutdown) = shutdown::channel();
-        let task = hub_notify::spawn(history.clone(), notifier.subscribe(), push, shutdown);
+        let task = hub_notify::spawn(
+            history.clone(),
+            notifier.subscribe(),
+            push,
+            board.minor("notifications"),
+            shutdown,
+        );
         Self {
             service,
             address,
@@ -120,6 +129,7 @@ impl Setup {
             vapid_public,
             task,
             trigger,
+            board,
             db,
         }
     }
@@ -330,6 +340,11 @@ async fn temporary_failures_are_retried_a_few_times() {
     assert_eq!(setup.received("down").len(), 3);
     assert_eq!(setup.received("phone").len(), 3);
     assert_eq!(setup.endpoints().await.len(), 2);
+    let part = setup.board.list().remove(0);
+    assert_eq!(part.state, PartState::Down);
+    // The service's name, never the endpoint: that one is a secret.
+    let message = part.last_problem.unwrap().message;
+    assert!(message.contains("500") && !message.contains("/push/"));
 }
 
 #[tokio::test]

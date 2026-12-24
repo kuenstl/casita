@@ -11,7 +11,9 @@ use hub_core::entity::{DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState
 use hub_core::notify::{MAX_PICTURE_BYTES, Notifier};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::{Reporter, StatusBoard};
 use hub_core::store::StateStore;
+use hub_core::tasks;
 use hub_core::video::{CameraFeeds, LensFeeds};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use tokio::sync::watch;
@@ -342,6 +344,7 @@ struct Follower {
     last_notified: Option<Instant>,
     /// Whether the last attempt failed, so that it is logged once.
     silent: bool,
+    status: Reporter,
 }
 
 impl Follower {
@@ -474,6 +477,7 @@ impl Follower {
             info!(camera = %self.spec.name, "following the camera's events");
         }
         self.silent = false;
+        self.status.up();
         self.logged_in.send_replace(true);
         // The camera reports what is going on right now as it connects;
         // until then nothing is.
@@ -521,6 +525,7 @@ impl Follower {
             }
             let pause = match outcome {
                 Ok(()) => {
+                    self.status.down("the event stream ended");
                     if !self.silent {
                         warn!(camera = %self.spec.name, "lost the camera's event stream");
                     }
@@ -532,6 +537,7 @@ impl Follower {
                     backoff.next_delay()
                 }
                 Err(err) => {
+                    self.status.down(err.to_string());
                     if !self.silent {
                         warn!(camera = %self.spec.name, %err, "cannot follow the camera");
                     }
@@ -629,10 +635,24 @@ impl CameraAdapter {
                     timing,
                     last_notified: None,
                     silent: false,
+                    status: Reporter::default(),
                 })
             })
             .collect::<Result<_, CameraError>>()?;
         Ok(Self { followers })
+    }
+
+    /// Reports for each camera whether its events can be followed, and for
+    /// each lens whether its video runs.
+    pub fn with_status(mut self, board: &StatusBoard) -> Self {
+        for follower in &mut self.followers {
+            let name = format!("{ADAPTER}.{}", follower.spec.id);
+            follower.status = board.minor(&name);
+            for (index, lens) in follower.lenses.iter_mut().enumerate() {
+                lens.report_to(board.minor(&format!("{name}.video_{}", index + 1)));
+            }
+        }
+        self
     }
 
     /// The cameras whose video can be watched.
@@ -681,14 +701,16 @@ impl CameraAdapter {
 
     pub async fn run(self, shutdown: Shutdown) {
         self.register();
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut running = tokio::task::JoinSet::new();
         for follower in self.followers {
             for lens in follower.lenses.iter().chain(&follower.small) {
                 let logged_in = follower.logged_in.subscribe();
-                tasks.spawn(lens.clone().run(logged_in, shutdown.clone()));
+                running.spawn(lens.clone().run(logged_in, shutdown.clone()));
             }
-            tasks.spawn(follower.run(shutdown.clone()));
+            running.spawn(follower.run(shutdown.clone()));
         }
-        while tasks.join_next().await.is_some() {}
+        while let Some(finished) = running.join_next().await {
+            tasks::propagate(finished);
+        }
     }
 }

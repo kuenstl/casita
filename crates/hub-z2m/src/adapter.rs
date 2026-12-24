@@ -7,6 +7,7 @@ use hub_core::command::{Command, CommandRequest, CommandRouter, WriteToken};
 use hub_core::entity::{EntityId, Timestamp};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
 use hub_core::store::StateStore;
 use hub_mqtt::{Delivery, Message, MqttEvent, MqttPublisher, MqttSubscriber, Subscription};
 use serde_json::{Map, Value};
@@ -37,6 +38,7 @@ pub struct Z2mAdapter {
     pending: HashMap<String, Map<String, Value>>,
     /// Present only if the adapter was told to take commands.
     commands: Option<(mpsc::Receiver<CommandRequest>, Arc<dyn MqttPublisher>)>,
+    status: Reporter,
 }
 
 /// Parses `{"state":"online"}` and the legacy plain `online`.
@@ -65,7 +67,14 @@ impl Z2mAdapter {
             availability: HashMap::new(),
             pending: HashMap::new(),
             commands: None,
+            status: Reporter::default(),
         }
+    }
+
+    /// Reports whether Zigbee2MQTT is online.
+    pub fn with_status(mut self, status: Reporter) -> Self {
+        self.status = status;
+        self
     }
 
     /// Lets the adapter take commands for its entities from `router` and
@@ -165,6 +174,7 @@ impl Z2mAdapter {
                 // Everything retained is replayed after reconnect, so
                 // forget what the old connection told us.
                 self.bridge_online = false;
+                self.status.down("no connection to the MQTT broker");
                 self.availability.clear();
                 self.set_all_unavailable(now);
             }
@@ -216,11 +226,13 @@ impl Z2mAdapter {
         }
         self.bridge_online = online;
         if online {
+            self.status.up();
             let names: Vec<String> = self.names.keys().cloned().collect();
             for name in names {
                 self.refresh_availability(&name, now);
             }
         } else {
+            self.status.down("Zigbee2MQTT is offline");
             self.set_all_unavailable(now);
         }
     }

@@ -94,6 +94,7 @@ async fn app(name: &str) -> TestApp {
             push: None,
             cameras: Default::default(),
             store,
+            status: Default::default(),
             shutdown,
         },
         trigger,
@@ -147,6 +148,62 @@ async fn health_reports_counts_and_read_only() {
         (body["entities"].as_u64(), body["available"].as_u64()),
         (Some(2), Some(1))
     );
+}
+
+#[tokio::test]
+async fn health_is_degraded_while_something_essential_is_down() {
+    let app = app("degraded").await;
+    let mqtt = app.state.status.part("mqtt");
+    app.state.status.minor("shelly.plug").down("unplugged");
+    mqtt.up();
+    let (_, body) = get(&app, "/health").await;
+    assert_eq!(
+        body["status"], "ok",
+        "one missing plug is not the hub's fault"
+    );
+
+    mqtt.down("connection refused");
+    let (status, body) = get(&app, "/health").await;
+    assert_eq!(status, StatusCode::OK, "the hub itself still answers");
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["problems"].as_array().unwrap().len(), 1);
+    assert_eq!(body["problems"][0]["name"], "mqtt");
+    assert_eq!(body["problems"][0]["message"], "connection refused");
+
+    mqtt.up();
+    assert_eq!(get(&app, "/health").await.1["status"], "ok");
+}
+
+#[tokio::test]
+async fn status_lists_the_parts_and_the_latest_runs() {
+    let app = app("status").await;
+    app.state.history.begin_run("1.2.3").await.unwrap();
+    let mqtt = app.state.status.part("mqtt");
+    mqtt.up();
+    mqtt.down("gone");
+    let (status, body) = get(&app, "/status").await;
+    assert_eq!(status, StatusCode::OK);
+    let part = &body["parts"][0];
+    assert_eq!(
+        (&part["name"], &part["state"], &part["interruptions"]),
+        (&json!("mqtt"), &json!("down"), &json!(1))
+    );
+    assert_eq!(part["last_problem"]["message"], "gone");
+    assert_eq!(body["runs"][0]["version"], "1.2.3");
+    assert_eq!(body["runs"][0]["outcome"], "running");
+    assert!(body["uptime_secs"].is_u64());
+    #[cfg(target_os = "linux")]
+    {
+        assert!(body["memory_bytes"].as_u64().unwrap() > 100_000);
+        assert!(body["open_files"].as_u64().unwrap() > 2);
+    }
+
+    // With the database gone, the rest is still told.
+    app.state.history.close().await;
+    let (status, body) = get(&app, "/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["parts"][0]["name"], "mqtt");
+    assert_eq!(body["runs"], json!([]));
 }
 
 #[tokio::test]
