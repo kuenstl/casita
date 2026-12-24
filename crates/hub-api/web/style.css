@@ -1,39 +1,121 @@
-/* casita dashboard. The house is a plain wall; what is switched on is a
-   lit window. No external fonts or images: it must work with the internet
-   down. */
+/* casita dashboard. Every room is a painted wall: a field of colour with
+   its devices written straight on it, no cards. What is switched on lights
+   its stretch of the wall. Nothing is loaded from elsewhere: it must work
+   with the internet down. */
 
+@font-face {
+  font-family: Asap;
+  src: url("/asap.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/* The shell around the rooms is plain; colour belongs to the rooms. */
 :root {
   color-scheme: light dark;
-  --wall: #edf0f2;
-  --surface: #ffffff;
-  --ink: #18242c;
-  --muted: #56646e;
-  --line: #d3dae0;
-  /* The edge of something you can press: 3:1 against the surface. */
-  --edge: #77848e;
-  --lamp: #f5b921;
-  --lamp-ink: #2b2206;
-  --alarm: #b3261e;
-  --focus: #0b62a4;
-  --series: #1f6fb5;
-  --shade: rgba(24, 36, 44, 0.45);
-  --round: ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "Nunito", "Segoe UI Variable Display",
-    "Segoe UI", system-ui, sans-serif;
-  --plain: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  --wall: #ffffff;
+  --ink: #17191a;
+  --alarm: #b3121d;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --wall: #10171c;
-    --surface: #1a242b;
-    --ink: #e6ecef;
-    --muted: #9aa8b1;
-    --line: #2c3a43;
-    --edge: #6e7f8b;
-    --focus: #7cc0f2;
-    --series: #6fb1e8;
-    --shade: rgba(0, 0, 0, 0.6);
+    --wall: #131414;
+    --ink: #ededeb;
   }
+}
+
+/* The paints. Each is mixed four ways: the paint and what is written on
+   it, the wall in full light, and the wall at night. */
+[data-paint] {
+  --paint: #cfd4d3;
+  --paint-ink: #171b1a;
+  --paint-lit: #f4f6f5;
+  --paint-night: #303534;
+}
+
+[data-paint="0"] {
+  --paint: #8fbce6;
+  --paint-ink: #0b2036;
+  --paint-lit: #e6f0fa;
+  --paint-night: #173a5e;
+}
+
+[data-paint="1"] {
+  --paint: #f0c238;
+  --paint-ink: #2b2000;
+  --paint-lit: #fcf2d3;
+  --paint-night: #4e3d00;
+}
+
+[data-paint="2"] {
+  --paint: #80b98a;
+  --paint-ink: #0a2312;
+  --paint-lit: #e3f0e5;
+  --paint-night: #1c4a2b;
+}
+
+[data-paint="3"] {
+  --paint: #efa3b6;
+  --paint-ink: #360a19;
+  --paint-lit: #fbebef;
+  --paint-night: #5e2339;
+}
+
+[data-paint="4"] {
+  --paint: #b6a6e2;
+  --paint-ink: #1c1040;
+  --paint-lit: #efebf9;
+  --paint-night: #3c2f68;
+}
+
+[data-paint="5"] {
+  --paint: #70c2bb;
+  --paint-ink: #052827;
+  --paint-lit: #e0f2f0;
+  --paint-night: #0d4a49;
+}
+
+[data-paint] {
+  --wall: var(--paint);
+  --ink: var(--paint-ink);
+}
+
+/* On: by day the wall goes nearly white, at night it shows its paint. */
+.unit:has(.lit) {
+  --wall: var(--paint-lit);
+}
+
+@media (prefers-color-scheme: dark) {
+  [data-paint] {
+    --wall: var(--paint-night);
+    --ink: var(--paint-lit);
+  }
+
+  .unit:has(.lit) {
+    --wall: var(--paint);
+    --ink: var(--paint-ink);
+  }
+}
+
+/* Smoke, gas, water: the one colour that means danger. */
+.unit:has(.alarm),
+.notice.alarm {
+  --wall: var(--alarm);
+  --ink: #ffffff;
+}
+
+/* Whatever has a wall of its own mixes its quieter tones from it. */
+:root,
+[data-paint],
+.unit,
+.notice {
+  --soft: color-mix(in srgb, var(--ink) 80%, var(--wall));
+  --edge: color-mix(in srgb, var(--ink) 58%, var(--wall));
+  --line: color-mix(in srgb, var(--ink) 20%, var(--wall));
+  --touch: color-mix(in srgb, var(--ink) 9%, var(--wall));
+  background: var(--wall);
+  color: var(--ink);
 }
 
 * {
@@ -46,11 +128,13 @@ html {
 
 body {
   margin: 0;
-  background: var(--wall);
-  color: var(--ink);
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
   /* The reader's own text size, whatever they set in the browser. */
-  font: 100%/1.45 var(--plain);
-  padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
+  font: 100%/1.4 Asap, system-ui, sans-serif;
+  padding-bottom: calc(3.75rem + env(safe-area-inset-bottom));
 }
 
 [hidden] {
@@ -63,10 +147,8 @@ body {
   top: 0.5rem;
   left: 0.5rem;
   padding: 0.6rem 0.9rem;
-  background: var(--surface);
-  color: var(--ink);
-  border: 1px solid var(--edge);
-  border-radius: 0.6rem;
+  background: var(--ink);
+  color: var(--wall);
   font-weight: 600;
   transform: translateY(-200%);
 }
@@ -79,7 +161,8 @@ main:focus {
   outline: none;
 }
 
-.sr-only {
+.sr-only,
+.link.on {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -90,23 +173,23 @@ main:focus {
 
 h1,
 h2,
-.brand,
-.figure {
-  font-family: var(--round);
+h3 {
+  line-height: 1.15;
+  text-wrap: balance;
 }
 
 h1,
 .room-name {
-  font-size: 1.5rem;
-  font-weight: 650;
+  font-size: 1.75rem;
+  font-weight: 700;
   letter-spacing: -0.01em;
-  margin: 0 0 0.75rem;
+  margin: 0;
 }
 
 h2 {
-  font-size: 1.1rem;
-  font-weight: 650;
-  margin: 2rem 0 0.5rem;
+  font-size: 1.25rem;
+  font-weight: 700;
+  margin: 2.5rem 0 0.5rem;
 }
 
 button,
@@ -115,8 +198,13 @@ input {
   color: inherit;
 }
 
+::selection {
+  background: var(--ink);
+  color: var(--wall);
+}
+
 :focus-visible {
-  outline: 3px solid var(--focus);
+  outline: 3px solid currentColor;
   outline-offset: 2px;
 }
 
@@ -126,43 +214,21 @@ input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding: calc(0.75rem + env(safe-area-inset-top)) 1rem 0.25rem;
-  max-width: 68rem;
-  margin: 0 auto;
+  padding: env(safe-area-inset-top) 1.25rem 0;
 }
 
 .brand {
-  font-size: 1.35rem;
+  font-size: 1.25rem;
   font-weight: 700;
-  letter-spacing: -0.02em;
   color: inherit;
   text-decoration: none;
-  /* A full-size touch target without moving the word. */
-  padding: 0.6rem 0.5rem;
-  margin: -0.6rem -0.5rem;
+  padding: 0.6rem 0;
 }
 
+/* Only seen while there is something wrong with the connection. */
 .link {
   margin: 0;
-  font-size: 0.875rem;
-  color: var(--muted);
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-
-.link::before {
-  content: "";
-  width: 0.55rem;
-  height: 0.55rem;
-  border-radius: 50%;
-  background: var(--lamp);
-}
-
-.link.off::before {
-  background: none;
-  border: 2px solid var(--muted);
+  font-weight: 600;
 }
 
 /* Phone: tabs at the thumb. Wider screens: in the header. */
@@ -173,358 +239,507 @@ input {
   right: 0;
   bottom: 0;
   display: flex;
-  background: var(--surface);
+  background: var(--wall);
   border-top: 1px solid var(--line);
   padding-bottom: env(safe-area-inset-bottom);
 }
 
 .tabs a {
-  flex: 1;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 3.75rem;
+  padding: 0 0.4rem;
   text-align: center;
-  padding: 0.9rem 0.5rem;
-  color: var(--muted);
+  hyphens: auto;
+  color: var(--ink);
   text-decoration: none;
   font-weight: 600;
-  border-top: 3px solid transparent;
-  margin-top: -1px;
+}
+
+/* The three words side by side on the narrowest phones too. */
+@media (max-width: 22rem) {
+  .tabs a {
+    padding: 0 0.25rem;
+    font-size: 0.875rem;
+  }
 }
 
 .tabs a[aria-current] {
-  color: var(--ink);
-  border-top-color: var(--lamp);
+  background: var(--ink);
+  color: var(--wall);
 }
 
-.icon {
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.tabs a {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.15rem;
-  padding: 0.5rem 0.25rem 0.55rem;
-  font-size: 0.8125rem;
-}
-
-.tabs .icon {
-  width: 1.5rem;
-  height: 1.5rem;
+.tabs a:focus-visible {
+  outline-offset: -5px;
 }
 
 main {
-  max-width: 68rem;
-  margin: 0 auto;
-  padding: 1rem;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.view {
+  padding: 1.5rem 1.25rem 2.5rem;
+}
+
+#view-home {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
 }
 
 @media (min-width: 46rem) {
   body {
-    padding-bottom: 2rem;
+    padding-bottom: 0;
   }
 
   .top {
     justify-content: flex-start;
     gap: 2rem;
-    padding-top: 1.25rem;
   }
 
   .tabs {
     position: static;
     background: none;
     border: 0;
-    gap: 0.5rem;
     padding: 0;
   }
 
   .tabs a {
-    flex: none;
-    padding: 0.35rem 0.25rem;
-    margin: 0 0.5rem;
-    border-top: 0;
-    border-bottom: 3px solid transparent;
-  }
-
-  .tabs a[aria-current] {
-    border-bottom-color: var(--lamp);
-  }
-
-  .tabs a {
-    flex-direction: row;
-    gap: 0.4rem;
-    font-size: 1rem;
-  }
-
-  .tabs .icon {
-    width: 1.15rem;
-    height: 1.15rem;
+    min-height: 3.5rem;
+    padding: 0 1.1rem;
   }
 
   .link {
     margin-left: auto;
   }
+
+  .view {
+    padding: 2.5rem 1.25rem 4rem;
+  }
+}
+
+.tabs a:hover:not([aria-current]) {
+  background: var(--touch);
 }
 
 .notice {
-  margin: 0 0 1.25rem;
-  padding: 0.7rem 0.9rem;
-  background: color-mix(in srgb, var(--lamp) 16%, var(--surface));
-  border: 1px solid color-mix(in srgb, var(--lamp) 55%, var(--line));
-  border-radius: 0.6rem;
+  margin: 0;
+  padding: 0.75rem 1.25rem;
+}
+
+.notice:not(.alarm) {
+  background: var(--touch);
+}
+
+.notice.alarm {
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.view:not(#view-home) > .notice {
+  max-width: 46rem;
+  margin: 1rem 0 0;
+  padding: 0.75rem 1rem;
 }
 
 .empty {
-  color: var(--muted);
+  color: var(--soft);
 }
 
 .hint {
-  color: var(--muted);
-  max-width: 40rem;
-  margin: 0 0 0.75rem;
+  color: var(--soft);
+  max-width: 42rem;
+  margin: 0 0 0.9rem;
 }
 
-/* ---------- home: rooms and tiles ---------- */
+/* ---------- home: the rooms ---------- */
+
+/* Wall against wall, like a house cut open; together they fill the
+   window whatever their number. */
+.rooms {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.rooms > .empty {
+  padding: 1.25rem;
+}
 
 .room {
-  margin-bottom: 2.25rem;
+  flex: 1 1 21rem;
+  min-width: 0;
+  padding-bottom: 1rem;
 }
 
-.tiles {
+.room-name {
+  padding: 1.35rem 1.25rem 0.4rem;
+}
+
+.room > .empty {
+  padding: 0 1.25rem;
+}
+
+.devices {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
-  gap: 0.6rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(21rem, 100%), 1fr));
+  align-items: start;
 }
 
-.tile {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 0.35rem;
-  min-height: 6.25rem;
-  padding: 0.8rem 0.9rem;
+.unit {
+  padding: 0.6rem 1.25rem 0.75rem;
+}
+
+/* A device: its name, what it is doing, and the control at the right. */
+.device {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 0 1rem;
+  width: 100%;
+  min-height: 3.25rem;
   margin: 0;
   text-align: left;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 0.9rem;
 }
 
-button.tile {
+button.device {
+  padding: 0.35rem 0;
+  border: 0;
+  background: none;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 
-button.tile:hover:not([aria-disabled="true"]),
-.controls button:hover:not(:disabled),
-.row button:hover,
-.ranges button:hover,
-dialog header button:hover {
-  border-color: var(--ink);
-}
-
-/* An unreachable switch keeps readable text; the dashed edge says it. */
-button.tile[aria-disabled="true"] {
+/* An unreachable switch can still be landed on and read. */
+button.device[aria-disabled="true"] {
   cursor: default;
 }
 
-button.tile[aria-disabled="true"]:active {
-  transform: none;
-}
-
-button.tile:active {
-  transform: scale(0.98);
-}
-
-.tile .name {
-  display: grid;
-  font-size: 0.9375rem;
+.name {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
   line-height: 1.25;
   overflow-wrap: anywhere;
 }
 
-/* What kind of thing the tile is, in its top corner. */
-.tile {
-  position: relative;
+.name .part {
+  font-weight: 400;
 }
 
-/* Only the first line shares its row with the icon. */
-.tile .name > .icon + * {
-  padding-right: 1.75rem;
+.doing {
+  grid-column: 1;
+  color: var(--soft);
 }
 
-.tile .keep {
-  white-space: nowrap;
+.away .doing {
+  font-style: italic;
 }
 
-.tile .icon {
-  position: absolute;
-  top: 0.75rem;
-  right: 0.8rem;
-  width: 1.25rem;
-  height: 1.25rem;
-  color: var(--muted);
-}
-
-.tile.lit .icon {
-  color: inherit;
-}
-
-.tile .device {
-  font-size: 0.8125rem;
-  color: var(--muted);
-}
-
-/* Opens the history: say so without a word. */
-.tile .more {
-  margin-left: 0.35em;
-  fill: none;
-  stroke: var(--muted);
-  stroke-width: 1.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-/* Readings of a device that has its own control tile: quieter. */
-.tile.detail {
-  min-height: 0;
-  background: none;
-}
-
-.tile.detail .figure {
-  font-size: 1.15rem;
-}
-
-.tile .value {
-  margin-top: auto;
-}
-
-.tile .figure {
-  font-size: 1.6rem;
-  font-weight: 650;
-  line-height: 1.1;
-  font-variant-numeric: tabular-nums;
-}
-
-.tile:not(.sensor) .figure {
-  font-size: 1.25rem;
-}
-
-.tile.blank .figure {
-  font-size: 1rem;
-  font-weight: 500;
-  color: var(--muted);
-}
-
-.tile .unit {
-  color: var(--muted);
-}
-
-.tile .status {
-  font-size: 0.8125rem;
-  color: var(--muted);
-}
-
-/* On: the window is lit. */
-.tile.lit {
-  background: var(--lamp);
-  border-color: var(--lamp);
-  color: var(--lamp-ink);
-}
-
-.tile.lit .device,
-.tile.lit .status,
-.tile.lit .unit {
-  color: var(--lamp-ink);
-}
-
-/* Smoke, gas, water: the one colour that means danger. */
-.tile.alarm,
-.notice.alarm {
-  background: var(--alarm);
-  border-color: var(--alarm);
-  color: #fff;
-  font-weight: 650;
-}
-
-.tile.alarm .device,
-.tile.alarm .icon {
-  color: #fff;
-}
-
-.tile.away {
-  background: none;
-  border-style: dashed;
-}
-
-.tile.away .figure {
-  color: var(--muted);
-}
-
-.tile.pending .figure {
+.pending .doing {
   animation: wait 1.2s ease-in-out infinite;
 }
 
 @keyframes wait {
   50% {
-    opacity: 0.35;
+    opacity: 0.45;
   }
 }
 
-.tile.cover {
-  grid-column: span 2;
-  grid-row: span 2;
+/* The switch itself. */
+.toggle {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  position: relative;
+  width: 3.5rem;
+  height: 2rem;
+  border: 2px solid var(--ink);
+  border-radius: 1rem;
+  transition: background-color 160ms ease-out;
+}
+
+.toggle::after {
+  content: "";
+  position: absolute;
+  top: 0.25rem;
+  left: 0.25rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.lit .toggle {
+  background: var(--ink);
+}
+
+.lit .toggle::after {
+  left: auto;
+  right: 0.25rem;
+  background: var(--wall);
+}
+
+button.device:hover:not([aria-disabled="true"]) .toggle {
+  outline: 3px solid var(--line);
+}
+
+.away .toggle {
+  border-style: dashed;
+  border-color: var(--edge);
+}
+
+.away .toggle::after {
+  background: var(--edge);
+}
+
+/* A window with its blind as far down as the device says it is. */
+.window {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  width: 2.75rem;
+  height: 3.25rem;
+}
+
+.window .frame {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+
+.window .bars {
+  fill: none;
+  stroke: var(--edge);
+  stroke-width: 1.5;
+}
+
+.window .blind {
+  fill: var(--ink);
+}
+
+.window .slat {
+  stroke: var(--wall);
+  stroke-width: 1;
+}
+
+.away .window {
+  opacity: 0.55;
+}
+
+.cover .doing {
+  align-self: start;
+}
+
+.cover .controls,
+.cover .slider {
+  grid-column: 1 / -1;
+}
+
+/* Buttons that belong together share their edges. */
+.controls,
+.ranges {
+  display: flex;
 }
 
 .controls {
-  display: flex;
-  gap: 0.4rem;
-  margin-top: 0.35rem;
+  margin-top: 0.6rem;
 }
 
 .controls button,
-.row button,
 .ranges button,
-dialog header button {
-  padding: 0.55rem 0.9rem;
+.row button,
+dialog header button,
+.toast button {
   min-height: 2.75rem;
+  padding: 0.5rem 1rem;
   background: none;
-  border: 1px solid var(--edge);
-  border-radius: 0.6rem;
+  border: 1.5px solid var(--edge);
+  border-radius: 0.3rem;
   font-weight: 600;
   cursor: pointer;
 }
 
 .controls button {
   flex: 1;
+  min-width: 0;
+  padding: 0.5rem 0.25rem;
+  hyphens: auto;
+}
+
+.controls button:not(:first-child),
+.ranges button:not(:first-child) {
+  margin-left: -1.5px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.controls button:not(:last-child),
+.ranges button:not(:last-child) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.controls button:focus-visible,
+.ranges button:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+
+.controls button:hover:not(:disabled),
+.ranges button:hover:not([aria-pressed="true"]),
+.row button:hover:not(.primary),
+dialog header button:hover {
+  background: var(--touch);
+}
+
+.controls button:active:not(:disabled) {
+  background: var(--ink);
+  color: var(--wall);
 }
 
 button:disabled {
   cursor: default;
-  opacity: 0.5;
+  opacity: 0.55;
 }
 
-button.primary {
+.row button.primary {
   background: var(--ink);
   border-color: var(--ink);
   color: var(--wall);
 }
 
+.row button.primary:hover:not(:disabled) {
+  background: var(--soft);
+}
+
 .slider {
-  display: grid;
-  gap: 0.15rem;
-  font-size: 0.8125rem;
-  color: var(--muted);
+  display: block;
+  margin-top: 0.35rem;
 }
 
 .slider input {
+  --fill: 0%;
+  appearance: none;
+  -webkit-appearance: none;
   width: 100%;
   height: 2.75rem;
-  accent-color: var(--ink);
+  margin: 0;
+  background: linear-gradient(to right, var(--ink) var(--fill), var(--line) var(--fill)) center / 100% 0.375rem no-repeat;
+  cursor: pointer;
+}
+
+.slider input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.slider input::-moz-range-thumb {
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.slider input:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* What a device measures. */
+.readings {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(6.75rem, 1fr));
+  gap: 0 0.75rem;
+}
+
+.reading {
+  display: flex;
+  flex-direction: column;
+  min-height: 2.75rem;
+  margin: 0;
+  padding: 0.35rem 0;
+  text-align: left;
+}
+
+button.reading {
+  border: 0;
+  background: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.figure {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.reading .value {
+  font-size: 1.125rem;
+  line-height: 1.25;
+}
+
+/* A sensor on its own is there for its numbers. */
+.readings.main .value {
+  font-size: 1.625rem;
+  line-height: 1.2;
+}
+
+.readings.main .unit-sign {
+  font-size: 1.125rem;
+}
+
+/* Underlined like a link: it opens the history. */
+button.reading .figure {
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: var(--edge);
+  text-underline-offset: 0.22em;
+}
+
+button.reading:hover .figure {
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 3px;
+}
+
+.reading .what {
+  font-size: 0.9375rem;
+  line-height: 1.3;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+
+.reading.blank .value,
+.reading.away .value,
+.readings.main .blank .value {
+  font-size: 1rem;
+}
+
+.reading.blank .figure,
+.reading.away .figure {
+  font-weight: 400;
+  font-style: italic;
+}
+
+.reading .status {
+  font-size: 0.875rem;
+  font-style: italic;
+  color: var(--soft);
+}
+
+.missing {
+  margin: 0.25rem 0 0.35rem;
+  color: var(--soft);
+  font-style: italic;
 }
 
 /* ---------- automations and lists ---------- */
@@ -532,7 +747,7 @@ button.primary {
 .rules,
 .notes {
   list-style: none;
-  margin: 0;
+  margin: 1rem 0 0;
   padding: 0;
   max-width: 46rem;
 }
@@ -541,22 +756,24 @@ button.primary {
 .notes li {
   display: grid;
   gap: 0.1rem;
-  padding: 0.7rem 0;
+  padding: 0.75rem 0;
   border-bottom: 1px solid var(--line);
+}
+
+.rules li strong,
+.notes li strong {
+  font-size: 1.125rem;
+  font-weight: 600;
 }
 
 .rules li span,
 .notes time {
-  color: var(--muted);
-  font-size: 0.875rem;
+  color: var(--soft);
 }
 
 .rules li.off strong {
-  color: var(--muted);
-}
-
-.notes {
-  margin-top: 1rem;
+  font-weight: 400;
+  font-style: italic;
 }
 
 .notes img {
@@ -565,7 +782,6 @@ button.primary {
   max-width: 30rem;
   height: auto;
   margin: 0.35rem 0;
-  border-radius: 0.6rem;
   background: var(--line);
 }
 
@@ -576,20 +792,20 @@ button.primary {
 .log {
   border-collapse: collapse;
   width: 100%;
-  font-size: 0.875rem;
+  max-width: 70rem;
   font-variant-numeric: tabular-nums;
 }
 
 .log th,
 .log td {
   text-align: left;
-  padding: 0.5rem 1rem 0.5rem 0;
+  padding: 0.55rem 1.5rem 0.55rem 0;
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
 }
 
 .log th {
-  color: var(--muted);
+  border-bottom: 2px solid var(--ink);
   font-weight: 600;
 }
 
@@ -600,36 +816,41 @@ button.primary {
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 0.6rem;
-  max-width: 40rem;
+  max-width: 42rem;
 }
 
 .row .grow {
   flex: 1 1 14rem;
   display: grid;
   gap: 0.25rem;
-  font-size: 0.875rem;
-  color: var(--muted);
+  font-weight: 600;
 }
 
 input[type="password"] {
   min-height: 2.75rem;
   padding: 0.5rem 0.7rem;
-  background: var(--surface);
-  border: 1px solid var(--edge);
-  border-radius: 0.6rem;
+  background: var(--wall);
+  border: 1.5px solid var(--edge);
+  border-radius: 0.3rem;
   color: var(--ink);
+  font-weight: 400;
   width: 100%;
+}
+
+input::placeholder {
+  color: var(--soft);
+  opacity: 1;
 }
 
 .facts {
   display: grid;
   grid-template-columns: max-content 1fr;
-  gap: 0.35rem 1.5rem;
+  gap: 0.35rem 2rem;
   margin: 0;
 }
 
 .facts dt {
-  color: var(--muted);
+  color: var(--soft);
 }
 
 .facts dd {
@@ -638,20 +859,19 @@ input[type="password"] {
 
 /* ---------- history chart ---------- */
 
+/* Painted like the room the sensor is in. */
 dialog {
-  width: min(44rem, calc(100vw - 1.5rem));
+  width: min(46rem, calc(100vw - 1.5rem));
   max-height: calc(100vh - 1.5rem);
   /* What is actually visible on a phone whose address bar comes and goes. */
   max-height: calc(100dvh - 1.5rem);
-  padding: 1.1rem;
-  background: var(--surface);
-  color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 1rem;
+  padding: 1.25rem;
+  border: 0;
+  border-radius: 0.3rem;
 }
 
 dialog::backdrop {
-  background: var(--shade);
+  background: rgba(0, 0, 0, 0.55);
 }
 
 dialog header {
@@ -663,30 +883,28 @@ dialog header {
 
 dialog h2 {
   margin: 0;
+  font-size: 1.375rem;
 }
 
 .now {
-  margin: 0.1rem 0 0;
-  color: var(--muted);
+  margin: 0.2rem 0 0;
 }
 
 .ranges {
-  display: flex;
-  gap: 0.4rem;
-  margin: 1rem 0 0.75rem;
+  margin: 1.1rem 0 0.5rem;
 }
 
 .ranges button[aria-pressed="true"] {
   background: var(--ink);
   border-color: var(--ink);
-  color: var(--surface);
+  color: var(--wall);
 }
 
 /* Room above the plot for the hover readout, so it never covers the line. */
 .plot {
   position: relative;
   min-height: 220px;
-  padding-top: 3rem;
+  padding-top: 3.25rem;
 }
 
 .plot svg {
@@ -700,27 +918,27 @@ dialog h2 {
 }
 
 .plot .tick {
-  fill: var(--muted);
-  font-size: 0.75rem;
+  fill: var(--soft);
+  font-size: 0.8125rem;
   font-variant-numeric: tabular-nums;
 }
 
 .plot .series {
   fill: none;
-  stroke: var(--series);
-  stroke-width: 2;
+  stroke: var(--ink);
+  stroke-width: 2.5;
   stroke-linejoin: round;
   stroke-linecap: round;
 }
 
 .plot .end {
-  fill: var(--series);
-  stroke: var(--surface);
+  fill: var(--ink);
+  stroke: var(--wall);
   stroke-width: 2;
 }
 
 .plot .cross {
-  stroke: var(--muted);
+  stroke: var(--edge);
   stroke-width: 1;
 }
 
@@ -732,8 +950,9 @@ dialog h2 {
   padding: 0.3rem 0.6rem;
   background: var(--ink);
   color: var(--wall);
-  border-radius: 0.5rem;
-  font-size: 0.8125rem;
+  border-radius: 0.3rem;
+  font-size: 0.875rem;
+  line-height: 1.3;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -744,8 +963,7 @@ details {
 
 summary {
   cursor: pointer;
-  color: var(--muted);
-  padding: 0.4rem 0;
+  padding: 0.6rem 0;
 }
 
 details .scroll {
@@ -759,29 +977,22 @@ details .scroll {
   position: fixed;
   z-index: 10;
   left: 50%;
-  bottom: calc(5.25rem + env(safe-area-inset-bottom));
+  bottom: calc(4.75rem + env(safe-area-inset-bottom));
   transform: translateX(-50%);
   width: max-content;
   max-width: calc(100vw - 2rem);
-  padding: 0.7rem 1rem;
+  padding: 0.75rem 1rem;
   background: var(--ink);
   color: var(--wall);
-  border-radius: 0.7rem;
+  border-radius: 0.3rem;
   display: flex;
   align-items: center;
-  gap: 0.9rem;
+  gap: 1rem;
 }
 
 .toast button {
   display: none;
-  min-height: 2.75rem;
-  padding: 0.4rem 0.8rem;
-  background: none;
-  border: 1px solid currentColor;
-  border-radius: 0.6rem;
-  color: inherit;
-  font-weight: 600;
-  cursor: pointer;
+  border-color: currentColor;
 }
 
 .toast.problem button {
@@ -803,7 +1014,7 @@ details .scroll {
     display: grid;
     grid-template-columns: 1fr auto;
     gap: 0.1rem 1rem;
-    padding: 0.6rem 0;
+    padding: 0.75rem 0;
     border-bottom: 1px solid var(--line);
   }
 
@@ -817,7 +1028,7 @@ details .scroll {
   .log.stack td:nth-child(1) {
     grid-column: 2;
     grid-row: 1;
-    color: var(--muted);
+    color: var(--soft);
   }
 
   .log.stack td:nth-child(2) {
@@ -832,44 +1043,75 @@ details .scroll {
 
   .log.stack td[data-label]::before {
     content: attr(data-label) ": ";
-    color: var(--muted);
+    color: var(--soft);
+  }
+
+  .log.stack td.empty {
+    grid-column: 1 / -1;
+    grid-row: auto;
   }
 }
 
-/* High contrast: the lamp colour is dropped, so say "on" and "here"
-   with the system's own highlight. */
+/* High contrast: the paints are dropped, so say "on", "here" and "how far"
+   with the system's own colours. */
 @media (forced-colors: active) {
+  .room {
+    border: 1px solid CanvasText;
+  }
+
   .tabs a[aria-current] {
     text-decoration: underline;
     text-decoration-thickness: 3px;
     text-underline-offset: 0.35em;
   }
 
-  .tile.alarm,
+  .unit:has(.alarm),
   .notice.alarm {
     border: 3px solid Mark;
   }
 
-  .tile.lit {
-    border: 3px solid Highlight;
+  .toggle::after {
+    forced-color-adjust: none;
+    background: ButtonText;
   }
 
-  .link::before {
+  .lit .toggle {
+    forced-color-adjust: none;
     background: Highlight;
+  }
+
+  .lit .toggle::after {
+    background: HighlightText;
+  }
+
+  .window .frame {
+    stroke: CanvasText;
+  }
+
+  .window .blind {
+    fill: CanvasText;
+  }
+
+  .slider input {
+    appearance: auto;
+    -webkit-appearance: auto;
   }
 
   .ranges button[aria-pressed="true"] {
     border: 3px solid Highlight;
   }
+
+  .plot .series {
+    stroke: CanvasText;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tile.pending .figure {
+  .pending .doing {
     animation: none;
-    opacity: 0.5;
   }
 
-  button.tile:active {
-    transform: none;
+  .toggle {
+    transition: none;
   }
 }

@@ -4,14 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#edf0f2" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#10171c" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#131414" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="casita">
   <title>casita</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="preload" href="/asap.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -20,9 +21,9 @@
   <header class="top">
     <a class="brand" href="#home">casita</a>
     <nav class="tabs" aria-label="Ansichten">
-      <a href="#home" data-view="home"><svg class="icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5M6 10v10h12V10M10 20v-5h4v5"/></svg><span>Zuhause</span></a>
-      <a href="#automations" data-view="automations"><svg class="icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M12 7.5V12l3 2"/></svg><span>Automatisierungen</span></a>
-      <a href="#settings" data-view="settings"><svg class="icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg><span>Einstellungen</span></a>
+      <a href="#home" data-view="home"><span>Zuhause</span></a>
+      <a href="#automations" data-view="automations"><span>Automatisierungen</span></a>
+      <a href="#settings" data-view="settings"><span>Einstellungen</span></a>
     </nav>
     <p class="link" id="link" role="status">Verbinde</p>
   </header>
@@ -32,7 +33,7 @@
       <h1 class="sr-only">Zuhause</h1>
       <p class="notice alarm" id="alarm" role="alert" hidden></p>
       <p class="notice" id="mode" hidden></p>
-      <div id="rooms"><p class="empty">Geräte werden geladen</p></div>
+      <div class="rooms" id="rooms"><p class="empty">Geräte werden geladen</p></div>
     </section>
 
     <section id="view-automations" class="view" aria-label="Automatisierungen" hidden>

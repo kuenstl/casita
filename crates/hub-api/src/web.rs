@@ -35,6 +35,7 @@ const ASSETS: &[Asset] = &[
     asset!("/", "index.html", "text/html; charset=utf-8"),
     asset!("/app.js", "app.js", "text/javascript; charset=utf-8"),
     asset!("/style.css", "style.css", "text/css; charset=utf-8"),
+    asset!("/asap.woff2", "asap.woff2", "font/woff2"),
     asset!("/sw.js", "sw.js", "text/javascript; charset=utf-8"),
     asset!(
         "/manifest.webmanifest",
