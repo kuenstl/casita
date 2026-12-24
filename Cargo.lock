@@ -917,6 +917,7 @@ dependencies = [
 name = "hub-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "serde",
  "serde_json",
  "thiserror",

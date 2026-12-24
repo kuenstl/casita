@@ -9,6 +9,7 @@ pub mod digest;
 mod events;
 mod live;
 mod md5;
+mod mp4;
 pub mod relay;
 pub mod still;
 

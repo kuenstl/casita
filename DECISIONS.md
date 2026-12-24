@@ -455,3 +455,16 @@ Short notes on design choices, newest last.
 125. **Video connects only while the event connection is logged in.** That
     one tries a wrong password every 10 minutes; `ffmpeg` for each lens on
     top of it could lock the account.
+126. **Live video goes to the browser as MP4 pieces over a WebSocket.** They
+    are the ones already in memory, the browser's own player shows them, and
+    no program or library is added. WebRTC would be half a second faster but
+    needs a stack of its own.
+127. **Browsers without H.265 get the camera's small H.264 stream** instead of
+    one the hub converts: the Pi could not convert two of 2880x1620. It
+    runs only while watched, and 10 seconds longer.
+128. **The token for live video comes in the first message.** Browsers cannot
+    set headers on a WebSocket, and addresses end up in logs. The hub does
+    not connect to the camera for anyone before that.
+129. **`hev1` is relabelled `hvc1`** in the MP4's head, because Safari plays
+    only that. `ffmpeg` could do it, but not without knowing beforehand
+    that the camera sends H.265.
