@@ -487,3 +487,22 @@ Short notes on design choices, newest last.
     License, next to it in `web/`). It is narrow enough for German words
     and looks the same on every device; still nothing is loaded from
     elsewhere. Letters outside the Latin subset use the system's font.
+135. **The dashboard is arranged by what people come for**, not by the hub's
+    parts: home, cameras, messages, more. Messages were at the bottom of
+    the settings, although a tapped push message leads to them. The
+    automations and the command log are looked at rarely and are, like the
+    settings, one step further under "Mehr". `#automations` and `#settings`
+    still work as addresses.
+136. **A bar of rooms jumps, it does not filter.** User's choice: the home
+    view stays one page with everything on it. The bar is left out on wide
+    screens, where the rooms stand side by side. Going back home returns to
+    where it was left; tapping the tab of the open view leads to its top.
+137. **An alarm is named in every view** (extends decision 89), in the bar at
+    the top that stays while scrolling. Its room is red in the bar of rooms.
+138. **The tabs have icons again**, four in `index.html`, always with their
+    word (an exception to decision 132). There they tell the tabs apart at a
+    glance and let all of them be equally wide.
+139. **"New" is counted per browser**, from the time of the newest message it
+    has shown, kept in its local storage. The hub knows devices, not
+    readers. The count is asked for every 15 seconds while the page is
+    visible.

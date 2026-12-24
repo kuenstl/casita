@@ -1,6 +1,6 @@
 // casita service worker: keeps the dashboard shell available when the hub
 // cannot be reached, and shows push notifications. It never caches data.
-const CACHE = "casita-shell-v14";
+const CACHE = "casita-shell-v15";
 const SHELL = ["/", "/app.js", "/style.css", "/commissioner.woff2", "/icon.svg", "/icon-192.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -60,8 +60,8 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
-      // The list of notifications, with their pictures, is in the settings.
-      const list = "/#settings";
+      // The list of notifications, with their pictures.
+      const list = "/#messages";
       const open = clients.find((client) => new URL(client.url).origin === location.origin);
       if (!open) return self.clients.openWindow(list);
       return open
