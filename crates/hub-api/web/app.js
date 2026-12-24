@@ -156,6 +156,9 @@ function reading(entity) {
   }
 }
 
+/** The hub sends no commands: controls show their state but cannot be used. */
+const readOnly = () => Boolean(state.health && state.health.read_only);
+
 const isOn = (entity) => Boolean(entity.state && entity.state.on);
 
 // Yes/no sensors whose "yes" means danger.
@@ -369,10 +372,11 @@ function tile(entity) {
         // Not `disabled`: the keyboard must still be able to land on it
         // to learn that it is unavailable.
         "aria-disabled": entity.available ? null : "true",
-        onclick: () =>
-          entity.available
-            ? command(entity, { action: isOn(entity) ? "turn_off" : "turn_on" })
-            : toast(`${nameOf(entity)} ist gerade nicht erreichbar.`),
+        "aria-readonly": readOnly() ? "true" : null,
+        onclick: () => {
+          if (!entity.available) toast(`${nameOf(entity)} ist gerade nicht erreichbar.`);
+          else if (!readOnly()) command(entity, { action: isOn(entity) ? "turn_off" : "turn_on" });
+        },
       },
       heading(entity, "span"),
       doing(),
@@ -387,7 +391,7 @@ function tile(entity) {
             type: "button",
             text: label,
             "aria-label": `${nameOf(entity)}: ${label}`,
-            disabled: !entity.available,
+            disabled: !entity.available || readOnly(),
             onclick: () => command(entity, { action }),
           })
         : null;
@@ -400,7 +404,7 @@ function tile(entity) {
         max: 100,
         step: 5,
         value: position == null ? 0 : position,
-        disabled: !entity.available,
+        disabled: !entity.available || readOnly(),
         "aria-valuetext": position == null ? "unbekannt" : `${position} % offen`,
         // Not redrawn while the slider is in use.
         onpointerdown: () => (state.dragging = entity.id),
@@ -704,14 +708,14 @@ function connect(attempt = 0) {
 }
 
 async function loadHealth() {
+  const before = readOnly();
   try {
     state.health = await api("/health");
   } catch {
     return;
   }
-  const mode = $("mode");
-  mode.hidden = !state.health.read_only;
-  mode.textContent = "Der Hub ist im Nur-Lese-Modus: Er zeigt alles an, sendet aber keine Befehle.";
+  // The rooms may have been drawn before the mode was known.
+  if (readOnly() !== before) renderRooms();
   renderSettings();
 }
 
