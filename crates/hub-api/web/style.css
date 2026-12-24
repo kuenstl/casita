@@ -375,8 +375,8 @@ button.device {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* An unreachable switch can still be landed on and read. */
-button.device[aria-disabled="true"] {
+/* An unreachable or read-only switch can still be landed on and read. */
+button.device:is([aria-disabled="true"], [aria-readonly="true"]) {
   cursor: default;
 }
 
@@ -447,7 +447,7 @@ button.device[aria-disabled="true"] {
   background: var(--wall);
 }
 
-button.device:hover:not([aria-disabled="true"]) .toggle {
+button.device:hover:not([aria-disabled="true"], [aria-readonly="true"]) .toggle {
   outline: 3px solid var(--line);
 }
 
