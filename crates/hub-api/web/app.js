@@ -4,6 +4,8 @@
 
 const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = "casita.token";
+// Time of the newest message this browser has shown.
+const SEEN_KEY = "casita.seen";
 const LOCALE = "de";
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -19,6 +21,10 @@ const state = {
   // "<adapter>.<device>" -> what can be controlled on it
   controls: new Map(),
   view: "home",
+  // how far down the home view was when it was left
+  homeScroll: 0,
+  // name of the room jumped to, until the reader scrolls on
+  jumped: null,
   cameras: [],
   // the last attempt to connect failed
   unreachable: false,
@@ -84,7 +90,7 @@ function toast(message, { stay = false } = {}) {
 const problem = (message) => toast(message, { stay: true });
 
 function explain(error) {
-  if (error.status === 401) return "Das API-Token fehlt oder ist falsch. Bitte in den Einstellungen prüfen.";
+  if (error.status === 401) return "Das API-Token fehlt oder ist falsch. Bitte unter „Mehr“ in den Einstellungen prüfen.";
   if (error.code === "read_only") return "Der Hub ist im Nur-Lese-Modus und sendet keine Befehle.";
   if (error.code === "unavailable") return "Das Gerät ist gerade nicht erreichbar.";
   if (error.code === "timeout") return "Das Gerät hat nicht rechtzeitig geantwortet.";
@@ -183,7 +189,7 @@ function setPending(id, on) {
 
 async function command(entity, body) {
   if (!token()) {
-    problem("Zum Steuern der Geräte das API-Token in den Einstellungen eintragen.");
+    problem("Zum Steuern der Geräte das API-Token unter „Mehr“ in den Einstellungen eintragen.");
     return;
   }
   setPending(entity.id, true);
@@ -498,16 +504,97 @@ function renderTile(id) {
   old.replaceWith(fresh);
   if (focused >= 0) controls(fresh)[focused]?.focus();
   showAlarms();
+  markRooms();
   return true;
 }
 
-/** Names every sensor in alarm at the top of the home view. */
+/** Names every sensor in alarm at the top of every view. */
 function showAlarms() {
   const names = [...state.entities.values()].filter(isAlarm).map(nameOf).sort().join(", ");
   const text = names && `Alarm: ${names}`;
   // Only touch it on a change, so a screen reader announces it once.
   if ($("alarm").textContent !== text) $("alarm").textContent = text;
   $("alarm").hidden = !names;
+}
+
+// ---------- the bar of rooms ----------
+
+const roomName = (room) => (room.name === "Other" ? "Sonstiges" : room.name);
+
+/** One button per room. Not links: jumping is no page to go back to. */
+function renderRoomBar() {
+  const bar = $("room-bar");
+  const names = state.rooms.map(roomName);
+  // Left alone while the rooms stay the same, to keep focus and position.
+  if (JSON.stringify(names) !== bar.dataset.names) {
+    bar.dataset.names = JSON.stringify(names);
+    bar.replaceChildren(
+      ...names.map((name, index) =>
+        h(
+          "button",
+          { type: "button", onclick: () => jumpTo(index) },
+          h("span", { class: "dot" }),
+          name,
+          h("span", { class: "sr-only" }),
+        ),
+      ),
+    );
+  }
+  showRoomBar();
+  markRooms();
+}
+
+function showRoomBar() {
+  $("room-bar").hidden = state.view !== "home" || state.rooms.length < 2;
+}
+
+/** Shows on the bar in which rooms something is on or in alarm. */
+function markRooms() {
+  const buttons = $("room-bar").children;
+  state.rooms.forEach((room, index) => {
+    const button = buttons[index];
+    if (!button) return;
+    const entities = room.entities.map((id) => state.entities.get(id)).filter(Boolean);
+    const alarm = entities.some(isAlarm);
+    const on = entities.some((entity) => isOn(entity) && entity.kind !== "binary_sensor");
+    button.classList.toggle("alarm", alarm);
+    button.classList.toggle("lit", on);
+    const words = alarm ? ", Alarm" : on ? ", etwas ist an" : "";
+    const spoken = button.querySelector(".sr-only");
+    if (spoken.textContent !== words) spoken.textContent = words;
+  });
+}
+
+const gently = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
+
+function jumpTo(index) {
+  const room = document.querySelectorAll(".room")[index];
+  if (!room) return;
+  // The last rooms may not reach the top; the one asked for is still "here".
+  state.jumped = roomName(state.rooms[index]);
+  markHere();
+  room.querySelector(".room-name").focus({ preventScroll: true });
+  room.scrollIntoView({ behavior: gently(), block: "start" });
+}
+
+/** Marks the room at the top of the screen, and keeps its button in sight. */
+function markHere() {
+  const bar = $("room-bar");
+  if (bar.hidden) return;
+  const rooms = [...document.querySelectorAll(".room")];
+  let here = state.rooms.findIndex((room) => roomName(room) === state.jumped);
+  if (here < 0) {
+    const root = document.documentElement;
+    const atEnd = scrollY > 0 && scrollY + root.clientHeight >= root.scrollHeight - 2;
+    const line = bar.getBoundingClientRect().bottom + 8;
+    here = atEnd ? rooms.length - 1 : rooms.findIndex((room) => room.getBoundingClientRect().bottom > line);
+  }
+  [...bar.children].forEach((button, index) => {
+    if (index !== here) return button.removeAttribute("aria-current");
+    if (button.hasAttribute("aria-current")) return;
+    button.setAttribute("aria-current", "location");
+    bar.scrollTo({ left: button.offsetLeft - (bar.clientWidth - button.offsetWidth) / 2, behavior: gently() });
+  });
 }
 
 const ORDER = { switch: 0, light: 0, cover: 1, binary_sensor: 2, sensor: 3 };
@@ -524,6 +611,7 @@ function byDevice(a, b) {
 function renderRooms() {
   showAlarms();
   const container = $("rooms");
+  renderRoomBar();
   if (!state.rooms.length) {
     container.replaceChildren(
       h("p", {
@@ -548,13 +636,14 @@ function renderRooms() {
       return h(
         "section",
         { class: "room" },
-        h("h2", { class: "room-name", text: room.name === "Other" ? "Sonstiges" : room.name }),
+        h("h2", { class: "room-name", tabindex: -1, text: roomName(room) }),
         entities.length
           ? h("div", {}, ...units(entities))
           : h("p", { class: "empty", text: "Hier ist noch nichts. Die Zuordnung des Raums in casita.toml prüfen." }),
       );
     }),
   );
+  markHere();
 }
 
 let roomsTimer;
@@ -608,6 +697,7 @@ function connect(attempt = 0) {
     loadHealth();
     // The hub may have been set up differently since, or be a new version.
     loadCameras();
+    loadNotifications();
     if (!push.hub) refreshPush();
     if (push.registration) push.registration.update().catch(() => {});
   };
@@ -837,8 +927,8 @@ class LivePicture {
   }
 }
 
-const TOKEN_MISSING = "Livebilder gibt es nur mit API-Token. Bitte in den Einstellungen eintragen.";
-const TOKEN_WRONG = "Das API-Token fehlt oder ist falsch. Bitte in den Einstellungen prüfen.";
+const TOKEN_MISSING = "Livebilder gibt es nur mit API-Token. Bitte unter „Mehr“ in den Einstellungen eintragen.";
+const TOKEN_WRONG = "Das API-Token fehlt oder ist falsch. Bitte unter „Mehr“ in den Einstellungen prüfen.";
 const livePictures = [];
 
 function cameraNotice(text) {
@@ -1098,7 +1188,7 @@ function fillTable(values, unit) {
   );
 }
 
-// ---------- automations view ----------
+// ---------- automations and command log ----------
 
 function entityName(id) {
   const entity = state.entities.get(id);
@@ -1119,9 +1209,9 @@ const RESULT_WORDS = {
 };
 
 async function loadAutomations() {
-  let automations, commands;
+  let automations;
   try {
-    [automations, commands] = await Promise.all([api("/automations"), api("/commands?limit=50")]);
+    automations = await api("/automations");
   } catch (error) {
     $("rules").replaceChildren(h("li", { class: "empty", text: explain(error) }));
     return;
@@ -1146,7 +1236,16 @@ async function loadAutomations() {
       ? rules
       : [h("li", { class: "empty", text: "Noch keine Automatisierungen. [[automation]]-Blöcke in casita.toml anlegen." })]),
   );
+}
 
+async function loadLog() {
+  let commands;
+  try {
+    commands = await api("/commands?limit=50");
+  } catch (error) {
+    $("commands").replaceChildren(h("tbody", {}, h("tr", {}, h("td", { class: "empty", text: explain(error) }))));
+    return;
+  }
   const rows = commands.commands.map((record) => {
     let action = ACTION_WORDS[record.action] || record.action;
     if (record.action === "set_position") action = `Position ${record.position} %`;
@@ -1227,7 +1326,7 @@ function watchForUpdates(registration) {
   renewWhenIdle();
 }
 
-// ---------- settings view ----------
+// ---------- messages, more and settings ----------
 
 const push = { supported: false, hub: null, subscription: null, registration: null };
 
@@ -1303,7 +1402,7 @@ function pushStatus() {
   toggle.hidden = true;
   if (!push.hub) return "Wird geprüft";
   if (!push.hub.enabled) {
-    return "Push ist auf dem Hub nicht eingerichtet (CASITA_VAPID_PRIVATE_KEY). Benachrichtigungen werden hier aufgelistet, aber nicht an deine Geräte gesendet.";
+    return "Push ist auf dem Hub nicht eingerichtet (CASITA_VAPID_PRIVATE_KEY). Benachrichtigungen erscheinen unter „Meldungen“, werden aber nicht an deine Geräte gesendet.";
   }
   if (!window.isSecureContext) {
     return "Browser erlauben Push nur über HTTPS. Das Dashboard über seine https-Adresse öffnen (zum Beispiel mit tailscale serve).";
@@ -1322,6 +1421,19 @@ function pushStatus() {
     : "Dieses Gerät erhält noch keine Benachrichtigungen.";
 }
 
+/** Counts what came since this browser last showed the messages. */
+function countUnread(notifications) {
+  const newest = Math.max(0, ...notifications.map((note) => note.at));
+  const looking = state.view === "messages" && document.visibilityState === "visible";
+  // On the first visit the old ones are not news.
+  if (looking || localStorage.getItem(SEEN_KEY) == null) localStorage.setItem(SEEN_KEY, String(newest));
+  const seen = Number(localStorage.getItem(SEEN_KEY));
+  const unread = notifications.filter((note) => note.at > seen).length;
+  $("unread").hidden = !unread;
+  $("unread").textContent = unread > 9 ? "9+" : String(unread);
+  $("unread-words").textContent = unread ? `, ${unread > 9 ? "mehr als 9" : unread} neu` : "";
+}
+
 async function loadNotifications() {
   let data;
   try {
@@ -1330,6 +1442,7 @@ async function loadNotifications() {
   } catch {
     return;
   }
+  countUnread(data.notifications);
   const items = data.notifications.map((note) =>
     h(
       "li",
@@ -1348,7 +1461,7 @@ async function loadNotifications() {
     ),
   );
   $("notifications").replaceChildren(
-    ...(items.length ? items : [h("li", { class: "empty", text: "Noch keine Benachrichtigungen." })]),
+    ...(items.length ? items : [h("li", { class: "empty", text: "Noch keine Meldungen. Hier steht, was der Hub gemeldet hat." })]),
   );
 }
 
@@ -1375,21 +1488,55 @@ function renderSettings() {
 
 // ---------- wiring ----------
 
+// Each view with its title, and the tab it belongs to if it has none itself.
+const VIEWS = {
+  home: { title: "Zuhause" },
+  cameras: { title: "Kameras" },
+  messages: { title: "Meldungen" },
+  more: { title: "Mehr" },
+  automations: { title: "Automatisierungen", tab: "more" },
+  log: { title: "Befehlsprotokoll", tab: "more" },
+  settings: { title: "Einstellungen", tab: "more" },
+};
+
 function showView() {
   const wanted = location.hash.slice(1);
-  state.view = ["home", "cameras", "automations", "settings"].includes(wanted) ? wanted : "home";
+  const before = state.view;
+  state.view = Object.hasOwn(VIEWS, wanted) ? wanted : "home";
+  const changed = state.view !== before;
+  if (changed && before === "home") state.homeScroll = scrollY;
+  const { title, tab: parent } = VIEWS[state.view];
+  document.title = state.view === "home" ? "casita" : `${title} – casita`;
   for (const view of document.querySelectorAll(".view")) view.hidden = view.id !== `view-${state.view}`;
   for (const tab of document.querySelectorAll(".tabs a")) {
     if (tab.dataset.view === state.view) tab.setAttribute("aria-current", "page");
+    else if (tab.dataset.view === parent) tab.setAttribute("aria-current", "true");
     else tab.removeAttribute("aria-current");
   }
+  showRoomBar();
+  if (changed) {
+    // The link just followed is gone with its view: go on in the new one.
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement.closest("[hidden]")) {
+      $("content").focus({ preventScroll: true });
+    }
+    // Back home is back to where it was left; everything else starts at the top.
+    scrollTo(0, state.view === "home" ? state.homeScroll : 0);
+    markHere();
+  }
   playCameras();
-  if (state.view === "automations") loadAutomations();
-  if (state.view === "settings") {
+  refreshView();
+  if (state.view === "more" || state.view === "settings") {
     loadHealth();
-    loadNotifications();
     renderSettings();
   }
+}
+
+/** What changes on the hub without being announced. */
+function refreshView() {
+  if (state.view === "automations") loadAutomations();
+  if (state.view === "log") loadLog();
+  // In every view: the tab says how many are new.
+  loadNotifications();
 }
 
 $("token-form").addEventListener("submit", (event) => {
@@ -1467,6 +1614,35 @@ for (const button of document.querySelectorAll(".ranges button")) {
   });
 }
 
+// The view already open: its tab leads to the top.
+for (const tab of document.querySelectorAll(".tabs a, .brand")) {
+  tab.addEventListener("click", () => {
+    if ((tab.dataset.view || "home") !== state.view) return;
+    state.jumped = null;
+    scrollTo({ top: 0, behavior: gently() });
+  });
+}
+
+// Once the reader scrolls, where they are counts, not where they jumped.
+for (const event of ["wheel", "touchmove", "pointerdown", "keydown"]) {
+  window.addEventListener(event, () => (state.jumped = null), { passive: true });
+}
+let hereFrame;
+window.addEventListener(
+  "scroll",
+  () => {
+    cancelAnimationFrame(hereFrame);
+    hereFrame = requestAnimationFrame(markHere);
+  },
+  { passive: true },
+);
+// What is scrolled to must not end up under the bar at the top.
+new ResizeObserver(() => {
+  const top = $("top");
+  const covers = getComputedStyle(top).position === "sticky" ? top.offsetHeight : 0;
+  document.documentElement.style.setProperty("--top", `${covers}px`);
+}).observe($("top"));
+
 for (const event of ["pointerdown", "keydown"]) {
   window.addEventListener(event, () => (app.touched = performance.now()), { passive: true, capture: true });
 }
@@ -1477,6 +1653,8 @@ document.addEventListener("visibilitychange", () => {
 });
 setInterval(renewWhenIdle, 15000);
 
+// Each view has its own idea of where it should open.
+history.scrollRestoration = "manual";
 window.addEventListener("hashchange", showView);
 window.addEventListener("resize", () => $("chart").open && drawChart());
 document.addEventListener("visibilitychange", () => {
@@ -1484,9 +1662,7 @@ document.addEventListener("visibilitychange", () => {
   else playCameras();
 });
 setInterval(() => {
-  if (document.visibilityState !== "visible") return;
-  if (state.view === "automations") loadAutomations();
-  if (state.view === "settings") loadNotifications();
+  if (document.visibilityState === "visible") refreshView();
 }, 15000);
 
 showView();

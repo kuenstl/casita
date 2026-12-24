@@ -168,8 +168,8 @@ and Home Assistant automations that use the two sensors stop until step 6.
    `.env`. Point dashboards and automations at the new entity ids.
 
 7. **Look at the hub.** Open `http://<pi>:8080`.
-   **The sensors and every Shelly appear with live values, and Settings
-   ("Einstellungen") says "Modus: Nur lesen".** Switch a Shelly at the wall: its tile
+   **The sensors and every Shelly appear with live values, and "Mehr"
+   says "Modus: Nur lesen".** Switch a Shelly at the wall: its tile
    changes within a second. A Shelly that is missing: check
    `docker compose logs casita` for its name; if mDNS does not find it, add
    it under `[[shelly.device]]` in `deploy/casita.toml` and restart casita.
@@ -473,7 +473,7 @@ Each camera becomes two sensors, here `camera.door.person` and
 `camera.door.motion`, which automations can use like any other ("light on
 while a person is at the door"). When a person appears, a notification
 "Person erkannt" with the camera's name and a picture is raised: it is
-listed under Settings in the dashboard, and sent by Web Push if that is
+listed under Messages in the dashboard, and sent by Web Push if that is
 set up (see [Notifications](#notifications)).
 
 - **At most one notification a minute per camera.** Someone walking in and
@@ -745,17 +745,24 @@ internet is down.
   they are. Tap an underlined number to see its history (24 hours or 7
   days). The dashboard always shows what the device reported, never what
   was merely requested: after a tap it says "Warte auf das Gerät" until the
-  report arrives.
+  report arrives. On phones and tablets a bar at the top jumps to a room; a
+  green dot marks the rooms where something is on.
 - **Cameras** ("Kameras") shows live pictures; the tab is only there if a
   camera has them. See the section on cameras above.
-- **Automations** lists the rules with their last run, and the command log.
-- **Settings** holds the API token, notifications and the hub's state.
+- **Messages** ("Meldungen") lists what the hub has notified about, with
+  pictures. The tab counts what is new since this browser last showed them.
+- **More** ("Mehr") leads to the automations with their last run, the command
+  log and the settings (API token, app, notifications on this device), and shows
+  the hub's state.
+
+A smoke, gas or water alarm is named at the top of every view.
 
 While `read_only = true` the switches, buttons and sliders show their state
-but cannot be used; Settings names the mode.
+but cannot be used; "Mehr" names the mode.
 
 Without a token the dashboard only shows, and leaves out camera pictures. To
-control devices, enter the value of `CASITA_API_TOKEN` once under Settings;
+control devices, enter the value of `CASITA_API_TOKEN` once under Settings
+("Mehr", then "Einstellungen");
 it is kept in that browser's local storage.
 
 Rooms come from the config file:
@@ -782,7 +789,7 @@ and window. Browsers allow that only over HTTPS: with Tailscale on the Pi,
 `sudo tailscale serve --bg 8080` gives it an address that works (see step 4
 under [Notifications](#notifications)). Open that address, then:
 
-- **Android, Chrome or Edge:** Settings, "App installieren".
+- **Android, Chrome or Edge:** More, Settings, "App installieren".
 - **iPhone or iPad:** in Safari "Teilen", then "Zum Home-Bildschirm".
 
 The app opens from the device, also when the hub cannot be reached; it then
@@ -807,7 +814,7 @@ works as for other actions, and both kinds can be mixed in one rule.
 Notifications are sent while `read_only = true` too: they touch no device,
 which makes them a good first test of a rule.
 
-Every notification is stored and listed under Settings in the dashboard.
+Every notification is stored and listed under Messages in the dashboard.
 To also get it on your phone, Web Push must be set up. This is the one part
 of casita that is not local: messages travel through the push service of
 the browser's vendor (Google, Apple, Mozilla, Microsoft). They are
@@ -837,7 +844,7 @@ Without internet they do not arrive.
 
    gives it an address like `https://pi.your-tailnet.ts.net` with a real
    certificate (HTTPS certificates must be enabled for the tailnet).
-5. **On each device** open that address, go to Settings and choose "Turn on
+5. **On each device** open that address, go to More, Settings and choose "Turn on
    notifications", then "Send test notification". On an iPhone or iPad
    (iOS 16.4 or later) first add the dashboard to the Home Screen and open
    it from there; Safari offers no push in a normal tab.
