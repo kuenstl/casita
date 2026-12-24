@@ -4,12 +4,14 @@
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use hub_core::command::{Command, CommandRecord};
 use hub_core::entity::{Entity, EntityId, EntityInfo, EntityState, Timestamp};
 use hub_core::notify::{Notification, PushSubscription};
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
 use hub_core::store::{Change, Event, StateStore};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -23,6 +25,10 @@ use tracing::{debug, error, info, warn};
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 500;
 const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+/// How often the hub notes that it is running: how exactly the time of a
+/// crash or power cut is known afterwards. Also finds out about a database
+/// that cannot be written while no device reports anything.
+const ALIVE_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_LIMIT: u32 = 1000;
 pub const MAX_LIMIT: u32 = 10_000;
 
@@ -75,6 +81,16 @@ const SCHEMA: &[&str] = &[
         auth     TEXT    NOT NULL,
         created  INTEGER NOT NULL
     ) WITHOUT ROWID",
+    // One row per start of the hub. Without `ended` it did not get to say
+    // goodbye.
+    "CREATE TABLE IF NOT EXISTS runs (
+        seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+        version    TEXT    NOT NULL,
+        started    INTEGER NOT NULL,
+        last_alive INTEGER NOT NULL,
+        ended      INTEGER,
+        failure    TEXT
+    )",
 ];
 
 /// How many pictures are kept; the oldest go first.
@@ -108,9 +124,38 @@ pub struct HistoryQuery {
     pub limit: Option<u32>,
 }
 
+/// How one run of the hub ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The run that is asking.
+    Running,
+    /// Stopped on request.
+    Stopped,
+    /// Gave up because of an error it could still record.
+    Failed,
+    /// Just gone: killed, crashed, or the power went.
+    Lost,
+}
+
+/// From one start of the hub to its end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Run {
+    pub version: String,
+    pub started: Timestamp,
+    /// The end, or for a lost run the last sign of life.
+    pub last_alive: Timestamp,
+    pub outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct History {
     pool: SqlitePool,
+    /// The row of this run in `runs`.
+    run: Arc<OnceLock<i64>>,
+    status: Reporter,
 }
 
 fn to_json<T: Serialize>(value: &T) -> String {
@@ -148,7 +193,93 @@ impl History {
                 .execute(&pool)
                 .await?;
         }
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            run: Arc::default(),
+            status: Reporter::default(),
+        })
+    }
+
+    /// Reports whether the database can be written, and what was lost when
+    /// it could not.
+    pub fn with_status(mut self, status: Reporter) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Notes that the hub has started. From here on [`Self::runs`] knows
+    /// which run is the current one.
+    pub async fn begin_run(&self, version: &str) -> Result<(), HistoryError> {
+        let now = Timestamp::now().millis();
+        let done = sqlx::query("INSERT INTO runs (version, started, last_alive) VALUES (?, ?, ?)")
+            .bind(version)
+            .bind(now)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        let _ = self.run.set(done.last_insert_rowid());
+        Ok(())
+    }
+
+    async fn note_alive(&self) {
+        let Some(run) = self.run.get() else {
+            return;
+        };
+        let done = sqlx::query("UPDATE runs SET last_alive = ? WHERE seq = ?")
+            .bind(Timestamp::now().millis())
+            .bind(run)
+            .execute(&self.pool)
+            .await;
+        match done {
+            Ok(_) => self.status.up(),
+            Err(err) => {
+                error!("history: cannot be written: {err}");
+                self.status.down(err.to_string());
+            }
+        }
+    }
+
+    /// Notes that the hub is about to stop, and why if not on request.
+    pub async fn end_run(&self, failure: Option<&str>) -> Result<(), HistoryError> {
+        let now = Timestamp::now().millis();
+        sqlx::query("UPDATE runs SET last_alive = ?, ended = ?, failure = ? WHERE seq = ?")
+            .bind(now)
+            .bind(now)
+            .bind(failure)
+            .bind(self.run.get())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The latest runs, newest first.
+    pub async fn runs(&self, limit: u32) -> Result<Vec<Run>, HistoryError> {
+        let rows = sqlx::query(
+            "SELECT seq, version, started, last_alive, ended, failure FROM runs
+             ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let seq: i64 = row.try_get("seq")?;
+                let ended: Option<i64> = row.try_get("ended")?;
+                let failure: Option<String> = row.try_get("failure")?;
+                Ok(Run {
+                    version: row.try_get("version")?,
+                    started: Timestamp(row.try_get("started")?),
+                    last_alive: Timestamp(row.try_get("last_alive")?),
+                    outcome: match (ended, &failure) {
+                        (Some(_), Some(_)) => Outcome::Failed,
+                        (Some(_), None) => Outcome::Stopped,
+                        (None, _) if self.run.get() == Some(&seq) => Outcome::Running,
+                        (None, _) => Outcome::Lost,
+                    },
+                    failure,
+                })
+            })
+            .collect()
     }
 
     pub async fn close(&self) {
@@ -223,6 +354,7 @@ impl History {
             "DELETE FROM commands WHERE ts < ?",
             "DELETE FROM pictures WHERE ts < ?",
             "DELETE FROM notifications WHERE ts < ?",
+            "DELETE FROM runs WHERE last_alive < ?",
         ] {
             let done = sqlx::query(statement)
                 .bind(cutoff.millis())
@@ -413,6 +545,8 @@ impl History {
     async fn audit(&self, record: &CommandRecord) {
         if let Err(err) = self.write_command(record).await {
             error!("audit log: write failed: {err}");
+            self.status.down(err.to_string());
+            self.status.lost(1);
         }
     }
 
@@ -472,7 +606,8 @@ impl History {
     }
 
     /// Starts the task that records every change on the store's bus and
-    /// every command attempt on `audit`, and enforces retention. The subscription is taken before this returns,
+    /// every command attempt on `audit`, notes that the hub is alive, and
+    /// enforces retention. The subscription is taken before this returns,
     /// so nothing that happens afterwards is missed. On shutdown it writes
     /// what is still queued, then stops.
     pub fn spawn_writer(
@@ -490,6 +625,7 @@ impl History {
             let mut batch: Vec<Event> = Vec::new();
             let mut flush = tokio::time::interval(FLUSH_INTERVAL);
             let mut purge = tokio::time::interval(PURGE_INTERVAL);
+            let mut alive = tokio::time::interval(ALIVE_INTERVAL);
             loop {
                 let mut stop = false;
                 tokio::select! {
@@ -513,6 +649,7 @@ impl History {
                             Ok(record) => history.audit(&record).await,
                             Err(RecvError::Lagged(missed)) => {
                                 warn!(missed, "audit log fell behind");
+                                history.status.lost(missed);
                             }
                             Err(RecvError::Closed) => audit = None,
                         }
@@ -529,6 +666,7 @@ impl History {
                             // Fall back to what the store holds now; the
                             // intermediate changes are lost.
                             warn!(missed, "history writer fell behind");
+                            history.status.lost(missed);
                             batch.extend(store.list().into_iter().map(|entity| Event::Changed {
                                 change: Change::State,
                                 entity,
@@ -537,6 +675,7 @@ impl History {
                         Err(RecvError::Closed) => stop = true,
                     },
                     _ = flush.tick() => {}
+                    _ = alive.tick() => history.note_alive().await,
                     _ = purge.tick() => {
                         let cutoff = Timestamp(
                             Timestamp::now().millis() - retention.as_millis() as i64,
@@ -550,10 +689,17 @@ impl History {
                 }
                 if !batch.is_empty() {
                     match history.write(&batch).await {
-                        Ok(()) => debug!(events = batch.len(), "history: written"),
+                        Ok(()) => {
+                            debug!(events = batch.len(), "history: written");
+                            history.status.up();
+                        }
                         // Dropping the batch beats growing without bound
                         // while the disk is full or the file is locked.
-                        Err(err) => error!(lost = batch.len(), "history: write failed: {err}"),
+                        Err(err) => {
+                            error!(lost = batch.len(), "history: write failed: {err}");
+                            history.status.down(err.to_string());
+                            history.status.lost(batch.len() as u64);
+                        }
                     }
                     batch.clear();
                 }
@@ -863,6 +1009,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(points[0].state, Some(number(2.0)));
+        trigger.trigger();
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runs_remember_how_they_ended() {
+        let db = TempDb::new();
+        for failure in [None, Some(None), Some(Some("port in use"))] {
+            let history = History::open(&db.0).await.unwrap();
+            history.begin_run("0.1.0").await.unwrap();
+            assert_eq!(history.runs(1).await.unwrap()[0].outcome, Outcome::Running);
+            // `None`: the power goes before the hub can say anything.
+            if let Some(failure) = failure {
+                history.end_run(failure).await.unwrap();
+            }
+            history.close().await;
+        }
+
+        let history = History::open(&db.0).await.unwrap();
+        history.begin_run("0.2.0").await.unwrap();
+        let runs = history.runs(10).await.unwrap();
+        let outcomes: Vec<_> = runs.iter().map(|run| run.outcome).collect();
+        assert_eq!(
+            outcomes,
+            [
+                Outcome::Running,
+                Outcome::Failed,
+                Outcome::Stopped,
+                Outcome::Lost
+            ]
+        );
+        assert_eq!(runs[1].failure.as_deref(), Some("port in use"));
+        assert_eq!(runs[0].version, "0.2.0");
+
+        // Old runs go with the retention, the current one stays.
+        let cutoff = runs[0].started;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        history.note_alive().await;
+        history
+            .purge_before(Timestamp(cutoff.millis() + 1))
+            .await
+            .unwrap();
+        assert_eq!(history.runs(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_cannot_be_written_is_reported_with_what_was_lost() {
+        use hub_core::status::{PartState, StatusBoard};
+        let db = TempDb::new();
+        let board = StatusBoard::default();
+        let history = History::open(&db.0)
+            .await
+            .unwrap()
+            .with_status(board.part("history"));
+        let store = StateStore::default();
+        let (trigger, shutdown) = shutdown::channel();
+        let writer = history.spawn_writer(&store, None, Duration::from_secs(86_400), shutdown);
+        // Stands in for a full disk: the table takes no more rows.
+        let refuse = "CREATE TRIGGER full BEFORE INSERT ON entities
+                      BEGIN SELECT RAISE(FAIL, 'disk is full'); END";
+        sqlx::query(refuse).execute(&history.pool).await.unwrap();
+        store.upsert(info("humidity"));
+
+        let part = |want: PartState| {
+            let board = board.clone();
+            async move {
+                let wait = async {
+                    while board.list()[0].state != want {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), wait)
+                    .await
+                    .unwrap();
+                board.list().remove(0)
+            }
+        };
+        let down = part(PartState::Down).await;
+        assert_eq!(down.lost, 1);
+        assert!(down.last_problem.unwrap().message.contains("disk is full"));
+
+        sqlx::query("DROP TRIGGER full")
+            .execute(&history.pool)
+            .await
+            .unwrap();
+        store.upsert(info("temperature"));
+        assert_eq!(part(PartState::Up).await.lost, 1);
         trigger.trigger();
         writer.await.unwrap();
     }

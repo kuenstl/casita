@@ -533,3 +533,23 @@ Short notes on design choices, newest last.
     (read in its source, v1.106.8). Funnel and most other proxies are told
     apart by the same header. Requests straight to the Pi's 100.x address do
     not count: the sender's address alone does not prove which way it came.
+146. **`/health` stays a 200 while something is `degraded`.** Docker and the
+    dashboard ask it whether the hub answers, and a restart brings no
+    broker back. What is wrong is in the body.
+147. **A single device never makes the hub `degraded`.** Otherwise a plug
+    put away for the winter would hide every real problem behind it.
+148. **Every start is a row in the database, with a sign of life each
+    minute.** A process that is killed, or a Pi without power, cannot
+    report its own end; the next start can tell from the missing
+    goodbye. Without this, restarts by Docker went unnoticed.
+149. **A panic in a device's own task ends the hub.** Until now that device
+    kept its last state on the dashboard and never came back. The same goes
+    for the task that writes the history. A restart takes a second. The
+    price: a device whose messages always cause the panic would restart the
+    hub again and again, visibly, until it is taken out of the config.
+150. **No metrics format and no metrics crate.** `/status` is JSON like the
+    rest. Nothing in the house collects Prometheus metrics; the numbers are
+    in one place should that change.
+151. **Error texts in `/status` name no secrets**, because reading needs no
+    token. The weather service's address carries the home's coordinates and
+    is cut out, from the log too.

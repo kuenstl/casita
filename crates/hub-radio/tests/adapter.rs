@@ -6,6 +6,7 @@ use std::time::Duration;
 use hub_core::command::{Action, Command, CommandError, CommandGate, CommandRouter};
 use hub_core::entity::{EntityId, EntityState};
 use hub_core::shutdown::{self, ShutdownTrigger};
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
 use hub_radio::{RadioAdapter, RadioOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -129,6 +130,7 @@ async fn radio(fake: Fake) -> (String, Arc<Mutex<Fake>>) {
 
 struct Hub {
     store: StateStore,
+    board: StatusBoard,
     router: CommandRouter,
     stop: ShutdownTrigger,
     task: JoinHandle<()>,
@@ -140,13 +142,16 @@ fn id() -> EntityId {
 
 fn start(host: &str, pin: &str, read_only: bool) -> Hub {
     let store = StateStore::new(64);
+    let board = StatusBoard::default();
     let router = CommandRouter::new(store.clone(), CommandGate::new(read_only));
     let options = RadioOptions {
         radios: vec![("kitchen".into(), "Kitchen radio".into(), host.to_owned())],
         pin: pin.to_owned(),
         fast: true,
     };
-    let mut adapter = RadioAdapter::new(store.clone(), options).unwrap();
+    let mut adapter = RadioAdapter::new(store.clone(), options)
+        .unwrap()
+        .with_status(&board);
     if !read_only {
         adapter = adapter.with_commands(&router);
     }
@@ -154,6 +159,7 @@ fn start(host: &str, pin: &str, read_only: bool) -> Hub {
     let task = tokio::spawn(adapter.run(shutdown));
     Hub {
         store,
+        board,
         router,
         stop,
         task,
@@ -224,6 +230,11 @@ async fn mirrors_power_and_notices_a_radio_that_is_gone() {
     until("unavailable", || hub.power() == Some((true, false))).await;
     fake.lock().unwrap().silent = false;
     until("back", || hub.power() == Some((true, true))).await;
+    let part = hub.board.list().remove(0);
+    assert_eq!(
+        (part.name.as_str(), part.interruptions),
+        ("radio.kitchen", 1)
+    );
     hub.stop().await;
 }
 

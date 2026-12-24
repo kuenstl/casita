@@ -10,5 +10,7 @@ pub mod notify;
 pub mod record;
 pub mod rooms;
 pub mod shutdown;
+pub mod status;
 pub mod store;
+pub mod tasks;
 pub mod video;

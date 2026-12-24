@@ -12,6 +12,7 @@ use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::entity::{EntityId, EntityState};
 use hub_core::notify::{Notification, Notifier};
 use hub_core::shutdown::{self, ShutdownTrigger};
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
 use hub_core::video::{CameraFeeds, Watched};
 use serde_json::{Value, json};
@@ -271,6 +272,7 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
 struct Rig {
     host: String,
     store: StateStore,
+    board: StatusBoard,
     fake: Arc<Mutex<Fake>>,
     say: broadcast::Sender<Say>,
     notes: broadcast::Receiver<Notification>,
@@ -300,6 +302,7 @@ impl Rig {
             })
         };
         let store = StateStore::new(64);
+        let board = StatusBoard::default();
         let notifier = Notifier::default();
         let notes = notifier.subscribe();
         let options = CameraOptions {
@@ -316,13 +319,16 @@ impl Rig {
             ffmpeg,
             fast: true,
         };
-        let adapter = CameraAdapter::new(store.clone(), notifier, options, None).unwrap();
+        let adapter = CameraAdapter::new(store.clone(), notifier, options, None)
+            .unwrap()
+            .with_status(&board);
         let feeds = adapter.feeds();
         let (trigger, shutdown) = shutdown::channel();
         let adapter = tokio::spawn(adapter.run(shutdown));
         Self {
             host,
             store,
+            board,
             fake,
             say,
             notes,
@@ -537,6 +543,11 @@ async fn the_picture_is_cut_from_the_video_already_running() {
     assert!(calls.contains("select='gte(n,6)'"), "{calls}");
     assert!(!calls.contains("still"), "{calls}");
     assert_eq!(std::fs::read(dir.join("given.mp4")).unwrap(), mp4());
+    let parts: Vec<_> = rig.board.list().into_iter().map(|p| p.name).collect();
+    assert_eq!(
+        parts,
+        ["camera.door", "camera.door.video_1", "camera.door.video_2"]
+    );
     rig.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -690,6 +701,9 @@ async fn a_camera_that_goes_quiet_is_unavailable_until_it_answers_again() {
     rig.fake.lock().unwrap().mute = false;
     rig.until("available again", |rig| rig.on("person") == Some(false))
         .await;
+    let part = rig.board.list().remove(0);
+    assert_eq!(part.name, "camera.door");
+    assert!(part.interruptions >= 1 && part.minor);
     assert!(rig.fake.lock().unwrap().attached >= 2);
     rig.stop().await;
 }
@@ -708,6 +722,9 @@ async fn a_wrong_password_is_not_tried_over_and_over() {
         assert_eq!((fake.logins, fake.attached), (0, 0));
     }
     assert_eq!(rig.on("person"), None);
+    let problem = rig.board.list().remove(0).last_problem.unwrap();
+    assert!(problem.message.contains("password"), "{}", problem.message);
+    assert!(!problem.message.contains("wrong"), "{}", problem.message);
     rig.stop().await;
 }
 

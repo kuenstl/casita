@@ -9,6 +9,7 @@ use hub_core::command::{CommandRequest, WriteToken};
 use hub_core::entity::Timestamp;
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
 use serde_json::{Map, Value};
 use tokio::net::TcpStream;
@@ -20,6 +21,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use tracing::{debug, info, warn};
 
 use crate::ADAPTER;
+use crate::adapter::part_name;
 use crate::auth::{self, Challenge};
 use crate::rpc::{Call, Frame, Method, RpcError, parse_frame, request};
 use crate::status::{DeviceMeta, EntitySpec, build_entities, merge};
@@ -108,6 +110,7 @@ pub struct SessionContext {
     pub recorder: Option<Arc<Recorder>>,
     pub timing: Timing,
     pub shutdown: Shutdown,
+    pub status: StatusBoard,
     /// Our name on the wire; devices address notifications to it.
     pub src: String,
 }
@@ -381,6 +384,7 @@ pub async fn run_session(
         entities = mirror.entities.len(),
         "shelly connected"
     );
+    ctx.status.minor(&part_name(&mirror.meta.id)).up();
 
     let mut ping = tokio::time::interval(ctx.timing.ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

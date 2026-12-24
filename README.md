@@ -554,7 +554,8 @@ Default address `0.0.0.0:8080`.
 
 | Route | Returns |
 | --- | --- |
-| `GET /health` | status, version, `read_only`, entity and automation counts |
+| `GET /health` | `ok` or `degraded` and why, uptime, version, `read_only`, entity and automation counts |
+| `GET /status` | every connection and the database in detail, memory, the latest starts; see [Is it running well?](#is-it-running-well) |
 | `GET /entities` | all entities, sorted by id |
 | `GET /entities/{id}` | one entity |
 | `GET /entities/{id}/history?from=&to=&limit=` | state changes, oldest first |
@@ -922,6 +923,39 @@ State and availability changes go to a SQLite file (`history.path`) in WAL
 mode. Rows older than `history.retention_days` are deleted hourly. After a
 restart, entities come back with their last known value, marked unavailable
 until their device is heard from again.
+
+## Is it running well?
+
+The dashboard's settings show since when the hub runs, what is not working
+right now, and how often it ended without being asked to. More detail:
+
+```sh
+curl localhost:8080/health   # one answer: ok or degraded
+curl localhost:8080/status   # everything
+```
+
+`/health` says `degraded`, with the reason under `problems`, while the
+database cannot be written or the MQTT broker, Zigbee2MQTT, the Somfy bridge
+or the weather service is away. It still answers `200`, so Docker calls the
+container healthy: a restart would not help. A single device that is away
+does not count; [device-offline alerts](#device-offline-alerts) are for that.
+
+`/status` lists under `parts` what the hub is connected to, including each
+Shelly, radio and camera:
+
+| Field | Meaning |
+| --- | --- |
+| `state`, `since` | `up`, `down` or `starting` (nothing heard yet), and since when |
+| `interruptions` | how often it went from up to down since the hub started |
+| `last_problem` | the last error and its time, also after it has recovered |
+| `lost` | changes, log entries or notifications that could not be stored |
+| `minor` | true if it does not make the hub `degraded` |
+
+`runs` lists the latest 20 starts, which survive a restart. `outcome` is
+`running`, `stopped` (on request), `failed` (with the error in `failure`) or
+`lost`: killed, crashed or without power, and `last_alive` says when, to the
+minute. `memory_bytes` and `open_files` should settle within a day; if they
+keep growing for days, that is a bug.
 
 ## Try it without devices
 
