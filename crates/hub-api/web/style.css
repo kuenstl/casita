@@ -19,6 +19,8 @@
   --line: #e2e6e4;
   --touch: #f2f5f3;
   --on: #0b7a57;
+  /* The same green where ink is the background. */
+  --on-ink: #6fd3ae;
   --on-wall: #e2f4ec;
   --alarm: #b3121d;
 }
@@ -32,6 +34,7 @@
     --line: #343937;
     --touch: #272b2a;
     --on: #6fd3ae;
+    --on-ink: #0b7a57;
     --on-wall: #1f3a30;
   }
 }
@@ -54,6 +57,8 @@
 
 html {
   -webkit-text-size-adjust: 100%;
+  /* Clear of the bars at the top (measured in app.js) and the bottom. */
+  scroll-padding: var(--top, 0) 0 calc(4.25rem + env(safe-area-inset-bottom));
 }
 
 body {
@@ -66,7 +71,7 @@ body {
   flex-direction: column;
   /* The reader's own text size, whatever they set in the browser. */
   font: 100%/1.4 Commissioner, system-ui, sans-serif;
-  padding-bottom: calc(3.75rem + env(safe-area-inset-bottom));
+  padding-bottom: calc(4.25rem + env(safe-area-inset-bottom));
 }
 
 [hidden] {
@@ -89,12 +94,13 @@ body {
   transform: none;
 }
 
-main:focus {
+main:focus,
+.room-name:focus {
   outline: none;
 }
 
 .sr-only,
-.link.on {
+.bar .link.on {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -141,25 +147,39 @@ input {
 
 /* ---------- frame ---------- */
 
+/* Stays in sight: the alarm, on wide screens the tabs, else the rooms. */
 .top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: env(safe-area-inset-top) 1.25rem 0;
+  position: sticky;
+  z-index: 5;
+  top: 0;
+  padding-top: env(safe-area-inset-top);
+  background: var(--wall);
+}
+
+/* On a low screen it would leave too little of the page. */
+@media (max-height: 30rem) {
+  .top {
+    position: static;
+  }
 }
 
 .brand {
-  font-size: 1.1875rem;
-  font-weight: 600;
-  color: inherit;
-  text-decoration: none;
-  padding: 0.6rem 0;
+  display: none;
 }
 
-/* Only seen while there is something wrong with the connection. */
-.link {
+/* Only seen while there is something wrong with the connection. On a phone
+   it lies over the page, so that nothing moves when it comes and goes. */
+.bar .link {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  right: 1.25rem;
   margin: 0;
+  padding: 0.35rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--ink);
+  color: var(--wall);
   font-weight: 600;
+  pointer-events: none;
 }
 
 /* Phone: tabs at the thumb. Wider screens: in the header. */
@@ -176,42 +196,145 @@ input {
 }
 
 .tabs a {
-  flex: 1 1 auto;
+  position: relative;
+  flex: 1 1 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 0.2rem;
   min-width: 0;
-  min-height: 3.75rem;
-  padding: 0 0.4rem;
-  text-align: center;
-  hyphens: auto;
+  min-height: 4.25rem;
   color: var(--soft);
+  font-size: 0.8125rem;
+  line-height: 1.2;
   text-decoration: none;
   font-weight: 500;
+  -webkit-tap-highlight-color: transparent;
 }
 
-/* All the words side by side on a phone, with the cameras' four. */
-@media (max-width: 30rem) {
-  .tabs a {
-    padding: 0 0.25rem;
-    font-size: 0.875rem;
-  }
+.icon {
+  box-sizing: content-box;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0.25rem 1.125rem;
+  border-radius: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-@media (max-width: 21rem) {
-  .tabs a {
-    font-size: 0.75rem;
-  }
+.tabs a:hover,
+.tabs a[aria-current] {
+  color: var(--ink);
 }
 
 .tabs a[aria-current] {
-  color: var(--ink);
   font-weight: 600;
-  box-shadow: inset 0 2px 0 var(--ink);
+}
+
+.tabs a[aria-current] .icon {
+  background: var(--ink);
+  color: var(--wall);
 }
 
 .tabs a:focus-visible {
-  outline-offset: -5px;
+  outline-offset: -4px;
+  border-radius: 0.75rem;
+}
+
+/* How many messages are new. */
+.count {
+  position: absolute;
+  top: 0.35rem;
+  left: calc(50% + 0.3rem);
+  min-width: 1.2rem;
+  padding: 0 0.3rem;
+  border-radius: 0.6rem;
+  background: var(--ink);
+  color: var(--wall);
+  box-shadow: 0 0 0 2px var(--wall);
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1.2rem;
+  text-align: center;
+}
+
+/* The rooms, to jump to. */
+.room-bar {
+  position: relative;
+  display: flex;
+  gap: 0.5rem;
+  overflow-x: auto;
+  padding: 0.5rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+  scrollbar-width: none;
+}
+
+.room-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.room-bar button {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.75rem;
+  padding: 0 1rem;
+  border: 0;
+  border-radius: 1.375rem;
+  background: var(--touch);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.room-bar button:hover {
+  background: var(--line);
+}
+
+.room-bar button[aria-current] {
+  background: var(--ink);
+  color: var(--wall);
+}
+
+.room-bar button.alarm {
+  background: var(--alarm);
+  color: #ffffff;
+}
+
+.room-bar button.alarm[aria-current] {
+  box-shadow: inset 0 0 0 3px #ffffff, 0 0 0 2px var(--alarm);
+}
+
+.room-bar button:focus-visible {
+  outline-color: var(--ink);
+}
+
+/* Something is on in there. */
+.dot {
+  display: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--on);
+}
+
+.lit .dot {
+  display: block;
+}
+
+[aria-current] .dot {
+  background: var(--on-ink);
+}
+
+.alarm .dot {
+  background: #ffffff;
 }
 
 main {
@@ -232,36 +355,85 @@ main {
 }
 
 @media (min-width: 46rem) {
+  html {
+    scroll-padding-bottom: 0;
+  }
+
   body {
     padding-bottom: 0;
   }
 
-  .top {
-    justify-content: flex-start;
+  .bar {
+    display: flex;
+    align-items: center;
     gap: 1.25rem;
-    padding: env(safe-area-inset-top) 2rem 0;
+    padding: 0 2rem;
     border-bottom: 1px solid var(--line);
+  }
+
+  .brand {
+    display: block;
+    padding: 0.6rem 0;
+    color: inherit;
+    font-size: 1.1875rem;
+    font-weight: 600;
+    text-decoration: none;
   }
 
   .tabs {
     position: static;
+    gap: 0.25rem;
+    padding: 0.4rem 0;
     background: none;
     border: 0;
-    padding: 0;
   }
 
   .tabs a {
-    min-height: 3.5rem;
-    padding: 0 0.25rem;
-    margin: 0 0.85rem;
+    flex: none;
+    flex-direction: row;
+    gap: 0.45rem;
+    min-height: 2.75rem;
+    padding: 0 1rem;
+    border-radius: 1.375rem;
+    font-size: 1rem;
+  }
+
+  .tabs a:hover {
+    background: var(--touch);
   }
 
   .tabs a[aria-current] {
-    box-shadow: inset 0 -2px 0 var(--ink);
+    background: var(--ink);
+    color: var(--wall);
   }
 
-  .link {
+  .tabs a:focus-visible {
+    outline-color: var(--ink);
+    outline-offset: 2px;
+    border-radius: 1.375rem;
+  }
+
+  .icon {
+    width: 1.25rem;
+    height: 1.25rem;
+    padding: 0;
+  }
+
+  .count {
+    position: static;
+    box-shadow: none;
+  }
+
+  .bar .link {
+    position: static;
     margin-left: auto;
+    padding: 0;
+    background: none;
+    color: inherit;
+  }
+
+  .room-bar {
+    padding: 0.5rem 2rem;
   }
 
   .view {
@@ -269,8 +441,11 @@ main {
   }
 }
 
-.tabs a:hover {
-  color: var(--ink);
+/* Room for the rooms side by side: no need to jump. */
+@media (min-width: 64rem) {
+  .room-bar {
+    display: none;
+  }
 }
 
 .notice {
@@ -832,7 +1007,87 @@ button.reading:hover .figure {
   font-weight: 600;
 }
 
-/* ---------- settings ---------- */
+/* ---------- more and settings ---------- */
+
+.menu {
+  list-style: none;
+  margin: 1rem 0 0;
+  padding: 0;
+  max-width: 46rem;
+}
+
+.menu a {
+  position: relative;
+  display: grid;
+  gap: 0.1rem;
+  padding: 0.85rem 2rem 0.85rem 0;
+  border-bottom: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+
+.menu strong {
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.menu span {
+  color: var(--soft);
+}
+
+.menu a:hover strong {
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+/* An arrow: on to a page, or back from it. */
+.menu a::after,
+.back::before {
+  content: "";
+  width: 0.55rem;
+  height: 0.55rem;
+  border: solid currentColor;
+  border-width: 2px 2px 0 0;
+  transform: rotate(45deg);
+}
+
+.menu a::after {
+  position: absolute;
+  top: calc(50% - 0.3rem);
+  right: 0.35rem;
+  color: var(--soft);
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.75rem;
+  margin: -0.75rem 0 0.25rem;
+  padding: 0 0.75rem 0 0.2rem;
+  color: var(--soft);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.back::before {
+  transform: rotate(-135deg);
+}
+
+.back:hover {
+  color: var(--ink);
+}
+
+.hint.after {
+  margin-top: 1.25rem;
+}
+
+.hint a {
+  display: inline-block;
+  padding: 0.6rem 0;
+  color: inherit;
+  text-underline-offset: 0.22em;
+}
 
 .row {
   display: flex;
@@ -1001,7 +1256,7 @@ details .scroll {
   position: fixed;
   z-index: 10;
   left: 50%;
-  bottom: calc(4.75rem + env(safe-area-inset-bottom));
+  bottom: calc(5.25rem + env(safe-area-inset-bottom));
   transform: translateX(-50%);
   width: max-content;
   max-width: calc(100vw - 2rem);
@@ -1083,6 +1338,21 @@ details .scroll {
     text-decoration: underline;
     text-decoration-thickness: 3px;
     text-underline-offset: 0.35em;
+  }
+
+  .room-bar button,
+  .count,
+  .bar .link {
+    border: 1px solid ButtonText;
+  }
+
+  .room-bar button[aria-current] {
+    border: 3px solid Highlight;
+  }
+
+  .dot {
+    forced-color-adjust: none;
+    background: Highlight;
   }
 
   .unit:has(.alarm),

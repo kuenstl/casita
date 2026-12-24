@@ -490,6 +490,26 @@ Short notes on design choices, newest last.
 135. **On a read-only hub the controls are read-only too**, instead of a
     notice above the rooms and an error after each tap. Settings still
     names the mode, and Automations still says that rules only log.
+136. **The dashboard is arranged by what people come for**, not by the hub's
+    parts: home, cameras, messages, more. Messages were at the bottom of
+    the settings, although a tapped push message leads to them. The
+    automations and the command log are looked at rarely and are, like the
+    settings, one step further under "Mehr". `#automations` and `#settings`
+    still work as addresses. The hub's state, with the mode of decision
+    135, is on "Mehr" itself.
+137. **A bar of rooms jumps, it does not filter.** User's choice: the home
+    view stays one page with everything on it. The bar is left out on wide
+    screens, where the rooms stand side by side. Going back home returns to
+    where it was left; tapping the tab of the open view leads to its top.
+138. **An alarm is named in every view** (extends decision 89), in the bar at
+    the top that stays while scrolling. Its room is red in the bar of rooms.
+139. **The tabs have icons again**, four in `index.html`, always with their
+    word (an exception to decision 132). There they tell the tabs apart at a
+    glance and let all of them be equally wide.
+140. **"New" is counted per browser**, from the time of the newest message it
+    has shown, kept in its local storage. The hub knows devices, not
+    readers. The count is asked for every 15 seconds while the page is
+    visible.
 141. **The installed app opens from the device, not from the hub** (the
     worker asked the hub first until now). Away from home the hub does not
     refuse, it stays silent, and the app was a blank page for as long as
@@ -503,23 +523,33 @@ Short notes on design choices, newest last.
     background, or after a minute without a touch, and never with a
     half-typed token. No "please reload" message; a tablet on the wall
     renews itself.
-144. **`/health` stays a 200 while something is `degraded`.** Docker and the
+144. **The home network may look, control needs Tailscale and the token.**
+    User's wish. Over plain HTTP the token can be read along, so the hub
+    refuses it there and the dashboard does not send it. `control_from =
+    "anywhere"` brings the old behaviour back.
+145. **"Through Tailscale" means: from this machine, for a tailnet address.**
+    `tailscale serve` connects from the loopback address, which nobody on
+    the network can use, and replaces `X-Forwarded-For` with the real sender
+    (read in its source, v1.106.8). Funnel and most other proxies are told
+    apart by the same header. Requests straight to the Pi's 100.x address do
+    not count: the sender's address alone does not prove which way it came.
+146. **`/health` stays a 200 while something is `degraded`.** Docker and the
     dashboard ask it whether the hub answers, and a restart brings no
     broker back. What is wrong is in the body.
-145. **A single device never makes the hub `degraded`.** Otherwise a plug
+147. **A single device never makes the hub `degraded`.** Otherwise a plug
     put away for the winter would hide every real problem behind it.
-146. **Every start is a row in the database, with a sign of life each
+148. **Every start is a row in the database, with a sign of life each
     minute.** A process that is killed, or a Pi without power, cannot
     report its own end; the next start can tell from the missing
     goodbye. Without this, restarts by Docker went unnoticed.
-147. **A panic in a device's own task ends the hub.** Until now that device
+149. **A panic in a device's own task ends the hub.** Until now that device
     kept its last state on the dashboard and never came back. The same goes
     for the task that writes the history. A restart takes a second. The
     price: a device whose messages always cause the panic would restart the
     hub again and again, visibly, until it is taken out of the config.
-148. **No metrics format and no metrics crate.** `/status` is JSON like the
+150. **No metrics format and no metrics crate.** `/status` is JSON like the
     rest. Nothing in the house collects Prometheus metrics; the numbers are
     in one place should that change.
-149. **Error texts in `/status` name no secrets**, because reading needs no
+151. **Error texts in `/status` name no secrets**, because reading needs no
     token. The weather service's address carries the home's coordinates and
     is cut out, from the log too.
