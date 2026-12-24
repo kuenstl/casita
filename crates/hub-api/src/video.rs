@@ -10,6 +10,7 @@
 //! - binary: first the MP4's head, then its pieces.
 //!
 //! It closes with code 4401 for a wrong token and 4403 when it has none.
+//! Where the token is not accepted, it does not open.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +27,8 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::debug;
 
-use crate::{ApiError, AppState, WS_PING_INTERVAL, open_socket, same_bytes, send};
+use crate::guard::Access;
+use crate::{ApiError, AppState, WS_PING_INTERVAL, check_access, open_socket, same_bytes, send};
 
 /// How long a client may take to show its token.
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -79,11 +81,12 @@ pub async fn live(
     State(app): State<AppState>,
     Path((id, lens)): Path<(String, usize)>,
     Query(params): Query<LiveParams>,
-    Extension(slots): Extension<Arc<Semaphore>>,
-    Extension(seats): Extension<Seats>,
+    (Extension(slots), Extension(seats)): (Extension<Arc<Semaphore>>, Extension<Seats>),
+    access: Access,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    check_access(access)?;
     let feeds = app
         .cameras
         .iter()

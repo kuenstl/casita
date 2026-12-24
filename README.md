@@ -606,6 +606,22 @@ WebSocket messages:
 Reading needs no authentication, except for camera pictures. Keep the API on
 your LAN or behind Tailscale.
 
+**The home network may look, but not touch.** The hub accepts the API token
+only through `tailscale serve` (see [Notifications](#notifications)) and from
+programs on its own machine. Over `http://<pi>:8080` everything that needs the
+token, so commands, live video and managing notifications, is refused with
+`403`, code `tailscale_only`, even with the right token: there it would travel
+readable through the network. `control` in `GET /health` says which side a
+client is on. Tailscale Funnel and other reverse proxies on the machine that
+send `X-Forwarded-For` count as outside; one that does not send it would open
+the hub to everyone it serves. If other machines on the network have to send
+commands without Tailscale:
+
+```toml
+[api]
+control_from = "anywhere"   # default: "tailscale"
+```
+
 So that a website open in your browser cannot read the hub, it answers only
 to names that cannot belong to a website: addresses, names without a dot,
 `.local`, `.lan`, `.internal`, `.home.arpa` and Tailscale's `.ts.net`. For
@@ -633,7 +649,8 @@ An entity that can be controlled lists what it accepts in `commands`:
 | Internet radio | `turn_on`, `turn_off`, `toggle`, `play` with optional `preset` and `volume` |
 
 ```sh
-curl -X POST http://pi:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/command \
+# on the Pi; from elsewhere use the https address of `tailscale serve`
+curl -X POST http://localhost:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/command \
   -H "Authorization: Bearer $CASITA_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action": "turn_on"}'
@@ -646,6 +663,7 @@ curl -X POST http://pi:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/co
 | 200 | | the device accepted the command |
 | 401 | | missing or wrong token |
 | 403 | `read_only` | the hub is read-only |
+| 403 | `tailscale_only` | the token is not accepted from here; use the Tailscale address |
 | 404 | `unknown_entity` | no such entity |
 | 409 | `unavailable` | the device is not reachable right now |
 | 422 | `unsupported`, `invalid` | the entity has no such command, or the body is wrong |
@@ -755,8 +773,10 @@ While `read_only = true` the switches, buttons and sliders show their state
 but cannot be used; Settings names the mode.
 
 Without a token the dashboard only shows, and leaves out camera pictures. To
-control devices, enter the value of `CASITA_API_TOKEN` once under Settings;
-it is kept in that browser's local storage.
+control devices, open the dashboard on its Tailscale address and enter the
+value of `CASITA_API_TOKEN` once under Settings; it is kept in that browser's
+local storage. On the plain home network address the dashboard only shows, and
+neither asks for the token nor sends it.
 
 Rooms come from the config file:
 
@@ -871,8 +891,9 @@ when it is back. Without it there are none.
 3. Set `CASITA_API_TOKEN` (the Docker setup script generates one) and
    `read_only = false`, then restart. The hub refuses to start writable
    without a token. Enter it in the dashboard on its HTTPS address (see
-   [Notifications](#notifications)): over plain `http://` the token travels
-   readable through your network with every command.
+   [Notifications](#notifications)); on the plain `http://` address the hub
+   does not accept it. If it was ever entered there, make a new one: it
+   travelled readable through your network.
 4. Try one command from the dashboard (or with `curl`) and check the
    command log.
 

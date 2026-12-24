@@ -37,7 +37,11 @@ function h(tag, attrs = {}, ...children) {
   return el;
 }
 
-const token = () => localStorage.getItem(TOKEN_KEY) || "";
+/** Over the plain home network the hub only shows; it takes the token only through Tailscale. */
+const onlyShows = () => Boolean(state.health && state.health.control === false);
+const storedToken = () => localStorage.getItem(TOKEN_KEY) || "";
+/** The token, once the hub has said that it takes it here. Until then it is not sent. */
+const token = () => (state.health && !onlyShows() ? storedToken() : "");
 
 class ApiError extends Error {
   constructor(status, body) {
@@ -84,6 +88,7 @@ const problem = (message) => toast(message, { stay: true });
 function explain(error) {
   if (error.status === 401) return "Das API-Token fehlt oder ist falsch. Bitte in den Einstellungen prüfen.";
   if (error.code === "read_only") return "Der Hub ist im Nur-Lese-Modus und sendet keine Befehle.";
+  if (error.code === "tailscale_only") return "Steuern geht nur über die Tailscale-Adresse des Hubs.";
   if (error.code === "unavailable") return "Das Gerät ist gerade nicht erreichbar.";
   if (error.code === "timeout") return "Das Gerät hat nicht rechtzeitig geantwortet.";
   return error.message;
@@ -150,8 +155,8 @@ function reading(entity) {
   }
 }
 
-/** The hub sends no commands: controls show their state but cannot be used. */
-const readOnly = () => Boolean(state.health && state.health.read_only);
+/** No commands from here: controls show their state but cannot be used. */
+const readOnly = () => Boolean(state.health && state.health.read_only) || onlyShows();
 
 const isOn = (entity) => Boolean(entity.state && entity.state.on);
 
@@ -180,6 +185,7 @@ function setPending(id, on) {
 }
 
 async function command(entity, body) {
+  if (!state.health) return problem("Der Hub ist noch nicht verbunden.");
   if (!token()) {
     problem("Zum Steuern der Geräte das API-Token in den Einstellungen eintragen.");
     return;
@@ -619,6 +625,7 @@ function connect(attempt = 0) {
 
 async function loadHealth() {
   const before = readOnly();
+  const tokenBefore = token();
   try {
     state.health = await api("/health");
   } catch {
@@ -627,6 +634,12 @@ async function loadHealth() {
   // The rooms may have been drawn before the mode was known.
   if (readOnly() !== before) renderRooms();
   renderSettings();
+  // The same goes for everything that needs the token.
+  playCameras();
+  if (token() !== tokenBefore) {
+    loadNotifications();
+    refreshPush();
+  }
 }
 
 // ---------- cameras ----------
@@ -814,6 +827,7 @@ class LivePicture {
 }
 
 const TOKEN_MISSING = "Livebilder gibt es nur mit API-Token. Bitte in den Einstellungen eintragen.";
+const TAILSCALE_ONLY = "Livebilder gibt es nur über die Tailscale-Adresse des Hubs.";
 const TOKEN_WRONG = "Das API-Token fehlt oder ist falsch. Bitte in den Einstellungen prüfen.";
 const livePictures = [];
 
@@ -876,7 +890,10 @@ async function loadCameras() {
 /** Live pictures run only while somebody can see them. */
 function playCameras() {
   const seen = state.view === "cameras" && document.visibilityState === "visible";
-  if (seen) cameraNotice(!state.cameras.length ? "Keine Kamera mit Livebild eingerichtet." : token() ? "" : TOKEN_MISSING);
+  if (seen) {
+    const missing = onlyShows() ? TAILSCALE_ONLY : state.health ? TOKEN_MISSING : "";
+    cameraNotice(!state.cameras.length ? "Keine Kamera mit Livebild eingerichtet." : token() ? "" : missing);
+  }
   for (const picture of livePictures) {
     if (seen && token()) picture.start();
     else picture.stop();
@@ -1224,6 +1241,7 @@ function pushStatus() {
   if (!push.hub.enabled) {
     return "Push ist auf dem Hub nicht eingerichtet (CASITA_VAPID_PRIVATE_KEY). Benachrichtigungen werden hier aufgelistet, aber nicht an deine Geräte gesendet.";
   }
+  if (onlyShows()) return "Benachrichtigungen lassen sich nur über die Tailscale-Adresse des Hubs einschalten.";
   if (!window.isSecureContext) {
     return "Browser erlauben Push nur über HTTPS. Das Dashboard über seine https-Adresse öffnen (zum Beispiel mit tailscale serve).";
   }
@@ -1272,17 +1290,23 @@ async function loadNotifications() {
 }
 
 function renderSettings() {
-  $("token-state").textContent = token()
-    ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Livebilder ansehen und Benachrichtigungen verwalten."
-    : "Ohne Token zeigt das Dashboard nur an, und Kamerabilder fehlen. Das Token wird nur in diesem Browser gespeichert.";
-  $("token-remove").hidden = !token();
+  const elsewhere = onlyShows();
+  $("token-state").textContent = elsewhere
+    ? "Im Heimnetz zeigt das Dashboard nur an. Zum Steuern und für Kamerabilder die Tailscale-Adresse des Hubs (https) öffnen." +
+      (storedToken() ? " In diesem Browser ist noch ein Token gespeichert, das hier nicht gebraucht wird." : "")
+    : storedToken()
+      ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Livebilder ansehen und Benachrichtigungen verwalten."
+      : "Ohne Token zeigt das Dashboard nur an, und Kamerabilder fehlen. Das Token wird nur in diesem Browser gespeichert.";
+  $("token-entry").hidden = elsewhere;
+  $("token-save").hidden = elsewhere;
+  $("token-remove").hidden = !storedToken();
   $("push-state").textContent = pushStatus();
   $("push-test").hidden = !token();
   const health = state.health;
   const facts = health
     ? [
         ["Version", health.version],
-        ["Modus", health.read_only ? "Nur lesen" : "Befehle erlaubt"],
+        ["Modus", health.read_only ? "Nur lesen" : elsewhere ? "Befehle nur über Tailscale" : "Befehle erlaubt"],
         ["Geräte", `${health.available} von ${health.entities} Werten verfügbar`],
         ["Automatisierungen", String(health.automations)],
         ["Verbindung", state.online ? "Verbunden" : "Verbinde neu"],
