@@ -490,3 +490,16 @@ Short notes on design choices, newest last.
 135. **On a read-only hub the controls are read-only too**, instead of a
     notice above the rooms and an error after each tap. Settings still
     names the mode, and Automations still says that rules only log.
+141. **The installed app opens from the device, not from the hub** (the
+    worker asked the hub first until now). Away from home the hub does not
+    refuse, it stays silent, and the app was a blank page for as long as
+    the browser waited. Values are still never kept: without the hub the
+    app says that it is unreachable instead of showing old ones.
+142. **The hub writes a fingerprint of all dashboard files into `sw.js`.**
+    Browsers look for a new version by comparing that one file. A number
+    raised by hand would, once forgotten, now leave every device on the old
+    dashboard.
+143. **A new version is taken over while nobody is looking**: in the
+    background, or after a minute without a touch, and never with a
+    half-typed token. No "please reload" message; a tablet on the wall
+    renews itself.
