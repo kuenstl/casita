@@ -407,6 +407,20 @@ pub struct ApiConfig {
     /// refused, or a website could pose as the hub ("DNS rebinding").
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub control_from: ControlFrom,
+}
+
+/// From where the API token is accepted. Everywhere else the hub only
+/// shows, whatever token a request carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlFrom {
+    /// Through `tailscale serve`, and on the hub's own machine.
+    #[default]
+    Tailscale,
+    /// Also over the plain home network, where the token can be read along.
+    Anywhere,
 }
 
 impl Default for ApiConfig {
@@ -415,6 +429,7 @@ impl Default for ApiConfig {
             listen: default_listen(),
             token: None,
             allowed_hosts: Vec::new(),
+            control_from: ControlFrom::default(),
         }
     }
 }
@@ -742,6 +757,17 @@ mod tests {
         assert!(!config.shelly.enabled);
         assert_eq!(config.log.level, LogLevel::Info);
         assert_eq!(config.api.listen.port(), 8080);
+    }
+
+    #[test]
+    fn control_is_through_tailscale_unless_said_otherwise() {
+        for text in ["", "[api]", "[api]\ncontrol_from = \"tailscale\""] {
+            let config = parse(text).unwrap();
+            assert_eq!(config.api.control_from, ControlFrom::Tailscale, "{text}");
+        }
+        let config = parse("[api]\ncontrol_from = \"anywhere\"").unwrap();
+        assert_eq!(config.api.control_from, ControlFrom::Anywhere);
+        assert!(invalid_message("[api]\ncontrol_from = \"lan\"").contains("lan"));
     }
 
     #[test]

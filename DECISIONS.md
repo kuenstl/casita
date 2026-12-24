@@ -523,3 +523,13 @@ Short notes on design choices, newest last.
     background, or after a minute without a touch, and never with a
     half-typed token. No "please reload" message; a tablet on the wall
     renews itself.
+144. **The home network may look, control needs Tailscale and the token.**
+    User's wish. Over plain HTTP the token can be read along, so the hub
+    refuses it there and the dashboard does not send it. `control_from =
+    "anywhere"` brings the old behaviour back.
+145. **"Through Tailscale" means: from this machine, for a tailnet address.**
+    `tailscale serve` connects from the loopback address, which nobody on
+    the network can use, and replaces `X-Forwarded-For` with the real sender
+    (read in its source, v1.106.8). Funnel and most other proxies are told
+    apart by the same header. Requests straight to the Pi's 100.x address do
+    not count: the sender's address alone does not prove which way it came.
