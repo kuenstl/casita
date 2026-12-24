@@ -7,9 +7,11 @@
 use std::time::Duration;
 
 use hub_core::body::LimitedBody;
-use hub_core::command::WriteToken;
+use hub_core::command::{Source, WriteToken};
 
 pub const POWER: &str = "netRemote.sys.power";
+pub const MODE: &str = "netRemote.sys.mode";
+pub const VALID_MODES: &str = "netRemote.sys.caps.validModes";
 pub const VOLUME: &str = "netRemote.sys.audio.volume";
 pub const VOLUME_STEPS: &str = "netRemote.sys.caps.volumeSteps";
 pub const MUTE: &str = "netRemote.sys.audio.mute";
@@ -103,6 +105,21 @@ impl Radio {
         value(&body).ok_or(FsError::Malformed)
     }
 
+    /// The modes the radio has: its number for each, and what it is.
+    pub async fn modes(&self) -> Result<Vec<Mode>, FsError> {
+        let body = self
+            .request(format!(
+                "{}/LIST_GET_NEXT/{VALID_MODES}/-1?pin={}&maxItems=50",
+                self.base, self.pin
+            ))
+            .await?;
+        let modes = modes(&body);
+        if modes.is_empty() {
+            return Err(FsError::Malformed);
+        }
+        Ok(modes)
+    }
+
     /// Writes a node. Needs the proof that the hub may send commands.
     pub async fn set(&self, _token: &WriteToken, node: &str, value: u32) -> Result<(), FsError> {
         self.request(format!(
@@ -112,6 +129,57 @@ impl Radio {
         .await
         .map(|_| ())
     }
+}
+
+/// One of the radio's modes: internet radio, Spotify, DAB and so on. Which
+/// number means which differs from radio to radio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mode {
+    pub key: u32,
+    /// The hub can switch to these.
+    pub source: Option<Source>,
+    pub selectable: bool,
+    /// As the radio shows it, in the radio's language.
+    pub label: String,
+}
+
+fn modes(xml: &str) -> Vec<Mode> {
+    let field = |item: &str, name: &str| {
+        let start = item.find(&format!("<field name=\"{name}\">"))?;
+        let field = element(
+            &item[start..].replacen(&format!(" name=\"{name}\""), "", 1),
+            "field",
+        )?
+        .to_owned();
+        let start = field.find('>')? + 1;
+        let end = start + field[start..].find('<')?;
+        Some(unescape(field[start..end].trim()))
+    };
+    xml.split("<item key=\"")
+        .skip(1)
+        .filter_map(|item| {
+            let key = item[..item.find('"')?].parse().ok()?;
+            let id = field(item, "id")?;
+            Some(Mode {
+                key,
+                source: match id.to_ascii_lowercase().as_str() {
+                    "ir" => Some(Source::InternetRadio),
+                    "spotify" => Some(Source::Spotify),
+                    _ => None,
+                },
+                selectable: field(item, "selectable").is_none_or(|flag| flag != "0"),
+                label: field(item, "label").filter(|l| !l.is_empty()).unwrap_or(id),
+            })
+        })
+        .collect()
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// The text between `<name>` and `</name>`.
@@ -135,9 +203,68 @@ pub fn volume_step(percent: u8, steps: u32) -> u32 {
     (u32::from(percent.min(100)) * top + 50) / 100
 }
 
+/// One of the radio's volume steps in percent.
+pub fn volume_percent(step: u32, steps: u32) -> u8 {
+    let top = steps.saturating_sub(1).max(1);
+    let percent = (step.min(top) * 100 + top / 2) / top;
+    u8::try_from(percent).unwrap_or(100)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_list_of_modes() {
+        // Shortened from a Hama radio (firmware ir-mmi-FS2026).
+        let xml = r#"<fsapiResponse>
+<status>FS_OK</status>
+<item key="0">
+<field name="id"><c8_array>IR</c8_array></field>
+<field name="selectable"><u8>1</u8></field>
+<field name="label"><c8_array>Internetradio</c8_array></field>
+</item>
+<item key="1">
+<field name="id"><c8_array>Spotify</c8_array></field>
+<field name="selectable"><u8>1</u8></field>
+<field name="label"><c8_array>Spotify</c8_array></field>
+</item>
+<item key="2">
+<field name="id"><c8_array>DMR</c8_array></field>
+<field name="selectable"><u8>0</u8></field>
+<field name="label"><c8_array>TV &amp; DMR</c8_array></field>
+</item>
+<listend/>
+</fsapiResponse>"#;
+        let mode = |key, source, selectable, label: &str| Mode {
+            key,
+            source,
+            selectable,
+            label: label.into(),
+        };
+        assert_eq!(
+            modes(xml),
+            [
+                mode(0, Some(Source::InternetRadio), true, "Internetradio"),
+                mode(1, Some(Source::Spotify), true, "Spotify"),
+                mode(2, None, false, "TV & DMR"),
+            ]
+        );
+        assert_eq!(modes("<item key=\"x"), []);
+        assert_eq!(modes("<item key=\"1\"><field name=\"id\">"), []);
+    }
+
+    #[test]
+    fn steps_map_onto_percent_and_back() {
+        assert_eq!(volume_percent(12, 33), 38);
+        assert_eq!(volume_percent(99, 33), 100);
+        assert_eq!(volume_percent(0, 0), 0);
+        for steps in [2, 21, 33, 101] {
+            for step in 0..steps {
+                assert_eq!(volume_step(volume_percent(step, steps), steps), step);
+            }
+        }
+    }
 
     #[test]
     fn reads_status_and_value() {

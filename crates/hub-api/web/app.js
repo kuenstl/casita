@@ -135,6 +135,8 @@ const ACTION_WORDS = {
   stop: "Stopp",
   set_position: "Position setzen",
   play: "Radio einschalten",
+  set_volume: "Lautstärke setzen",
+  set_source: "Quelle wählen",
 };
 
 /** What an entity's state reads as: { value, unit } */
@@ -218,11 +220,11 @@ function sendPositionNow() {
   if (send) send();
 }
 
-function sendPositionSoon(entity, position) {
+function sendSoon(entity, body) {
   clearTimeout(positionTimer);
   positionSend = () => {
     state.dragging = null;
-    command(entity, { action: "set_position", position });
+    command(entity, body);
   };
   positionTimer = setTimeout(sendPositionNow, 700);
 }
@@ -251,6 +253,7 @@ const WORDS = {
   fault: "Störung",
   gas: "Gas",
   smoke: "Rauch",
+  source: "Quelle",
   tamper: "Sabotage",
   "water leak": "Wasserleck",
   contact: "Kontakt",
@@ -272,6 +275,7 @@ const WORDS = {
   switch: "Schalter",
   temperature: "Temperatur",
   voltage: "Spannung",
+  volume: "Lautstärke",
 };
 
 function german(what) {
@@ -424,7 +428,7 @@ function tile(entity) {
         },
         // One command for where the slider ends up: arrow keys fire
         // a change per step, and each command would start the motor.
-        onchange: (event) => sendPositionSoon(entity, Number(event.target.value)),
+        onchange: (event) => sendSoon(entity, { action: "set_position", position: Number(event.target.value) }),
         onblur: () => sendPositionNow(),
       });
       input.style.setProperty("--fill", `${position || 0}%`);
@@ -445,6 +449,9 @@ function tile(entity) {
       slider,
     );
   }
+
+  if (can(entity, "set_source")) return sourceChoice(entity, attrs("setting"));
+  if (can(entity, "set_volume")) return volumeSlider(entity, attrs("setting"));
 
   // Everything else is only read. A number opens its history.
   const numeric = isNumeric(entity);
@@ -469,6 +476,66 @@ function tile(entity) {
   );
 }
 
+// What a radio can be switched to; the hub knows these two by name.
+const SOURCES = { internet_radio: "Internetradio", spotify: "Spotify" };
+
+/** Two buttons, the playing source pressed. Any other source is named. */
+function sourceChoice(entity, attrs) {
+  const now = entity.state && entity.state.value;
+  return h(
+    "div",
+    { ...attrs, role: "group", "aria-label": nameOf(entity) },
+    h(
+      "div",
+      { class: "controls choice" },
+      ...Object.entries(SOURCES).map(([source, text]) =>
+        h("button", {
+          type: "button",
+          text,
+          "aria-pressed": String(entity.available && now === source),
+          disabled: !entity.available || readOnly(),
+          onclick: () => now !== source && command(entity, { action: "set_source", input: source }),
+        }),
+      ),
+    ),
+    now && !SOURCES[now] ? h("p", { class: "hint", text: `Gerade: ${now}` }) : null,
+  );
+}
+
+function volumeSlider(entity, attrs) {
+  const volume = (entity.state && entity.state.value) ?? 0;
+  const words = (percent) => `Lautstärke ${percent} %`;
+  const input = h("input", {
+    type: "range",
+    min: 0,
+    max: 100,
+    step: 1,
+    value: volume,
+    disabled: !entity.available || readOnly(),
+    "aria-label": nameOf(entity),
+    "aria-valuetext": `${volume} %`,
+    onpointerdown: () => (state.dragging = entity.id),
+    onpointercancel: () => (state.dragging = null),
+    oninput: (event) => {
+      state.dragging = entity.id;
+      event.target.closest(".setting").querySelector(".what").textContent = words(event.target.value);
+      event.target.style.setProperty("--fill", `${event.target.value}%`);
+    },
+    onchange: (event) => sendSoon(entity, { action: "set_volume", volume: Number(event.target.value) }),
+    onblur: () => sendPositionNow(),
+  });
+  input.style.setProperty("--fill", `${volume}%`);
+  return h(
+    "div",
+    attrs,
+    h("span", { class: "what", text: entity.state ? words(volume) : "Lautstärke unbekannt" }),
+    h("div", { class: "slider" }, input),
+  );
+}
+
+/** Volume and source: they have a control of their own under the device's. */
+const isSetting = (entity) => can(entity, "set_source") || can(entity, "set_volume");
+
 /** What a room shows: each control with its own readings under
     it, then the readings that belong to no control, by device. */
 function units(entities) {
@@ -487,11 +554,14 @@ function units(entities) {
     // has no place yet, and the rooms are drawn again.
     const missing = readings.filter(isSilent).map(measured);
     const known = readings.filter((entity) => !isSilent(entity));
+    const settings = known.filter(isSetting);
+    const plain = known.filter((entity) => !isSetting(entity));
     return h(
       "div",
       { class: "unit" },
       control ? tile(control) : named ? h("h3", { class: "name", text: named.device }) : null,
-      known.length ? h("div", { class: control ? "readings" : "readings main" }, ...known.map(tile)) : null,
+      ...settings.map(tile),
+      plain.length ? h("div", { class: control ? "readings" : "readings main" }, ...plain.map(tile)) : null,
       missing.length ? h("p", { class: "missing", text: `Nicht verfügbar: ${[...new Set(missing)].join(", ")}` }) : null,
     );
   });
@@ -629,7 +699,7 @@ function renderRooms() {
   }
   state.controls = new Map();
   for (const entity of state.entities.values()) {
-    if (!(entity.commands || []).length) continue;
+    if (!(entity.commands || []).length || isSetting(entity)) continue;
     const device = deviceOf(entity.id);
     state.controls.set(device, [...(state.controls.get(device) || []), entity]);
   }
@@ -1266,6 +1336,8 @@ async function loadLog() {
   const rows = commands.commands.map((record) => {
     let action = ACTION_WORDS[record.action] || record.action;
     if (record.action === "set_position") action = `Position ${record.position} %`;
+    if (record.action === "set_volume") action = `Lautstärke ${record.volume} %`;
+    if (record.action === "set_source") action = `Quelle ${SOURCES[record.input] || ""}`.trim();
     if (record.action === "play") {
       if (record.preset != null) action += `, Sender ${record.preset}`;
       if (record.volume != null) action += `, Lautstärke ${record.volume} %`;

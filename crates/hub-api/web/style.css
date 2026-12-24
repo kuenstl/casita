@@ -801,6 +801,27 @@ button:disabled {
   opacity: 0.75;
 }
 
+/* Volume and source of a radio, under its switch. */
+.setting .what {
+  display: block;
+  margin-top: 0.6rem;
+  color: var(--soft);
+}
+
+.setting .slider {
+  margin-top: 0;
+}
+
+.choice button[aria-pressed="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--wall);
+}
+
+.setting.pending {
+  animation: wait 1.2s ease-in-out infinite;
+}
+
 /* What a device measures. */
 .readings {
   display: grid;

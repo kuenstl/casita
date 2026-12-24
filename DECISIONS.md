@@ -537,3 +537,8 @@ Short notes on design choices, newest last.
     because a read-only hub must not write to it. If the device has just one
     switch or cover, the device's own name for that is dropped too, so the
     dashboard says "Schlafzimmer Rollladen" once.
+147. **A radio's source is a choice of two**, internet radio and Spotify.
+    User's wish; the radio has seven, and the others are named but not
+    offered. Source and volume are sensors that take a command, not new kinds
+    of entity: volume keeps its history that way. The radio is asked which
+    number means which source, because that differs between models.
