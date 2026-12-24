@@ -9,10 +9,11 @@ use hub_camera::check::{Plan, Verdict, check};
 use hub_camera::dhip::{Frames, dvrip_hash, encode, encode_dvrip, password_hash};
 use hub_camera::still::VideoStream;
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
-use hub_core::entity::{EntityId, EntityState};
+use hub_core::entity::{EntityId, EntityState, Timestamp};
 use hub_core::notify::{Notification, Notifier};
+use hub_core::recordings::{Clip, Recordings};
 use hub_core::shutdown::{self, ShutdownTrigger};
-use hub_core::status::StatusBoard;
+use hub_core::status::{PartState, StatusBoard};
 use hub_core::store::StateStore;
 use hub_core::video::{CameraFeeds, Watched};
 use serde_json::{Value, json};
@@ -49,6 +50,7 @@ struct Fake {
     early: Option<Value>,
     /// The program to cut pictures with; none is installed otherwise.
     ffmpeg: Option<String>,
+    recordings: Option<Recordings>,
     /// Lenses whose video runs all the time.
     lenses: u32,
     logins: u32,
@@ -290,7 +292,7 @@ impl Rig {
             .ffmpeg
             .clone()
             .unwrap_or_else(|| "/nonexistent/ffmpeg".into());
-        let lenses = fake.lenses;
+        let (lenses, recordings) = (fake.lenses, fake.recordings.clone());
         let fake = Arc::new(Mutex::new(fake));
         let (say, _) = broadcast::channel(16);
         let server = {
@@ -314,9 +316,11 @@ impl Rig {
                 protocol: Protocol::Dhip,
                 notify: true,
                 lenses,
+                record: true,
             }],
             password: password.into(),
             ffmpeg,
+            recordings,
             fast: true,
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None)
@@ -548,6 +552,193 @@ async fn the_picture_is_cut_from_the_video_already_running() {
         parts,
         ["camera.door", "camera.door.video_1", "camera.door.video_2"]
     );
+    rig.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ffmpeg` that sends a piece of video ten times a second, and finishes a
+/// recording by copying it.
+#[cfg(unix)]
+fn recording_ffmpeg(name: &str) -> (std::path::PathBuf, String) {
+    let (dir, program) = pretend_ffmpeg(name, &mp4());
+    std::fs::write(dir.join("piece.mp4"), head_and_piece().1).unwrap();
+    let script = "#!/bin/sh\nd=$(dirname \"$0\")\ncase \"$*\" in\n\
+        *faststart*) for last; do :; done; while [ \"$1\" != -i ]; do shift; done; \
+            { printf finished; cat \"$2\"; } > \"$last\";;\n\
+        *pipe:0*) cat > /dev/null; printf '\\377\\330\\377kept';;\n\
+        *) cat \"$d/video.mp4\"; while [ ! -e \"$d/break\" ]; do sleep 0.1; cat \"$d/piece.mp4\"; done; rm \"$d/break\";;\n\
+        esac";
+    // In place, so that no other process can have it open for writing.
+    let written = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh"])
+        .args([script, &program])
+        .status()
+        .unwrap();
+    assert!(written.success());
+    (dir, program)
+}
+
+/// [`mp4`] in two: what a player needs first, and the piece.
+#[cfg(unix)]
+fn head_and_piece() -> (Vec<u8>, Vec<u8>) {
+    let mut head = mp4();
+    let name = head.windows(4).position(|bytes| bytes == b"moof").unwrap();
+    let piece = head.split_off(name - 4);
+    (head, piece)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn video_is_recorded_while_a_person_is_there() {
+    let (dir, ffmpeg) = recording_ffmpeg("record");
+    let shelf = Recordings::new(&dir, Duration::from_secs(3600), 1 << 30);
+    // Left behind when the hub was stopped.
+    let left = Clip {
+        start: Timestamp(Timestamp::now().millis() - 60_000),
+        length: Duration::ZERO,
+        id: "e".repeat(32),
+        lens: 1,
+        camera: "door".into(),
+    };
+    std::fs::write(dir.join(left.file_name("part")), "cut short").unwrap();
+    // One whose content never arrived on the disk.
+    let empty = Clip {
+        id: "f".repeat(32),
+        ..left.clone()
+    };
+    std::fs::write(dir.join(empty.file_name("part")), "").unwrap();
+    let mut rig = Rig::connected(Fake {
+        ffmpeg: Some(ffmpeg),
+        lenses: 2,
+        recordings: Some(shelf.clone()),
+        ..Fake::default()
+    })
+    .await;
+    rig.until("what was left behind", |_| shelf.list().unwrap().len() == 1)
+        .await;
+    let file = |id: &str, lens| {
+        let path = shelf.find(id, lens).unwrap().unwrap();
+        std::fs::read(path).unwrap()
+    };
+    assert_eq!(file(&left.id, 1), b"finishedcut short");
+
+    // Some video from before.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(shelf.list().unwrap().len(), 1);
+    rig.events(human("Start"));
+    let id = rig.note().await.recording.expect("the recording's id");
+    rig.events(human("Stop"));
+    // Back before the recording ends: still the same one.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.events(human("Start"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.events(human("Stop"));
+    rig.until("the recording", |_| {
+        shelf
+            .list()
+            .unwrap()
+            .first()
+            .is_some_and(|r| r.lenses == [1, 2])
+    })
+    .await;
+    let all = shelf.list().unwrap();
+    assert_eq!(
+        (all.len(), &all[0].id, all[0].camera.as_str()),
+        (2, &id, "door")
+    );
+    for lens in [1, 2] {
+        let video = file(&id, lens);
+        let video = video.strip_prefix(b"finished").unwrap();
+        let (head, piece) = head_and_piece();
+        let pieces = video.strip_prefix(&head[..]).unwrap();
+        // From before, during and after, and nothing cut in half.
+        assert!(pieces.chunks(piece.len()).all(|bytes| bytes == piece));
+        let pieces = pieces.len() / piece.len();
+        assert!((7..=20).contains(&pieces), "{pieces}");
+    }
+    assert!(shelf.unfinished("door").unwrap().is_empty());
+
+    // It ends with the person, and the next visit is another one.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    rig.events(human("Start"));
+    let next = rig.note().await.recording.unwrap();
+    assert_ne!(next, id);
+    // Stopped in the middle: the file stays, for the next start.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.stop().await;
+    let left = shelf.unfinished("door").unwrap();
+    assert!(left.iter().all(|(clip, _)| clip.id == next));
+    assert_eq!((left.len(), shelf.list().unwrap().len()), (2, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trouble_with_recording_is_reported_and_nothing_else_suffers() {
+    let (dir, ffmpeg) = recording_ffmpeg("trouble");
+    let shelf = Recordings::new(&dir.join("shelf"), Duration::from_secs(3600), 1 << 30);
+    let mut rig = Rig::connected(Fake {
+        ffmpeg: Some(ffmpeg),
+        lenses: 1,
+        recordings: Some(shelf.clone()),
+        ..Fake::default()
+    })
+    .await;
+    let state = |rig: &Rig| {
+        let parts = rig.board.list();
+        let part = parts.iter().find(|part| part.name == "recordings");
+        part.unwrap().state
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The directory is missing, as a disk that is not plugged in.
+    rig.events(human("Start"));
+    rig.until("the trouble", |rig| state(rig) == PartState::Down)
+        .await;
+    assert!(rig.note().await.picture_data.is_some());
+    rig.events(human("Stop"));
+
+    std::fs::create_dir(shelf.dir()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.events(human("Start"));
+    rig.note().await;
+    rig.events(human("Stop"));
+    rig.until("a recording", |rig| state(rig) == PartState::Up)
+        .await;
+    assert_eq!(shelf.list().unwrap().len(), 1);
+    rig.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_long_visit_or_a_break_goes_on_in_a_new_file() {
+    let (dir, ffmpeg) = recording_ffmpeg("long");
+    let shelf = Recordings::new(&dir, Duration::from_secs(3600), 1 << 30);
+    let mut rig = Rig::connected(Fake {
+        ffmpeg: Some(ffmpeg),
+        lenses: 1,
+        recordings: Some(shelf.clone()),
+        ..Fake::default()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.events(human("Start"));
+    let first = rig.note().await.recording.unwrap();
+    // 2 seconds are the most here.
+    rig.until("the first part", |_| shelf.list().unwrap().len() == 1)
+        .await;
+    assert_eq!(shelf.list().unwrap()[0].id, first);
+    // The camera's video breaks off and comes back.
+    std::fs::write(dir.join("break"), "").unwrap();
+    rig.until("the part before the break", |_| {
+        shelf.list().unwrap().len() == 2
+    })
+    .await;
+    rig.events(human("Stop"));
+    rig.until("the part after the break", |_| {
+        shelf.list().unwrap().len() == 3 && shelf.unfinished("door").unwrap().is_empty()
+    })
+    .await;
     rig.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

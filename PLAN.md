@@ -820,6 +820,12 @@ Firefox 149 on Linux plays both large pictures, Chrome 159 there has no H.265
 and gets the small ones; both 1 to 2.5 seconds behind. Not yet tried: Safari
 and iPhones, Android, over Tailscale, and hours of watching.
 
+Status of step 4: **implemented** (2026-12-24), not yet tried with the real
+camera. Tried with a pretend camera, the real `ffmpeg` and H.265 of the real
+camera's size: both lenses, from 10 to 12 seconds before until 10 seconds
+after, and a recording cut short by killing the hub was finished at the next
+start. Not yet tried: on the Pi, and playing H.265 in a browser that can.
+
 1. Check the video at home with `casita --check-camera`, by day and at
    night. Everything below depends on port 554 holding up. If it does not,
    stop here and decide anew; video over port 37777 would be the next idea.

@@ -14,6 +14,7 @@ use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
 use hub_core::notify::EndpointPolicy;
+use hub_core::recordings::{Clip, Recordings};
 use hub_core::rooms::{DashboardConfig, RoomConfig, Rooms};
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
@@ -38,6 +39,7 @@ impl Drop for TestApp {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.db.display()));
         }
+        let _ = std::fs::remove_dir_all(self.state.recordings.dir());
     }
 }
 
@@ -96,6 +98,7 @@ async fn app(name: &str) -> TestApp {
             notifier: Default::default(),
             push: None,
             cameras: Default::default(),
+            recordings: Recordings::new(&db.with_extension("video"), Duration::MAX, u64::MAX),
             store,
             status: Default::default(),
             shutdown,
@@ -960,6 +963,98 @@ async fn picture_ids_are_listed_only_with_the_token() {
     assert_eq!(list(&app, None).await, Value::Null);
     assert_eq!(list(&app, Some("wrong")).await, Value::Null);
     assert_eq!(list(&app, Some("s3cret")).await, id);
+}
+
+#[tokio::test]
+async fn recordings_are_listed_with_the_token_and_played_in_parts() {
+    let mut app = writable("recordings", true).await;
+    app.state.cameras = [CameraFeeds {
+        id: "Haustür".into(),
+        name: "Haustür".into(),
+        lenses: Vec::new(),
+    }]
+    .into();
+    let camera = EntityId::new("camera", "Haustür", "person");
+    let dir = app.state.recordings.dir().to_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
+    for (n, id) in ids.iter().enumerate() {
+        let clip = Clip {
+            start: Timestamp(1000 * (n as i64 + 1)),
+            length: Duration::from_secs(25),
+            id: id.clone(),
+            lens: 1,
+            camera: camera.device().to_owned(),
+        };
+        // The newest is still being recorded.
+        let name = clip.file_name(if n == 2 { "part" } else { "mp4" });
+        std::fs::write(dir.join(name), "0123456789").unwrap();
+    }
+    for id in [Some(&ids[0]), Some(&ids[2]), None] {
+        let note = app
+            .state
+            .notifier
+            .send_with("camera", "Person", "x", None, id.cloned());
+        app.state.history.write_notification(&note).await.unwrap();
+    }
+
+    let list = async |uri, token| send(&app, Method::GET, uri, token, None).await;
+    let (status, _) = list("/recordings", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = list("/recordings?limit=1", Some("s3cret")).await;
+    assert_eq!((status, &body["total"]), (StatusCode::OK, &json!(2)));
+    let shown = json!({
+        "id": ids[1], "camera": camera.device(), "name": "Haustür",
+        "at": 2000, "seconds": 25, "lenses": [1],
+    });
+    assert_eq!(body["recordings"], json!([shown]));
+
+    // Messages lead to theirs, once it can be watched.
+    let (_, body) = list("/notifications", Some("s3cret")).await;
+    let notes = body["notifications"].as_array().unwrap();
+    assert_eq!(notes[2]["recording"]["id"], json!(ids[0]));
+    assert_eq!(notes[2]["recording"]["lenses"], json!([1]));
+    assert!(notes[0].get("recording").is_none() && notes[1].get("recording").is_none());
+    let (_, body) = list("/notifications", None).await;
+    assert!(!body.to_string().contains("recording"), "{body}");
+
+    let fetch = async |uri: &str, range: Option<&str>| {
+        let mut request = Request::builder().uri(uri);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let response = router(app.state.clone()).oneshot(request).await.unwrap();
+        let (head, body) = response.into_parts();
+        (head, to_bytes(body, 1 << 20).await.unwrap())
+    };
+    let (head, body) = fetch(&format!("/recordings/{}/1.mp4", ids[0]), None).await;
+    assert_eq!(
+        (head.status, &body[..]),
+        (StatusCode::OK, &b"0123456789"[..])
+    );
+    assert_eq!(head.headers["content-type"], "video/mp4");
+    assert_eq!(head.headers["accept-ranges"], "bytes");
+    let uri = format!("/recordings/{}/1.mp4", ids[0]);
+    let (head, body) = fetch(&uri, Some("bytes=2-4")).await;
+    assert_eq!(
+        (head.status, &body[..]),
+        (StatusCode::PARTIAL_CONTENT, &b"234"[..])
+    );
+    assert_eq!(head.headers["content-range"], "bytes 2-4/10");
+    for uri in [
+        format!("/recordings/{}/2.mp4", ids[0]),
+        format!("/recordings/{}/1", ids[0]),
+        // Not finished.
+        format!("/recordings/{}/1.mp4", ids[2]),
+        "/recordings/..%2F..%2Fcasita.db/1.mp4".into(),
+    ] {
+        assert_eq!(
+            fetch(&uri, None).await.0.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]

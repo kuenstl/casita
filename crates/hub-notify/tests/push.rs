@@ -255,9 +255,13 @@ async fn a_picture_is_stored_and_the_browser_is_told_where_it_is() {
     let setup = Setup::new("picture", true, EndpointPolicy::Any).await;
     let browser = setup.subscribe("phone").await;
     let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], b"not really a picture"].concat();
-    setup
-        .notifier
-        .send_with_picture("camera", "Person erkannt", "Einfahrt", jpeg.clone());
+    setup.notifier.send_with(
+        "camera",
+        "Person erkannt",
+        "Einfahrt",
+        Some(jpeg.clone()),
+        None,
+    );
 
     let requests = setup.wait_for("phone", 1).await;
     let plaintext = decrypt(&requests[0].body, &browser.secret, &browser.auth).unwrap();
@@ -272,9 +276,13 @@ async fn a_picture_is_stored_and_the_browser_is_told_where_it_is() {
     assert_eq!(setup.history.picture(id).await.unwrap(), Some(jpeg));
 
     // Something that is no JPEG travels as text only.
-    setup
-        .notifier
-        .send_with_picture("camera", "Person erkannt", "Einfahrt", b"<html>".to_vec());
+    setup.notifier.send_with(
+        "camera",
+        "Person erkannt",
+        "Einfahrt",
+        Some(b"<html>".to_vec()),
+        None,
+    );
     let requests = setup.wait_for("phone", 2).await;
     let plaintext = decrypt(&requests[1].body, &browser.secret, &browser.auth).unwrap();
     let payload: Value = serde_json::from_slice(&plaintext).unwrap();

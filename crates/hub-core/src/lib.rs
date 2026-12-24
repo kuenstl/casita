@@ -8,6 +8,7 @@ pub mod config;
 pub mod entity;
 pub mod notify;
 pub mod record;
+pub mod recordings;
 pub mod rooms;
 pub mod shutdown;
 pub mod status;

@@ -755,6 +755,7 @@ async function loadHealth() {
   if (token() !== tokenBefore) {
     loadNotifications();
     refreshPush();
+    if (state.view === "cameras") loadRecordings();
   }
 }
 
@@ -942,8 +943,8 @@ class LivePicture {
   }
 }
 
-const TOKEN_MISSING = "Livebilder gibt es nur mit API-Token. Bitte unter „Mehr“ in den Einstellungen eintragen.";
-const TAILSCALE_ONLY = "Livebilder gibt es nur über die Tailscale-Adresse des Hubs.";
+const TOKEN_MISSING = "Livebilder und Aufnahmen gibt es nur mit API-Token. Bitte unter „Mehr“ in den Einstellungen eintragen.";
+const TAILSCALE_ONLY = "Livebilder und Aufnahmen gibt es nur über die Tailscale-Adresse des Hubs.";
 const TOKEN_WRONG = "Das API-Token fehlt oder ist falsch. Bitte unter „Mehr“ in den Einstellungen prüfen.";
 const livePictures = [];
 
@@ -1005,7 +1006,8 @@ async function loadCameras() {
 
 /** Live pictures run only while somebody can see them. */
 function playCameras() {
-  const seen = state.view === "cameras" && document.visibilityState === "visible";
+  // One picture is enough while a recording is being watched.
+  const seen = state.view === "cameras" && document.visibilityState === "visible" && !$("clip").open;
   if (seen) {
     const missing = onlyShows() ? TAILSCALE_ONLY : state.health ? TOKEN_MISSING : "";
     cameraNotice(!state.cameras.length ? "Keine Kamera mit Livebild eingerichtet." : token() ? "" : missing);
@@ -1015,6 +1017,115 @@ function playCameras() {
     else picture.stop();
   }
 }
+
+// ---------- recordings ----------
+
+const RECORDINGS_STEP = 20;
+// How many are shown, and what was last drawn.
+const recorded = { limit: RECORDINGS_STEP, drawn: "" };
+
+function clipLength(seconds) {
+  if (seconds < 60) return `${seconds}\u00a0Sek.`;
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}\u00a0Min.`;
+}
+
+async function loadRecordings() {
+  // Only for the token, like all pictures; the live ones say what is missing.
+  if (!token()) {
+    $("recorded").hidden = true;
+    return;
+  }
+  let data;
+  try {
+    data = await api(`/recordings?limit=${recorded.limit}`, { auth: true });
+  } catch {
+    return;
+  }
+  $("recorded").hidden = false;
+  const drawn = JSON.stringify(data);
+  // Drawing the same again would only take the focus away.
+  if (drawn === recorded.drawn) return;
+  recorded.drawn = drawn;
+  $("recordings-more").hidden = data.recordings.length >= data.total;
+  const items = data.recordings.map((recording) =>
+    h(
+      "li",
+      {},
+      h(
+        "button",
+        { type: "button", "data-recording": recording.id, onclick: () => openClip(recording) },
+        h("strong", { text: dayTimeFormat.format(recording.at) }),
+        h("span", { text: `${recording.name}, ${clipLength(recording.seconds)}` }),
+      ),
+    ),
+  );
+  keepFocus($("recordings"), items.length ? items : [h("li", { class: "empty", text: "Noch keine Aufnahmen." })]);
+}
+
+/** Replaces a list, and leaves the focus on the recording it was on. */
+function keepFocus(list, items) {
+  const focused = list.contains(document.activeElement) && document.activeElement.dataset.recording;
+  list.replaceChildren(...items);
+  if (!focused) return;
+  const again = [...list.querySelectorAll("[data-recording]")].find((button) => button.dataset.recording === focused);
+  if (again) again.focus({ preventScroll: true });
+}
+
+function openClip(recording) {
+  $("clip-title").textContent = recording.name;
+  $("clip-when").textContent = `${dayTimeFormat.format(recording.at)}, ${clipLength(recording.seconds)}`;
+  $("clip-lenses").hidden = recording.lenses.length < 2;
+  $("clip-lenses").replaceChildren(
+    ...recording.lenses.map((lens) =>
+      h("button", { type: "button", "data-lens": lens, text: `Linse ${lens}`, onclick: () => playClip(recording, lens) }),
+    ),
+  );
+  $("clip").showModal();
+  playCameras();
+  playClip(recording, recording.lenses[0]);
+}
+
+function playClip(recording, lens) {
+  const video = $("clip-video");
+  for (const button of $("clip-lenses").children) {
+    button.setAttribute("aria-pressed", String(button.dataset.lens === String(lens)));
+  }
+  // The other lens goes on at the same moment.
+  const at = video.getAttribute("src") && !video.ended ? video.currentTime : 0;
+  const path = `/recordings/${recording.id}/${lens}.mp4`;
+  const day = new Date(recording.at);
+  const two = (n) => String(n).padStart(2, "0");
+  const when = `${day.getFullYear()}-${two(day.getMonth() + 1)}-${two(day.getDate())} ${two(day.getHours())}-${two(day.getMinutes())}`;
+  $("clip-save").href = path;
+  $("clip-save").download = `${recording.name} ${when}${recording.lenses.length > 1 ? ` Linse ${lens}` : ""}.mp4`;
+  $("clip-note").hidden = true;
+  video.src = at ? `${path}#t=${at.toFixed(1)}` : path;
+  // If the browser does not let it start, there is still the button.
+  video.play().catch(() => {});
+}
+
+$("clip-video").addEventListener("error", () => {
+  const { error } = $("clip-video");
+  if (!error || !$("clip-video").getAttribute("src")) return;
+  $("clip-note").textContent =
+    error.code === MediaError.MEDIA_ERR_NETWORK
+      ? "Die Aufnahme konnte nicht geladen werden."
+      : "Dieser Browser kann die Aufnahme nicht abspielen, vermutlich wegen des Formats (H.265). Heruntergeladen lässt sie sich zum Beispiel mit VLC ansehen.";
+  $("clip-note").hidden = false;
+});
+$("clip").addEventListener("close", () => {
+  $("clip-video").removeAttribute("src");
+  $("clip-video").load();
+  playCameras();
+});
+$("clip").addEventListener("click", (event) => {
+  if (event.target === $("clip")) $("clip").close();
+});
+$("clip-close").addEventListener("click", () => $("clip").close());
+$("recordings-more").addEventListener("click", () => {
+  recorded.limit += RECORDINGS_STEP;
+  loadRecordings();
+});
 
 // ---------- history chart ----------
 
@@ -1326,7 +1437,7 @@ function installHint() {
  */
 function renewWhenIdle() {
   const idle = document.visibilityState !== "visible" || performance.now() - app.touched >= IDLE_MS;
-  if (!idle || $("token").value) return;
+  if (!idle || $("token").value || $("clip").open) return;
   if (app.outdated) location.reload();
   else if (push.registration && push.registration.waiting) push.registration.waiting.postMessage("activate");
 }
@@ -1477,11 +1588,21 @@ async function loadNotifications() {
             decoding: "async",
           })
         : null,
+      note.recording
+        ? h("button", {
+            type: "button",
+            text: "Aufnahme ansehen",
+            "data-recording": note.recording.id,
+            "aria-label": `Aufnahme ansehen: ${note.recording.name}, ${dayTimeFormat.format(note.recording.at)}`,
+            onclick: () => openClip(note.recording),
+          })
+        : null,
       h("time", { datetime: new Date(note.at).toISOString(), text: ago(note.at) }),
     ),
   );
-  $("notifications").replaceChildren(
-    ...(items.length ? items : [h("li", { class: "empty", text: "Noch keine Meldungen. Hier steht, was der Hub gemeldet hat." })]),
+  keepFocus(
+    $("notifications"),
+    items.length ? items : [h("li", { class: "empty", text: "Noch keine Meldungen. Hier steht, was der Hub gemeldet hat." })],
   );
 }
 
@@ -1489,6 +1610,7 @@ async function loadNotifications() {
 const PARTS = {
   history: "Datenbank",
   mqtt: "MQTT-Broker",
+  recordings: "Aufnahmen",
   somfy: "Somfy-Bridge",
   weather: "Wettervorhersage",
   z2m: "Zigbee2MQTT",
@@ -1514,7 +1636,7 @@ function renderSettings() {
     ? "Im Heimnetz zeigt das Dashboard nur an. Zum Steuern und für Kamerabilder die Tailscale-Adresse des Hubs (https) öffnen." +
       (storedToken() ? " In diesem Browser ist noch ein Token gespeichert, das hier nicht gebraucht wird." : "")
     : storedToken()
-      ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Livebilder ansehen und Benachrichtigungen verwalten."
+      ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Kamerabilder und Aufnahmen ansehen und Benachrichtigungen verwalten."
       : "Ohne Token zeigt das Dashboard nur an, und Kamerabilder fehlen. Das Token wird nur in diesem Browser gespeichert.";
   $("token-entry").hidden = elsewhere;
   $("token-save").hidden = elsewhere;
@@ -1587,6 +1709,7 @@ function showView() {
 function refreshView() {
   if (state.view === "automations") loadAutomations();
   if (state.view === "log") loadLog();
+  if (state.view === "cameras") loadRecordings();
   // In every view: the tab says how many are new.
   loadNotifications();
 }
@@ -1651,7 +1774,7 @@ $("push-test").addEventListener("click", async () => {
 $("chart-close").addEventListener("click", () => $("chart").close());
 $("toast-close").addEventListener("click", hideToast);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !$("toast").hidden && !$("chart").open) hideToast();
+  if (event.key === "Escape" && !$("toast").hidden && !$("chart").open && !$("clip").open) hideToast();
 });
 $("chart").addEventListener("click", (event) => {
   if (event.target === $("chart")) $("chart").close();

@@ -358,8 +358,8 @@ The hub can follow a Dahua camera on the home network and tell you, with a
 picture, when the camera sees a person. The camera does the recognising
 (its "smart motion detection" for humans, or a tripwire or area rule set
 off by a human); the hub listens to the camera's event stream and fetches
-a still picture when it happens. It does not show live video and does not
-record.
+a still picture when it happens. Live video and recordings are only for
+[cameras without a web page](#cameras-without-a-web-page).
 
 **This has not met a real camera.** Dahua's own description of the
 interface was not reachable while this was written; it follows what the
@@ -446,6 +446,8 @@ use up one of the camera's connections. The last lines are the result:
   does not play it gets the small one (640x360), and the tab says so. The
   small one is fetched from the camera only while someone watches. iPhones
   need iOS 17.1 or later.
+- **Recordings.** While a person is seen, the video of all lenses is
+  recorded; see [Recordings](#recordings).
 - While `ffmpeg` runs, and that is now all the time, the camera's user
   name and password are in its command line, visible to anyone who can list processes on the Pi (inside
   the container: nobody else). It is kept out of the hub's log.
@@ -462,6 +464,45 @@ use up one of the camera's connections. The last lines are the result:
 - Everything else is as with the web interface: the two sensors, one
   notification a minute, a wrong password retried every 10 minutes, and a
   camera that is silent for 20 seconds counts as unreachable.
+
+### Recordings
+
+With `protocol = "app"` and at least one lens, the hub records from about 10
+seconds before a person appears until 10 seconds after they were last seen.
+If they stay, a new recording begins every 2 minutes, with a second or two in
+both. The list is in the dashboard's "Kameras" tab, below the live pictures,
+and a "Person erkannt" message has a button that opens its recording. Both
+appear once the recording is finished.
+
+```toml
+[recordings]
+keep_days = 14           # older ones are deleted
+max_gb = 10              # beyond this, the oldest are deleted
+# path = "/data/recordings"   # by default next to the history database
+
+[[camera]]
+# ...
+record = false           # this camera records nothing
+```
+
+- **Space.** The P5D-5F-PV's two lenses take about 10 MB a minute. If the
+  history is on the same disk (as in the Docker setup), leave it some room:
+  `max_gb` counts the recordings only and does not look at what is free.
+- **Whether the video plays depends on the browser.** It is the camera's large
+  picture as it comes, H.265 on the P5D-5F-PV. Where the browser does not play
+  it, the dashboard says so, and the recording can be downloaded and watched
+  with a player such as VLC.
+- **The list needs the token**, like the live pictures. The video itself is
+  served at `/recordings/<id>/<lens>.mp4` to whoever knows the id, as with
+  the pictures below.
+- **They are plain MP4 files.** You can copy or delete them by hand; the list
+  shows what is there. Whoever can read the directory can watch them: they
+  are not encrypted.
+- When the hub is stopped or loses power while recording, the file so far
+  is finished at the next start.
+- A person in front of the camera is recorded without being asked. Whether
+  you may point it at a street, a neighbour or a shared entrance is a matter
+  of law, not of settings.
 
 ### Password and behaviour
 
@@ -567,6 +608,8 @@ Default address `0.0.0.0:8080`.
 | `GET /push/key` | whether Web Push is on, and the public key to subscribe with |
 | `GET /cameras` | cameras with live video, and how many lenses each has |
 | `GET /cameras/<id>/<lens>/live` | live video over a WebSocket (H.265 or H.264 in MP4); `?size=small` for the small picture. The first message must be `{"token": "..."}` |
+| `GET /recordings?limit=<n>` | recorded video, newest first; needs the token |
+| `GET /recordings/<id>/<lens>.mp4` | one of them, also in parts (`Range`) |
 | `GET /ws` | WebSocket: a snapshot, then every change |
 | `GET /` | the dashboard |
 | `POST /entities/{id}/command` | sends a command; needs the bearer token |
@@ -766,10 +809,11 @@ internet is down.
   was merely requested: after a tap it says "Warte auf das Gerät" until the
   report arrives. On phones and tablets a bar at the top jumps to a room; a
   green dot marks the rooms where something is on.
-- **Cameras** ("Kameras") shows live pictures; the tab is only there if a
-  camera has them. See the section on cameras above.
+- **Cameras** ("Kameras") shows live pictures and, below them, what was
+  recorded while a person was there; the tab is only there if a camera has
+  live pictures. See the section on cameras above.
 - **Messages** ("Meldungen") lists what the hub has notified about, with
-  pictures. The tab counts what is new since this browser last showed them.
+  pictures and recordings. The tab counts what is new since this browser last showed them.
 - **More** ("Mehr") leads to the automations with their last run, the command
   log and the settings (API token, app, notifications on this device), and shows
   the hub's state.
@@ -935,8 +979,8 @@ curl localhost:8080/status   # everything
 ```
 
 `/health` says `degraded`, with the reason under `problems`, while the
-database cannot be written or the MQTT broker, Zigbee2MQTT, the Somfy bridge
-or the weather service is away. It still answers `200`, so Docker calls the
+database or a recording cannot be written or the MQTT broker, Zigbee2MQTT,
+the Somfy bridge or the weather service is away. It still answers `200`, so Docker calls the
 container healthy: a restart would not help. A single device that is away
 does not count; [device-offline alerts](#device-offline-alerts) are for that.
 

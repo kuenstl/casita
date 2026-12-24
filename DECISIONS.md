@@ -553,3 +553,23 @@ Short notes on design choices, newest last.
 151. **Error texts in `/status` name no secrets**, because reading needs no
     token. The weather service's address carries the home's coordinates and
     is cut out, from the log too.
+152. **All lenses are recorded, whichever saw the person.** The other one may
+    show where they came from, and it costs half a megabit per second. They
+    share one id and are one entry in the list.
+153. **Recordings are files whose names say everything**, without a table in
+    the database. Such a table would have to be kept in step with the disk;
+    this way files can be copied or deleted by hand. The hub deletes only
+    files named the way it names them.
+154. **What is recorded comes from the video kept in memory**, fetched once a
+    second. So it begins before the person appeared, needs no second
+    connection to the camera, and a slow disk does not hold up live video.
+155. **`ffmpeg` copies each finished recording once more**, without decoding.
+    The pieces carry the time since the camera connected, so a player would
+    show hours of nothing first. If that fails, the pieces are kept as they
+    are.
+156. **Recordings are served through `tower-http`'s file service.** Players
+    fetch video in parts and iPhones insist on it. reqwest brings the crate
+    anyway; its file part adds three small ones.
+157. **A browser that cannot play H.265 offers the download**, instead of the
+    hub recording the small picture as well. That one runs only while it is
+    watched and would lack the seconds before the person.
