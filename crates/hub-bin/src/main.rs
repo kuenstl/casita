@@ -322,6 +322,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             .unwrap_or_default()
             .into(),
         allowed_hosts: config.api.allowed_hosts.clone().into(),
+        control_from: config.api.control_from,
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),
         shutdown: shutdown.clone(),
     };

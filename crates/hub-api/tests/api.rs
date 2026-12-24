@@ -9,6 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use hub_api::{AppState, PushInfo, router, serve};
 use hub_core::automation::{AutomationBoard, AutomationStatus};
 use hub_core::command::{ActionKind, CommandGate, CommandRouter};
+use hub_core::config::ControlFrom;
 use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
@@ -88,6 +89,8 @@ async fn app(name: &str) -> TestApp {
             commands: CommandRouter::new(store.clone(), CommandGate::new(true)),
             api_token: None,
             allowed_hosts: Default::default(),
+            // Requests made without a connection have no sender.
+            control_from: ControlFrom::Anywhere,
             automations: AutomationBoard::default(),
             rooms: Default::default(),
             notifier: Default::default(),
@@ -458,6 +461,101 @@ async fn command_needs_the_right_token() {
     }
     let (_, entity) = get(&app, "/entities/fake.dev.plug").await;
     assert_eq!(entity["state"]["on"], false);
+}
+
+/// One request over a real connection from this machine, as `tailscale
+/// serve` makes it. `from` is who that says is asking.
+async fn passed_on(
+    address: std::net::SocketAddr,
+    head: &str,
+    from: Option<&str>,
+    body: &str,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let from = from.map_or(String::new(), |from| format!("X-Forwarded-For: {from}\r\n"));
+    let request = format!(
+        "{head} HTTP/1.1\r\nHost: pi\r\nConnection: close\r\n{from}\
+         Authorization: Bearer s3cret\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn the_token_counts_only_through_tailscale() {
+    let mut app = writable("tailscale-only", false).await;
+    app.state.control_from = ControlFrom::Tailscale;
+    app.state.cameras = [CameraFeeds {
+        id: "door".into(),
+        name: "Haustür".into(),
+        lenses: vec![LensFeeds::default()],
+    }]
+    .into();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(listener, app.state.clone()));
+    let command = format!("POST {PLUG}");
+    let on = r#"{"action": "turn_on"}"#;
+
+    // The home network: everything can be read, nothing done.
+    let lan = Some("192.168.1.9");
+    let health = passed_on(address, "GET /health", lan, "").await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert!(health.contains(r#""control":false"#), "{health}");
+    let entities = passed_on(address, "GET /entities", lan, "").await;
+    assert!(entities.contains("fake.dev.plug"), "{entities}");
+    for (head, body) in [
+        (command.as_str(), on),
+        ("POST /push/test", ""),
+        ("POST /push/subscriptions", "{}"),
+        ("DELETE /push/subscriptions", "{}"),
+    ] {
+        let refused = passed_on(address, head, lan, body).await;
+        assert!(refused.starts_with("HTTP/1.1 403"), "{head}: {refused}");
+        assert!(refused.contains("tailscale_only"), "{head}: {refused}");
+    }
+    let (_, entity) = get(&app, "/entities/fake.dev.plug").await;
+    assert_eq!(entity["state"]["on"], false);
+
+    // Without a known sender the answer is no as well.
+    let body = Some(json!({"action": "turn_on"}));
+    let (status, reply) = send(&app, Method::POST, PLUG, Some("s3cret"), body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reply["code"], "tailscale_only");
+
+    // Live video does not even open.
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let video = |from: &'static str| {
+        let mut request = format!("ws://{address}/cameras/door/1/live")
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("x-forwarded-for", from.parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    assert!(video("192.168.1.9").await.is_err());
+    assert!(video("100.100.1.2").await.is_ok());
+
+    // A machine in the tailnet, with the token.
+    let tailnet = Some("100.100.1.2");
+    let health = passed_on(address, "GET /health", tailnet, "").await;
+    assert!(health.contains(r#""control":true"#), "{health}");
+    let sent = passed_on(address, &command, tailnet, on).await;
+    assert!(sent.starts_with("HTTP/1.1 200"), "{sent}");
+    let (_, entity) = get(&app, "/entities/fake.dev.plug").await;
+    assert_eq!(entity["state"]["on"], true);
+
+    app.trigger.trigger();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -955,6 +1053,53 @@ async fn live_video_needs_the_token_and_begins_at_a_key_frame() {
     let _ = timeout(Duration::from_secs(5), server).await.unwrap();
 }
 
+/// Everything between quotes in `text` that is a path on the hub.
+fn quoted_paths(text: &str) -> Vec<&str> {
+    text.split('"')
+        .filter(|s| s.starts_with('/') && !s.contains(char::is_whitespace))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_service_worker_keeps_all_the_dashboard_needs_to_open() {
+    let app = app("worker").await;
+    let text = async |path: &str| {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = router(app.state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        String::from_utf8_lossy(&body).into_owned()
+    };
+    let worker = text("/sw.js").await;
+    // Filled in by the hub: a browser notices a new version by it.
+    let cache = worker.split("\"casita-shell-").nth(1).unwrap();
+    let fingerprint = cache.split('"').next().unwrap();
+    assert!(
+        fingerprint.len() == 16 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{fingerprint}"
+    );
+
+    let list = worker.split("const SHELL = [").nth(1).unwrap();
+    let kept = quoted_paths(list.split(']').next().unwrap());
+    // One missing file and the browser refuses the whole worker.
+    for path in &kept {
+        text(path).await;
+    }
+    for source in ["/", "/style.css"] {
+        for path in quoted_paths(&text(source).await) {
+            // iOS copies its icon when the app is installed.
+            if path != "/apple-touch-icon.png" {
+                assert!(kept.contains(&path), "{source} needs {path}");
+            }
+        }
+    }
+
+    let manifest: Value = serde_json::from_str(&text("/manifest.webmanifest").await).unwrap();
+    for icon in manifest["icons"].as_array().unwrap() {
+        text(icon["src"].as_str().unwrap()).await;
+    }
+}
+
 #[tokio::test]
 async fn dashboard_files_are_served_with_a_strict_policy() {
     let app = app("web").await;
@@ -968,6 +1113,8 @@ async fn dashboard_files_are_served_with_a_strict_policy() {
         ("/icon.svg", "image/svg+xml"),
         ("/icon-192.png", "image/png"),
         ("/icon-512.png", "image/png"),
+        ("/icon-maskable-512.png", "image/png"),
+        ("/badge-96.png", "image/png"),
         ("/apple-touch-icon.png", "image/png"),
     ] {
         let request = Request::builder().uri(path).body(Body::empty()).unwrap();

@@ -168,8 +168,8 @@ and Home Assistant automations that use the two sensors stop until step 6.
    `.env`. Point dashboards and automations at the new entity ids.
 
 7. **Look at the hub.** Open `http://<pi>:8080`.
-   **The sensors and every Shelly appear with live values, and Settings
-   ("Einstellungen") says "Modus: Nur lesen".** Switch a Shelly at the wall: its tile
+   **The sensors and every Shelly appear with live values, and "Mehr"
+   says "Modus: Nur lesen".** Switch a Shelly at the wall: its tile
    changes within a second. A Shelly that is missing: check
    `docker compose logs casita` for its name; if mDNS does not find it, add
    it under `[[shelly.device]]` in `deploy/casita.toml` and restart casita.
@@ -476,7 +476,7 @@ Each camera becomes two sensors, here `camera.door.person` and
 `camera.door.motion`, which automations can use like any other ("light on
 while a person is at the door"). When a person appears, a notification
 "Person erkannt" with the camera's name and a picture is raised: it is
-listed under Settings in the dashboard, and sent by Web Push if that is
+listed under Messages in the dashboard, and sent by Web Push if that is
 set up (see [Notifications](#notifications)).
 
 - **At most one notification a minute per camera.** Someone walking in and
@@ -609,6 +609,22 @@ WebSocket messages:
 Reading needs no authentication, except for camera pictures. Keep the API on
 your LAN or behind Tailscale.
 
+**The home network may look, but not touch.** The hub accepts the API token
+only through `tailscale serve` (see [Notifications](#notifications)) and from
+programs on its own machine. Over `http://<pi>:8080` everything that needs the
+token, so commands, live video and managing notifications, is refused with
+`403`, code `tailscale_only`, even with the right token: there it would travel
+readable through the network. `control` in `GET /health` says which side a
+client is on. Tailscale Funnel and other reverse proxies on the machine that
+send `X-Forwarded-For` count as outside; one that does not send it would open
+the hub to everyone it serves. If other machines on the network have to send
+commands without Tailscale:
+
+```toml
+[api]
+control_from = "anywhere"   # default: "tailscale"
+```
+
 So that a website open in your browser cannot read the hub, it answers only
 to names that cannot belong to a website: addresses, names without a dot,
 `.local`, `.lan`, `.internal`, `.home.arpa` and Tailscale's `.ts.net`. For
@@ -636,7 +652,8 @@ An entity that can be controlled lists what it accepts in `commands`:
 | Internet radio | `turn_on`, `turn_off`, `toggle`, `play` with optional `preset` and `volume` |
 
 ```sh
-curl -X POST http://pi:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/command \
+# on the Pi; from elsewhere use the https address of `tailscale serve`
+curl -X POST http://localhost:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/command \
   -H "Authorization: Bearer $CASITA_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action": "turn_on"}'
@@ -649,6 +666,7 @@ curl -X POST http://pi:8080/entities/shelly.shelly1pmg4-aabbccddeeff.switch_0/co
 | 200 | | the device accepted the command |
 | 401 | | missing or wrong token |
 | 403 | `read_only` | the hub is read-only |
+| 403 | `tailscale_only` | the token is not accepted from here; use the Tailscale address |
 | 404 | `unknown_entity` | no such entity |
 | 409 | `unavailable` | the device is not reachable right now |
 | 422 | `unsupported`, `invalid` | the entity has no such command, or the body is wrong |
@@ -748,18 +766,27 @@ internet is down.
   they are. Tap an underlined number to see its history (24 hours or 7
   days). The dashboard always shows what the device reported, never what
   was merely requested: after a tap it says "Warte auf das Gerät" until the
-  report arrives.
+  report arrives. On phones and tablets a bar at the top jumps to a room; a
+  green dot marks the rooms where something is on.
 - **Cameras** ("Kameras") shows live pictures; the tab is only there if a
   camera has them. See the section on cameras above.
-- **Automations** lists the rules with their last run, and the command log.
-- **Settings** holds the API token, notifications and the hub's state.
+- **Messages** ("Meldungen") lists what the hub has notified about, with
+  pictures. The tab counts what is new since this browser last showed them.
+- **More** ("Mehr") leads to the automations with their last run, the command
+  log and the settings (API token, app, notifications on this device), and shows
+  the hub's state.
+
+A smoke, gas or water alarm is named at the top of every view.
 
 While `read_only = true` the switches, buttons and sliders show their state
-but cannot be used; Settings names the mode.
+but cannot be used; "Mehr" names the mode.
 
 Without a token the dashboard only shows, and leaves out camera pictures. To
-control devices, enter the value of `CASITA_API_TOKEN` once under Settings;
-it is kept in that browser's local storage.
+control devices, open the dashboard on its Tailscale address and enter the
+value of `CASITA_API_TOKEN` once under Settings ("Mehr", then
+"Einstellungen"); it is kept in that browser's local storage. On the plain home
+network address the dashboard only shows, and neither asks for the token nor
+sends it.
 
 Rooms come from the config file:
 
@@ -778,8 +805,20 @@ order, everything unassigned under "Other". `hidden` takes a device, an
 entity or `*.<key>` for one value on every device. Ids are shown by
 `GET /entities`.
 
-To install it as an app, the dashboard must be opened over HTTPS (see
-below); then use "Install" / "Add to Home Screen" in the browser.
+### As an app
+
+The dashboard can be installed on a phone or computer, with its own icon
+and window. Browsers allow that only over HTTPS: with Tailscale on the Pi,
+`sudo tailscale serve --bg 8080` gives it an address that works (see step 4
+under [Notifications](#notifications)). Open that address, then:
+
+- **Android, Chrome or Edge:** More, Settings, "App installieren".
+- **iPhone or iPad:** in Safari "Teilen", then "Zum Home-Bildschirm".
+
+The app opens from the device, also when the hub cannot be reached; it then
+says so and connects as soon as the hub answers. It shows no old values.
+After an update of the hub it renews itself while nobody is using it: in the
+background, or after a minute without a touch.
 
 ## Notifications
 
@@ -798,7 +837,7 @@ works as for other actions, and both kinds can be mixed in one rule.
 Notifications are sent while `read_only = true` too: they touch no device,
 which makes them a good first test of a rule.
 
-Every notification is stored and listed under Settings in the dashboard.
+Every notification is stored and listed under Messages in the dashboard.
 To also get it on your phone, Web Push must be set up. This is the one part
 of casita that is not local: messages travel through the push service of
 the browser's vendor (Google, Apple, Mozilla, Microsoft). They are
@@ -828,7 +867,7 @@ Without internet they do not arrive.
 
    gives it an address like `https://pi.your-tailnet.ts.net` with a real
    certificate (HTTPS certificates must be enabled for the tailnet).
-5. **On each device** open that address, go to Settings and choose "Turn on
+5. **On each device** open that address, go to More, Settings and choose "Turn on
    notifications", then "Send test notification". On an iPhone or iPad
    (iOS 16.4 or later) first add the dashboard to the Home Screen and open
    it from there; Safari offers no push in a normal tab.
@@ -874,8 +913,9 @@ when it is back. Without it there are none.
 3. Set `CASITA_API_TOKEN` (the Docker setup script generates one) and
    `read_only = false`, then restart. The hub refuses to start writable
    without a token. Enter it in the dashboard on its HTTPS address (see
-   [Notifications](#notifications)): over plain `http://` the token travels
-   readable through your network with every command.
+   [Notifications](#notifications)); on the plain `http://` address the hub
+   does not accept it. If it was ever entered there, make a new one: it
+   travelled readable through your network.
 4. Try one command from the dashboard (or with `curl`) and check the
    command log.
 

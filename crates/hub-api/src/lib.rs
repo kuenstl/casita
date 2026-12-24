@@ -20,11 +20,15 @@
 //!   refuses everything while the hub is read-only.
 //! - `POST` / `DELETE /push/subscriptions`, `POST /push/test` — need the
 //!   bearer token too, but touch no device and work while read-only.
+//!
+//! The token is accepted only through Tailscale, unless `control_from` says
+//! otherwise; see `guard::Access`.
 
 mod guard;
 mod video;
 mod web;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +42,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router, middleware};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{Action, Command, CommandError, CommandRouter};
+use hub_core::config::ControlFrom;
 use hub_core::entity::{Entity, EntityId, Timestamp};
 use hub_core::notify::{EndpointPolicy, Notifier, PushSubscription};
 use hub_core::rooms::Rooms;
@@ -52,6 +57,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, warn};
+
+use guard::Access;
 
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// A client that cannot take a message for this long is dropped.
@@ -78,6 +85,8 @@ pub struct AppState {
     pub api_token: Option<Arc<str>>,
     /// Names the hub goes by besides those that are always accepted.
     pub allowed_hosts: Arc<[String]>,
+    /// From where the token is accepted.
+    pub control_from: ControlFrom,
     pub shutdown: Shutdown,
 }
 
@@ -122,7 +131,8 @@ pub fn router(state: AppState) -> Router {
 /// Serves until shutdown is requested, then lets open requests finish.
 pub async fn serve(listener: TcpListener, state: AppState) -> std::io::Result<()> {
     let shutdown = state.shutdown.clone();
-    axum::serve(listener, router(state))
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.requested().await })
         .await
 }
@@ -177,12 +187,14 @@ fn parse_id(raw: &str) -> Result<EntityId, ApiError> {
     EntityId::parse(raw).map_err(|err| ApiError::BadRequest(err.to_string()))
 }
 
-async fn health(State(app): State<AppState>) -> Json<Value> {
+async fn health(State(app): State<AppState>, access: Access) -> Json<Value> {
     let entities = app.store.list();
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "read_only": app.commands.is_read_only(),
+        // Whether the token is accepted from where this request came.
+        "control": access.control,
         "automations": app.automations.list().len(),
         "entities": entities.len(),
         "available": entities.iter().filter(|e| e.available).count(),
@@ -253,7 +265,26 @@ enum Purpose {
     Notifications,
 }
 
-fn authorize(app: &AppState, headers: &HeaderMap, purpose: Purpose) -> Result<(), ApiError> {
+/// Refuses whoever is somewhere the token is not accepted from. Whether
+/// the token was right is not said.
+fn check_access(access: Access) -> Result<(), ApiError> {
+    if access.control {
+        return Ok(());
+    }
+    Err(ApiError::Command(
+        StatusCode::FORBIDDEN,
+        "tailscale_only",
+        "the token is accepted only through Tailscale; see control_from in the [api] section"
+            .into(),
+    ))
+}
+
+fn authorize(
+    app: &AppState,
+    access: Access,
+    headers: &HeaderMap,
+    purpose: Purpose,
+) -> Result<(), ApiError> {
     let Some(expected) = &app.api_token else {
         return Err(match purpose {
             // No token configured. The hub only starts that way when it is
@@ -267,6 +298,7 @@ fn authorize(app: &AppState, headers: &HeaderMap, purpose: Purpose) -> Result<()
             ),
         });
     };
+    check_access(access)?;
     let given = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -282,10 +314,11 @@ fn authorize(app: &AppState, headers: &HeaderMap, purpose: Purpose) -> Result<()
 async fn post_command(
     State(app): State<AppState>,
     Path(id): Path<String>,
+    access: Access,
     headers: HeaderMap,
     body: Result<Json<Action>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    authorize(&app, &headers, Purpose::Command)?;
+    authorize(&app, access, &headers, Purpose::Command)?;
     let entity = parse_id(&id)?;
     let Json(action) =
         body.map_err(|err| ApiError::Command(err.status(), "invalid", err.body_text()))?;
@@ -326,6 +359,7 @@ async fn list_rooms(State(app): State<AppState>) -> Json<Value> {
 
 async fn list_notifications(
     State(app): State<AppState>,
+    access: Access,
     headers: HeaderMap,
     params: Result<Query<CommandsParams>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
@@ -339,7 +373,7 @@ async fn list_notifications(
             ApiError::Internal
         })?;
     // Whoever has a picture's id can fetch it, so only the token gets ids.
-    if authorize(&app, &headers, Purpose::Notifications).is_err() {
+    if authorize(&app, access, &headers, Purpose::Notifications).is_err() {
         for notification in &mut notifications {
             notification.picture = None;
         }
@@ -400,10 +434,11 @@ fn invalid(message: impl Into<String>) -> ApiError {
 
 async fn push_subscribe(
     State(app): State<AppState>,
+    access: Access,
     headers: HeaderMap,
     body: Result<Json<BrowserSubscription>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    authorize(&app, &headers, Purpose::Notifications)?;
+    authorize(&app, access, &headers, Purpose::Notifications)?;
     let Some(push) = &app.push else {
         return Err(ApiError::Command(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -443,10 +478,11 @@ struct Unsubscribe {
 
 async fn push_unsubscribe(
     State(app): State<AppState>,
+    access: Access,
     headers: HeaderMap,
     body: Result<Json<Unsubscribe>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    authorize(&app, &headers, Purpose::Notifications)?;
+    authorize(&app, access, &headers, Purpose::Notifications)?;
     let Json(body) = body.map_err(|err| invalid(err.body_text()))?;
     let removed = app
         .history
@@ -464,9 +500,10 @@ async fn push_unsubscribe(
 /// Raises a notification, to check that it arrives.
 async fn push_test(
     State(app): State<AppState>,
+    access: Access,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    authorize(&app, &headers, Purpose::Notifications)?;
+    authorize(&app, access, &headers, Purpose::Notifications)?;
     let sent = app
         .notifier
         .send("api", "casita", "Testbenachrichtigung von deinem Hub.");

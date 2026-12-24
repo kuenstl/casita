@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#1c1f1e" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="casita">
   <title>casita</title>
@@ -18,21 +19,37 @@
 </head>
 <body>
   <a class="skip" href="#content">Zum Inhalt springen</a>
-  <header class="top">
-    <a class="brand" href="#home">casita</a>
-    <nav class="tabs" aria-label="Ansichten">
-      <a href="#home" data-view="home"><span>Zuhause</span></a>
-      <a href="#cameras" data-view="cameras" id="tab-cameras" hidden><span>Kameras</span></a>
-      <a href="#automations" data-view="automations"><span>Automatisierungen</span></a>
-      <a href="#settings" data-view="settings"><span>Einstellungen</span></a>
-    </nav>
-    <p class="link" id="link" role="status">Verbinde</p>
+  <header class="top" id="top">
+    <p class="notice alarm" id="alarm" role="alert" hidden></p>
+    <div class="bar">
+      <a class="brand" href="#home">casita</a>
+      <nav class="tabs" aria-label="Ansichten">
+        <a href="#home" data-view="home">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9h-5.5v-5.5h-5V20H4z"/></svg>
+          <span>Zuhause</span>
+        </a>
+        <a href="#cameras" data-view="cameras" id="tab-cameras" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h12v10H3zM15 11l6-3.5v9L15 13"/></svg>
+          <span>Kameras</span>
+        </a>
+        <a href="#messages" data-view="messages">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4"/></svg>
+          <span>Meldungen<span class="sr-only" id="unread-words"></span></span>
+          <b class="count" id="unread" aria-hidden="true" hidden></b>
+        </a>
+        <a href="#more" data-view="more">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          <span>Mehr</span>
+        </a>
+      </nav>
+      <p class="link" id="link" role="status">Verbinde</p>
+    </div>
+    <nav class="room-bar" id="room-bar" aria-label="Räume" hidden></nav>
   </header>
 
   <main id="content" tabindex="-1">
     <section id="view-home" class="view" aria-label="Zuhause">
       <h1 class="sr-only">Zuhause</h1>
-      <p class="notice alarm" id="alarm" role="alert" hidden></p>
       <div class="rooms" id="rooms"><p class="empty">Geräte werden geladen</p></div>
     </section>
 
@@ -42,26 +59,58 @@
       <div id="cameras"></div>
     </section>
 
+    <section id="view-messages" class="view" aria-label="Meldungen" hidden>
+      <h1>Meldungen</h1>
+      <ul class="notes" id="notifications"></ul>
+      <p class="hint after"><a href="#settings">Benachrichtigungen auf diesem Gerät einstellen</a></p>
+    </section>
+
+    <section id="view-more" class="view" aria-label="Mehr" hidden>
+      <h1>Mehr</h1>
+      <ul class="menu">
+        <li><a href="#automations"><strong>Automatisierungen</strong><span>Was der Hub von selbst tut</span></a></li>
+        <li><a href="#log"><strong>Befehlsprotokoll</strong><span>Was wann geschaltet wurde</span></a></li>
+        <li><a href="#settings"><strong>Einstellungen</strong><span>API-Token, App und Benachrichtigungen</span></a></li>
+      </ul>
+
+      <h2>Hub</h2>
+      <dl class="facts" id="facts"></dl>
+    </section>
+
     <section id="view-automations" class="view" aria-label="Automatisierungen" hidden>
+      <a class="back" href="#more">Mehr</a>
       <h1>Automatisierungen</h1>
       <p class="notice" id="dry-run" hidden>Der Hub ist im Nur-Lese-Modus: Automatisierungen protokollieren nur, was sie tun würden. Benachrichtigungen werden trotzdem gesendet.</p>
       <ul class="rules" id="rules"></ul>
-      <h2>Befehlsprotokoll</h2>
+    </section>
+
+    <section id="view-log" class="view" aria-label="Befehlsprotokoll" hidden>
+      <a class="back" href="#more">Mehr</a>
+      <h1>Befehlsprotokoll</h1>
       <div class="scroll"><table class="log stack" id="commands"></table></div>
     </section>
 
     <section id="view-settings" class="view" aria-label="Einstellungen" hidden>
+      <a class="back" href="#more">Mehr</a>
       <h1>Einstellungen</h1>
 
       <h2>Zugriff</h2>
       <p class="hint" id="token-state"></p>
       <form id="token-form" class="row">
-        <label class="grow">API-Token
+        <label class="grow" id="token-entry">API-Token
           <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Wert von CASITA_API_TOKEN">
         </label>
-        <button type="submit" class="primary">Token speichern</button>
+        <button type="submit" class="primary" id="token-save">Token speichern</button>
         <button type="button" id="token-remove">Token entfernen</button>
       </form>
+
+      <div id="install" hidden>
+        <h2>App</h2>
+        <p class="hint" id="install-state"></p>
+        <div class="row">
+          <button type="button" class="primary" id="install-start" hidden>App installieren</button>
+        </div>
+      </div>
 
       <h2>Benachrichtigungen</h2>
       <p class="hint" id="push-state"></p>
@@ -69,10 +118,6 @@
         <button type="button" class="primary" id="push-toggle" hidden></button>
         <button type="button" id="push-test">Testbenachrichtigung senden</button>
       </div>
-      <ul class="notes" id="notifications"></ul>
-
-      <h2>Hub</h2>
-      <dl class="facts" id="facts"></dl>
     </section>
   </main>
 
