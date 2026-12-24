@@ -93,6 +93,14 @@ listen = "0.0.0.0:8080"
 # name = "Bathroom"
 # members = ["z2m.0x00124b00aabbccdd", "shelly.shelly1pmg4-aabbccddeeff"]
 
+# Covers that move together, with one control at the top of the dashboard.
+# A member is a single cover or a device (all its covers); a cover may be in
+# several groups and stays in its room.
+#
+# [[group]]
+# name = "1. Stock"
+# members = ["shelly.shelly2pmg4-aabbccddeeff", "somfy.somfy.shade_1"]
+
 # Values you never want to see on the dashboard: a device, an entity, or
 # *.<key> for one value on every device.
 #

@@ -573,3 +573,8 @@ Short notes on design choices, newest last.
 157. **A browser that cannot play H.265 offers the download**, instead of the
     hub recording the small picture as well. That one runs only while it is
     watched and would lack the seconds before the person.
+158. **A group of covers is a list in the config, moved by the dashboard.** It
+    sends each cover the command its own tile would send, so checks, the
+    audit log and error messages stay the same and the API needs no second
+    way to reach a device. Groups are separate from rooms because a floor
+    spans several rooms, and a cover may be in more than one group.

@@ -602,7 +602,7 @@ Default address `0.0.0.0:8080`.
 | `GET /entities/{id}/history?from=&to=&limit=` | state changes, oldest first |
 | `GET /commands?limit=` | audit log of command attempts, newest first |
 | `GET /automations` | each automation, how often and when it last fired |
-| `GET /rooms` | entities grouped into rooms, as the dashboard shows them |
+| `GET /rooms` | entities grouped into rooms, as the dashboard shows them, and `groups` of covers it moves together |
 | `GET /notifications?limit=` | notifications, newest first; `picture` ids only with the token |
 | `GET /pictures/{id}` | the JPEG that came with a notification; no token, the id is the secret |
 | `GET /push/key` | whether Web Push is on, and the public key to subscribe with |
@@ -846,6 +846,25 @@ entity; naming an entity wins over naming its device. Rooms appear in file
 order, everything unassigned under "Other". `hidden` takes a device, an
 entity or `*.<key>` for one value on every device. Ids are shown by
 `GET /entities`.
+
+**One control for several shutters**, for example a whole floor:
+
+```toml
+[[group]]
+name = "1. Stock"
+members = ["shelly.shelly2pmg4-aabbccddeeff", "somfy.somfy.shade_1", "somfy.somfy.shade_2"]
+```
+
+Each group appears at the top of the dashboard with open, stop and close, and
+says how many of its covers are closed. A member is a single cover or a device
+(all its covers; `somfy.somfy` would be every shade of the bridge, awnings
+included). A cover may be in several groups and keeps its own tile in its room.
+Every cover gets its own command, so one that cannot be reached does not hold
+up the others; the dashboard names it. This lists the covers the hub knows:
+
+```sh
+curl -s localhost:8080/entities | jq -r '.[] | select(.kind == "cover") | "\(.id)  \(.name)"'
+```
 
 ### As an app
 

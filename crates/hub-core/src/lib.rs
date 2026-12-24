@@ -6,6 +6,7 @@ pub mod body;
 pub mod command;
 pub mod config;
 pub mod entity;
+pub mod groups;
 pub mod notify;
 pub mod record;
 pub mod recordings;

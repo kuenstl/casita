@@ -487,6 +487,16 @@ main {
   padding: 0 1.25rem 2rem;
 }
 
+/* Covers moved together, above the rooms they are in. */
+.groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(20rem, 100%), 1fr));
+  gap: 1.5rem 3rem;
+  margin: 0 1.25rem;
+  padding: 1.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
 .room {
   min-width: 0;
   padding: 1.5rem 0 1.25rem;
@@ -522,6 +532,10 @@ main {
 @media (min-width: 46rem) {
   .rooms {
     padding: 0.5rem 2rem 3rem;
+  }
+
+  .groups {
+    margin: 0 2rem;
   }
 
   /* Side by side, only the space keeps them apart. */

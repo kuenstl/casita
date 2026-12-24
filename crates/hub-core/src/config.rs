@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::groups::{GroupConfig, Groups};
 use crate::recordings::Recordings;
 use crate::rooms::{DashboardConfig, RoomConfig, Rooms};
 
@@ -99,6 +100,9 @@ pub struct Config {
     /// `[[room]]` tables: how the dashboard groups entities.
     #[serde(default, rename = "room")]
     pub rooms: Vec<RoomConfig>,
+    /// `[[group]]` tables: covers the dashboard moves with one control.
+    #[serde(default, rename = "group")]
+    pub groups: Vec<GroupConfig>,
     #[serde(default)]
     pub dashboard: DashboardConfig,
     #[serde(default)]
@@ -536,6 +540,11 @@ impl Config {
         Rooms::new(&self.rooms, &self.dashboard)
     }
 
+    /// The covers that the dashboard moves together.
+    pub fn groups(&self) -> Result<Groups, String> {
+        Groups::new(&self.groups)
+    }
+
     /// Where recorded video is kept, and how much of it.
     pub fn recordings(&self) -> Recordings {
         let config = &self.recordings;
@@ -747,6 +756,7 @@ impl Config {
         }
 
         self.rooms().map_err(ConfigError::Invalid)?;
+        self.groups().map_err(ConfigError::Invalid)?;
 
         let notifications = &self.notifications;
         if let Some(contact) = &notifications.contact
@@ -1120,6 +1130,17 @@ mod tests {
         config.rooms().unwrap();
         assert!(invalid_message("[[room]]\nname = \"\"").contains("room name"));
         assert!(invalid_message("[[room]]\nname = \"A\"\nmembers = [\"x\"]").contains("neither"));
+    }
+
+    #[test]
+    fn groups_are_validated() {
+        let config =
+            parse("[[group]]\nname = \"First floor\"\nmembers = [\"somfy.somfy.shade_1\"]")
+                .unwrap();
+        assert_eq!(config.groups.len(), 1);
+        config.groups().unwrap();
+        assert!(invalid_message("[[group]]\nname = \"A\"\nmembers = []").contains("no members"));
+        assert!(invalid_message("[[group]]\nname = \"A\"").contains("members"));
     }
 
     #[test]
