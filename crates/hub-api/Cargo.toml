@@ -13,6 +13,7 @@ axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

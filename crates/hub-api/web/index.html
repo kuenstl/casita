@@ -57,6 +57,12 @@
       <h1>Kameras</h1>
       <p class="notice" id="cameras-notice" hidden></p>
       <div id="cameras"></div>
+      <div id="recorded" hidden>
+        <h2>Aufnahmen</h2>
+        <p class="hint">Solange eine Kamera eine Person sieht, dazu einige Sekunden davor und danach.</p>
+        <ul class="menu clips" id="recordings"></ul>
+        <div class="row"><button type="button" id="recordings-more" hidden>Ältere anzeigen</button></div>
+      </div>
     </section>
 
     <section id="view-messages" class="view" aria-label="Meldungen" hidden>
@@ -138,6 +144,20 @@
       <summary>Als Tabelle anzeigen</summary>
       <div class="scroll"><table class="log" id="chart-rows"></table></div>
     </details>
+  </dialog>
+
+  <dialog id="clip" aria-labelledby="clip-title">
+    <header>
+      <div>
+        <h2 id="clip-title"></h2>
+        <p class="now" id="clip-when"></p>
+      </div>
+      <button type="button" id="clip-close">Schließen</button>
+    </header>
+    <div class="ranges" role="group" aria-label="Linse" id="clip-lenses" hidden></div>
+    <video id="clip-video" controls playsinline aria-labelledby="clip-title clip-when"></video>
+    <p class="hint" id="clip-note" role="status" hidden></p>
+    <p class="hint"><a id="clip-save">Aufnahme herunterladen</a></p>
   </dialog>
 
   <div class="toast" id="toast" role="alert" hidden>

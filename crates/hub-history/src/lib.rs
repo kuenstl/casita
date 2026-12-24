@@ -135,18 +135,27 @@ impl History {
         for statement in SCHEMA {
             sqlx::query(*statement).execute(&pool).await?;
         }
-        // Databases from before notifications could carry a picture.
+        // Databases from before notifications could carry these.
         let columns = sqlx::query("SELECT name FROM pragma_table_info('notifications')")
             .fetch_all(&pool)
             .await?;
-        let has_picture = columns.iter().any(|row| {
-            row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "picture")
-        });
-        if !has_picture {
-            sqlx::query("ALTER TABLE notifications ADD COLUMN picture TEXT")
-                .execute(&pool)
-                .await?;
+        for (column, add) in [
+            (
+                "picture",
+                "ALTER TABLE notifications ADD COLUMN picture TEXT",
+            ),
+            (
+                "recording",
+                "ALTER TABLE notifications ADD COLUMN recording TEXT",
+            ),
+        ] {
+            let there = columns.iter().any(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|name| name == column)
+            });
+            if !there {
+                sqlx::query(add).execute(&pool).await?;
+            }
         }
         Ok(Self { pool })
     }
@@ -285,13 +294,15 @@ impl History {
         notification: &Notification,
     ) -> Result<(), HistoryError> {
         sqlx::query(
-            "INSERT INTO notifications (ts, source, title, body, picture) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO notifications (ts, source, title, body, picture, recording)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(notification.at.millis())
         .bind(&notification.source)
         .bind(&notification.title)
         .bind(&notification.body)
         .bind(&notification.picture)
+        .bind(&notification.recording)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -340,7 +351,7 @@ impl History {
         let limit = limit.unwrap_or(50).clamp(1, MAX_LIMIT);
         let rows = sqlx::query(
             // A picture that has been dropped since is not offered.
-            "SELECT ts, source, title, body,
+            "SELECT ts, source, title, body, recording,
                     (SELECT id FROM pictures WHERE id = notifications.picture) AS picture
              FROM notifications ORDER BY seq DESC LIMIT ?",
         )
@@ -355,6 +366,7 @@ impl History {
                     title: row.try_get("title")?,
                     body: row.try_get("body")?,
                     picture: row.try_get("picture")?,
+                    recording: row.try_get("recording")?,
                     picture_data: None,
                 })
             })
@@ -939,6 +951,7 @@ mod tests {
             title: "Person erkannt".into(),
             body: "Einfahrt".into(),
             picture: picture.map(str::to_owned),
+            recording: None,
             picture_data: None,
         };
         for n in 0..=MAX_PICTURES {
@@ -984,7 +997,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_older_database_gains_the_picture_column() {
+    async fn an_older_database_gains_the_columns_for_pictures_and_recordings() {
         let db = TempDb::new();
         {
             // The table as it was before pictures.
@@ -1032,6 +1045,7 @@ mod tests {
                     title: "casita".into(),
                     body: body.into(),
                     picture: None,
+                    recording: Some(body.repeat(2)),
                     picture_data: None,
                 })
                 .await
@@ -1040,6 +1054,7 @@ mod tests {
         let listed = history.notifications(None).await.unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].body, "second");
+        assert_eq!(listed[0].recording.as_deref(), Some("secondsecond"));
         assert_eq!(history.notifications(Some(1)).await.unwrap().len(), 1);
         assert_eq!(history.purge_before(Timestamp(150)).await.unwrap(), 1);
         assert_eq!(history.notifications(None).await.unwrap()[0].body, "second");

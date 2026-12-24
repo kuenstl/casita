@@ -18,6 +18,7 @@ use hub_core::config::{
 };
 use hub_core::notify::Notifier;
 use hub_core::record::Recorder;
+use hub_core::recordings::Recordings;
 use hub_core::shutdown::{self, Shutdown};
 use hub_core::store::StateStore;
 use hub_history::History;
@@ -166,6 +167,24 @@ async fn wait_for_signal() -> Result<&'static str> {
     })
 }
 
+/// Deletes old recordings, now and every hour.
+async fn purge_recordings(recordings: Recordings, shutdown: Shutdown) {
+    let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        tokio::select! {
+            () = shutdown.requested() => return,
+            _ = hourly.tick() => {}
+        }
+        let recordings = recordings.clone();
+        let purge = move || recordings.purge(hub_core::entity::Timestamp::now());
+        match tokio::task::spawn_blocking(purge).await {
+            Ok(Ok(0)) | Err(_) => {}
+            Ok(Ok(files)) => info!(files, "old recordings deleted"),
+            Ok(Err(err)) => warn!("cannot delete old recordings: {err}"),
+        }
+    }
+}
+
 async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown) -> Result<()> {
     let gate = CommandGate::new(config.read_only);
     if gate.is_read_only() {
@@ -269,6 +288,27 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         });
     }
 
+    let recordings = config.recordings();
+    if config.cameras.iter().any(|camera| camera.records()) {
+        let dir = recordings.dir();
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create the directory for recordings {}", dir.display()))?;
+        info!(
+            path = %dir.display(),
+            keep_days = config.recordings.keep_days,
+            max_gb = config.recordings.max_gb,
+            "video is recorded while a person is seen"
+        );
+    }
+    // Also when nothing is recorded any more: what is there still expires.
+    {
+        let (recordings, shutdown) = (recordings.clone(), shutdown.clone());
+        tasks.spawn(async move {
+            purge_recordings(recordings, shutdown).await;
+            "recordings"
+        });
+    }
+
     // Made before the API, which hands out its video, but started later.
     let camera_adapter = if config.cameras.is_empty() {
         None
@@ -288,6 +328,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
                     user: camera.user.clone(),
                     notify: camera.notify,
                     lenses: camera.lenses,
+                    record: camera.record,
                 })
                 .collect(),
             password: config
@@ -295,6 +336,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
                 .as_ref()
                 .map(|password| password.expose().to_owned())
                 .unwrap_or_default(),
+            recordings: Some(recordings.clone()),
             ..CameraOptions::default()
         };
         Some(
@@ -321,6 +363,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             .map(CameraAdapter::feeds)
             .unwrap_or_default()
             .into(),
+        recordings,
         allowed_hosts: config.api.allowed_hosts.clone().into(),
         control_from: config.api.control_from,
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),

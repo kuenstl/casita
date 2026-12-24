@@ -44,6 +44,11 @@ enabled = false
 # notify = true
 # protocol = "app"   # for cameras that only answer to the DMSS app (port 37777); pictures need ffmpeg
 # lenses = 2         # with "app": how many lenses the camera has
+# record = true      # with "app": record video while a person is seen
+#
+# [recordings]
+# keep_days = 14     # older ones are deleted
+# max_gb = 10        # beyond this, the oldest are deleted
 
 [shelly]
 enabled = true

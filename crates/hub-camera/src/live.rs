@@ -41,6 +41,17 @@ struct Kept {
     /// With the time each arrived. The first one starts with a key frame.
     pieces: VecDeque<(Instant, Piece)>,
     bytes: usize,
+    /// Which connection this is.
+    connection: u64,
+    /// How many pieces there have been, with those dropped since.
+    taken: u64,
+}
+
+/// How far somebody has read in what is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cursor {
+    connection: u64,
+    taken: u64,
 }
 
 impl Kept {
@@ -50,6 +61,7 @@ impl Kept {
             Part::Init(init) => {
                 *self = Self {
                     init,
+                    connection: self.connection + 1,
                     ..Self::default()
                 }
             }
@@ -59,6 +71,7 @@ impl Kept {
                 }
                 self.bytes += piece.bytes.len();
                 self.pieces.push_back((now, piece));
+                self.taken += 1;
                 self.trim(now);
             }
         }
@@ -80,6 +93,48 @@ impl Kept {
             self.pieces.clear();
             self.bytes = 0;
         }
+    }
+
+    fn cursor(&self) -> Cursor {
+        Cursor {
+            connection: self.connection,
+            taken: self.taken,
+        }
+    }
+
+    /// The video from `since` on, or a little earlier because it has to
+    /// start with a key frame: as the beginning of an MP4 file, with the
+    /// time its first piece arrived. `None` without any video since then.
+    fn since(&self, since: Instant) -> Option<(Vec<u8>, Instant, Cursor)> {
+        // The camera may have been away for hours.
+        if self.pieces.back()?.0 < since {
+            return None;
+        }
+        let start = self
+            .pieces
+            .iter()
+            .rposition(|(arrived, piece)| piece.key && *arrived <= since)
+            .unwrap_or(0);
+        let mut file = self.init.bytes.to_vec();
+        for (_, piece) in self.pieces.range(start..) {
+            file.extend_from_slice(&piece.bytes);
+        }
+        Some((file, self.pieces[start].0, self.cursor()))
+    }
+
+    /// What has arrived after `cursor`. `None` when it does not follow on
+    /// what was there: another connection, or pieces dropped in between.
+    fn after(&self, cursor: Cursor) -> Option<(Vec<u8>, Cursor)> {
+        let new = usize::try_from(self.taken.checked_sub(cursor.taken)?).ok()?;
+        if cursor.connection != self.connection {
+            return None;
+        }
+        let start = self.pieces.len().checked_sub(new)?;
+        let mut bytes = Vec::new();
+        for (_, piece) in self.pieces.range(start..) {
+            bytes.extend_from_slice(&piece.bytes);
+        }
+        Some((bytes, self.cursor()))
     }
 
     /// The newest video from its last key frame on, as an MP4 file, and
@@ -185,6 +240,16 @@ impl Lens {
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`Kept::since`].
+    pub fn kept_since(&self, since: Instant) -> Option<(Vec<u8>, Instant, Cursor)> {
+        self.kept().since(since)
+    }
+
+    /// See [`Kept::after`].
+    pub fn kept_after(&self, cursor: Cursor) -> Option<(Vec<u8>, Cursor)> {
+        self.kept().after(cursor)
     }
 
     /// One JPEG of the newest frame. While the video is away, the camera
@@ -397,6 +462,56 @@ mod tests {
             kept.take(part, now);
         }
         assert!(kept.pieces.is_empty() && kept.bytes == 0);
+    }
+
+    #[test]
+    fn a_recording_begins_at_a_key_frame_and_goes_on_without_a_gap() {
+        let start = Instant::now();
+        let at = |piece: u32| start + Duration::from_millis(500) * piece;
+        let mut kept = Kept::default();
+        let take = |kept: &mut Kept, bytes: &[u8], now| {
+            for part in cut(bytes) {
+                kept.take(part, now);
+            }
+        };
+        assert!(kept.since(start).is_none());
+        take(&mut kept, &init(), start);
+        // Of different sizes, to tell them apart; a key frame in every fourth.
+        let piece = |n: u32| piece(n.is_multiple_of(4), 7, n as usize);
+        for n in 0..10 {
+            take(&mut kept, &piece(n), at(n));
+        }
+        let joined = |pieces: std::ops::Range<u32>| pieces.flat_map(piece).collect::<Vec<_>>();
+        let (file, began, cursor) = kept.since(at(6)).unwrap();
+        assert_eq!(file, [init(), joined(4..10)].concat());
+        assert_eq!(began, at(4));
+        // Longer ago than anything there is.
+        assert_eq!(
+            kept.since(start - Duration::from_millis(1)).unwrap().0,
+            [init(), joined(0..10)].concat()
+        );
+        // The camera has been away since.
+        assert!(kept.since(at(10)).is_none());
+
+        assert_eq!(kept.after(cursor), Some((Vec::new(), cursor)));
+        for n in 10..13 {
+            take(&mut kept, &piece(n), at(n));
+        }
+        let (bytes, cursor) = kept.after(cursor).unwrap();
+        assert_eq!(bytes, joined(10..13));
+        // Nobody looked for so long that some are gone.
+        for n in 13..100 {
+            take(&mut kept, &piece(n), at(n));
+        }
+        assert_eq!(kept.after(cursor), None);
+        // A new connection, even with as many pieces.
+        let (_, _, cursor) = kept.since(at(99)).unwrap();
+        take(&mut kept, &init(), at(100));
+        assert_eq!(kept.after(cursor), None);
+        for n in 0..100 {
+            take(&mut kept, &piece(n), at(100 + n));
+        }
+        assert_eq!(kept.after(cursor), None);
     }
 
     #[test]

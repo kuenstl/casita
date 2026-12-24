@@ -28,6 +28,10 @@ pub struct Notification {
     /// Given when the notification is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
+    /// Id of the video being recorded of it. It can be watched once it is
+    /// finished, and until it is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<String>,
     /// The picture itself (a JPEG) on its way to being stored.
     #[serde(skip)]
     pub picture_data: Option<Arc<[u8]>>,
@@ -68,35 +72,28 @@ impl Default for Notifier {
 
 impl Notifier {
     pub fn send(&self, source: &str, title: &str, body: &str) -> Notification {
-        self.raise(source, title, body, None)
+        self.send_with(source, title, body, None, None)
     }
 
-    /// Like [`Notifier::send`], with a JPEG picture. A picture that is
-    /// not a JPEG or is too large is left out; the text still goes.
-    pub fn send_with_picture(
+    /// Like [`Notifier::send`], with a JPEG picture and the id of a
+    /// recording. A picture that is not a JPEG or is too large is left out;
+    /// the text still goes.
+    pub fn send_with(
         &self,
         source: &str,
         title: &str,
         body: &str,
-        jpeg: Vec<u8>,
+        jpeg: Option<Vec<u8>>,
+        recording: Option<String>,
     ) -> Notification {
-        let picture = is_storable_jpeg(&jpeg).then(|| Arc::from(jpeg));
-        self.raise(source, title, body, picture)
-    }
-
-    fn raise(
-        &self,
-        source: &str,
-        title: &str,
-        body: &str,
-        picture_data: Option<Arc<[u8]>>,
-    ) -> Notification {
+        let picture_data = jpeg.filter(|jpeg| is_storable_jpeg(jpeg)).map(Arc::from);
         let notification = Notification {
             at: Timestamp::now(),
             source: source.to_owned(),
             title: clip(title, MAX_TITLE_CHARS),
             body: clip(body, MAX_BODY_CHARS),
             picture: None,
+            recording,
             picture_data,
         };
         // Nobody listening is fine (tests, shutdown).

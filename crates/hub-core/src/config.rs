@@ -3,9 +3,11 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::recordings::Recordings;
 use crate::rooms::{DashboardConfig, RoomConfig, Rooms};
 
 pub const ENV_MQTT_PASSWORD: &str = "CASITA_MQTT_PASSWORD";
@@ -82,6 +84,8 @@ pub struct Config {
     /// Filled from `CASITA_CAMERA_PASSWORD`, never from the file.
     #[serde(skip)]
     pub camera_password: Option<Secret>,
+    #[serde(default)]
+    pub recordings: RecordingsConfig,
     #[serde(default)]
     pub history: HistoryConfig,
     #[serde(default)]
@@ -208,6 +212,10 @@ pub struct CameraConfig {
     /// where the protocol offers one).
     #[serde(default = "default_true")]
     pub notify: bool,
+    /// Whether video is recorded while a person is seen. Only where video
+    /// runs all the time: `protocol = "app"` and at least one lens.
+    #[serde(default = "default_true")]
+    pub record: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -226,6 +234,44 @@ impl CameraConfig {
     pub fn device_id(&self) -> &str {
         self.id.as_deref().unwrap_or(&self.name)
     }
+
+    /// Whether anything is recorded.
+    pub fn records(&self) -> bool {
+        self.record && self.protocol == CameraProtocol::App && self.lenses > 0
+    }
+}
+
+/// Video recorded while a camera sees a person.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingsConfig {
+    /// The directory they are kept in. By default `recordings` next to the
+    /// history database.
+    pub path: Option<PathBuf>,
+    /// Older ones are deleted.
+    #[serde(default = "default_keep_days")]
+    pub keep_days: u32,
+    /// Beyond this, the oldest are deleted (1 GB is 1000 MB).
+    #[serde(default = "default_max_gb")]
+    pub max_gb: u32,
+}
+
+impl Default for RecordingsConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            keep_days: default_keep_days(),
+            max_gb: default_max_gb(),
+        }
+    }
+}
+
+fn default_keep_days() -> u32 {
+    14
+}
+
+fn default_max_gb() -> u32 {
+    10
 }
 
 fn default_camera_user() -> String {
@@ -490,6 +536,20 @@ impl Config {
         Rooms::new(&self.rooms, &self.dashboard)
     }
 
+    /// Where recorded video is kept, and how much of it.
+    pub fn recordings(&self) -> Recordings {
+        let config = &self.recordings;
+        let dir = match &config.path {
+            Some(path) => path.clone(),
+            None => self.history.path.with_file_name("recordings"),
+        };
+        Recordings::new(
+            &dir,
+            Duration::from_secs(u64::from(config.keep_days) * 86_400),
+            u64::from(config.max_gb) * 1_000_000_000,
+        )
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
 
@@ -713,6 +773,13 @@ impl Config {
         if self.history.retention_days == 0 {
             return invalid("history.retention_days must be at least 1".into());
         }
+        if self.recordings.keep_days == 0 || self.recordings.max_gb == 0 {
+            return invalid(
+                "recordings.keep_days and recordings.max_gb must be at least 1; \
+                 set record = false at the camera to record nothing"
+                    .into(),
+            );
+        }
         if self.history.path.as_os_str().is_empty() {
             return invalid("history.path must not be empty".into());
         }
@@ -757,6 +824,33 @@ mod tests {
         assert!(!config.shelly.enabled);
         assert_eq!(config.log.level, LogLevel::Info);
         assert_eq!(config.api.listen.port(), 8080);
+    }
+
+    #[test]
+    fn recordings_go_next_to_the_history_unless_said_otherwise() {
+        let config = parse("[history]\npath = \"/data/casita.db\"").unwrap();
+        assert_eq!(config.recordings().dir(), Path::new("/data/recordings"));
+        assert_eq!(
+            (config.recordings.keep_days, config.recordings.max_gb),
+            (14, 10)
+        );
+        let config = parse("[recordings]\npath = \"/mnt/usb\"\nkeep_days = 3").unwrap();
+        assert_eq!(config.recordings().dir(), Path::new("/mnt/usb"));
+        assert!(invalid_message("[recordings]\nmax_gb = 0").contains("max_gb"));
+
+        for (extra, records) in [
+            ("protocol = \"app\"", true),
+            ("protocol = \"app\"\nlenses = 0", false),
+            ("protocol = \"app\"\nrecord = false", false),
+            ("", false),
+        ] {
+            let text = format!("[[camera]]\nname = \"Door\"\nhost = \"cam\"\n{extra}");
+            let config = Config::parse(&text, |name| {
+                (name == ENV_CAMERA_PASSWORD).then(|| "x".into())
+            })
+            .unwrap();
+            assert_eq!(config.cameras[0].records(), records, "{extra}");
+        }
     }
 
     #[test]
