@@ -18,6 +18,8 @@ pub struct DeviceMeta {
     pub model: Option<String>,
     pub generation: u64,
     pub auth_required: bool,
+    /// Whether `name` is from the hub's config instead of the device.
+    pub renamed: bool,
 }
 
 impl DeviceMeta {
@@ -36,8 +38,15 @@ impl DeviceMeta {
                 .get("auth_en")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            renamed: false,
             id,
         })
+    }
+
+    /// Uses the name from the hub's config instead of the device's own.
+    pub fn rename(&mut self, name: &str) {
+        name.clone_into(&mut self.name);
+        self.renamed = true;
     }
 
     fn device_info(&self) -> DeviceInfo {
@@ -234,11 +243,18 @@ pub fn build_entities(
             }
             format!("{label} {index}")
         };
+        // With one cover, "Schlafzimmer Rollladen" says it all; the name the
+        // device has for that cover would only repeat it.
+        let only_one = status
+            .keys()
+            .filter(|other| other.split_once(':').is_some_and(|(k, _)| k == kind))
+            .count()
+            == 1;
         let label = config
             .get(component)
             .and_then(|c| c.get("name"))
             .and_then(Value::as_str)
-            .filter(|name| !name.trim().is_empty())
+            .filter(|name| !name.trim().is_empty() && !(meta.renamed && only_one))
             .map_or(default_label, str::to_owned);
         let component = component.clone();
 
@@ -437,6 +453,7 @@ mod tests {
                 model: Some("S4SW-001X8EU".into()),
                 generation: 4,
                 auth_required: false,
+                renamed: false,
             }
         );
         assert_eq!(DeviceMeta::parse(&json!({"name": "no id"})), None);
@@ -515,6 +532,24 @@ mod tests {
             state(&entities, "switch_0_energy", &status),
             number(110.046)
         );
+    }
+
+    #[test]
+    fn a_name_from_the_config_replaces_the_devices_names() {
+        let (mut meta, config, mut status) = plus1pm();
+        meta.rename("Heizung");
+        let name = |status: &Map<String, Value>, key: &str| {
+            let entities = build_entities(&meta, &config, status);
+            let entity = entities.iter().find(|e| e.info.id.key() == key).unwrap();
+            assert_eq!(entity.info.device.name, "Heizung");
+            entity.info.name.clone()
+        };
+        assert_eq!(name(&status, "switch_0"), "Heizung Switch 0");
+        assert_eq!(name(&status, "switch_0_power"), "Heizung Switch 0 power");
+
+        // With two switches their names are what tells them apart.
+        status.insert("switch:1".into(), json!({"id": 1, "output": false}));
+        assert_eq!(name(&status, "switch_0"), "Heizung Switch Test Name 0");
     }
 
     #[test]

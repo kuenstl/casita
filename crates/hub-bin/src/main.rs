@@ -440,6 +440,12 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
                 .iter()
                 .map(|d| d.host.clone())
                 .collect(),
+            names: config
+                .shelly
+                .devices
+                .iter()
+                .filter_map(|d| Some((d.host.clone(), d.name.as_ref()?.trim().to_owned())))
+                .collect(),
             password: config
                 .shelly
                 .password

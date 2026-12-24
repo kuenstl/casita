@@ -1,6 +1,7 @@
 //! One WebSocket session with one device: identify, sync, then follow
 //! notifications until the connection dies or the hub shuts down.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,11 +106,20 @@ impl SessionError {
 pub struct SessionContext {
     pub store: StateStore,
     pub password: Option<String>,
+    /// Names from the config file, by [`name_key`] of the address.
+    pub names: HashMap<String, String>,
     pub recorder: Option<Arc<Recorder>>,
     pub timing: Timing,
     pub shutdown: Shutdown,
     /// Our name on the wire; devices address notifications to it.
     pub src: String,
+}
+
+/// An address without the default port, so that `192.168.1.50` in the config
+/// and `192.168.1.50:80` from discovery are the same device.
+pub fn name_key(address: &str) -> String {
+    let address = address.trim();
+    address.strip_suffix(":80").unwrap_or(address).to_owned()
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -369,8 +379,11 @@ pub async fn run_session(
     };
 
     let info = connection.call(Method::GetDeviceInfo).await?;
-    let meta =
+    let mut meta =
         DeviceMeta::parse(&info).ok_or(SessionError::BadReply(Method::GetDeviceInfo.as_str()))?;
+    if let Some(name) = ctx.names.get(&name_key(address)) {
+        meta.rename(name);
+    }
     claim(&meta)?;
     on_identified(&meta);
     let mut mirror = Mirror::sync(&mut connection, meta).await?;
@@ -428,5 +441,16 @@ pub async fn run_session(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_found_with_and_without_the_default_port() {
+        assert_eq!(name_key("192.168.1.50:80"), name_key("192.168.1.50"));
+        assert_ne!(name_key("192.168.1.50:8080"), name_key("192.168.1.50"));
     }
 }

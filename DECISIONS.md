@@ -487,3 +487,7 @@ Short notes on design choices, newest last.
     License, next to it in `web/`). It is narrow enough for German words
     and looks the same on every device; still nothing is loaded from
     elsewhere. Letters outside the Latin subset use the system's font.
+135. **A Shelly can be named in the config file** instead of on the device,
+    because a read-only hub must not write to it. If the device has just one
+    switch or cover, the device's own name for that is dropped too, so the
+    dashboard says "Schlafzimmer Rollladen" once.
