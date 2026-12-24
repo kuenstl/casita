@@ -487,3 +487,6 @@ Short notes on design choices, newest last.
     License, next to it in `web/`). It is narrow enough for German words
     and looks the same on every device; still nothing is loaded from
     elsewhere. Letters outside the Latin subset use the system's font.
+135. **On a read-only hub the controls are read-only too**, instead of a
+    notice above the rooms and an error after each tap. Settings still
+    names the mode, and Automations still says that rules only log.

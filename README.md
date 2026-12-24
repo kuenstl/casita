@@ -168,8 +168,8 @@ and Home Assistant automations that use the two sensors stop until step 6.
    `.env`. Point dashboards and automations at the new entity ids.
 
 7. **Look at the hub.** Open `http://<pi>:8080`.
-   **The sensors and every Shelly appear with live values, and the page
-   says the hub is read-only.** Switch a Shelly at the wall: its tile
+   **The sensors and every Shelly appear with live values, and Settings
+   ("Einstellungen") says "Modus: Nur lesen".** Switch a Shelly at the wall: its tile
    changes within a second. A Shelly that is missing: check
    `docker compose logs casita` for its name; if mDNS does not find it, add
    it under `[[shelly.device]]` in `deploy/casita.toml` and restart casita.
@@ -750,6 +750,9 @@ internet is down.
   camera has them. See the section on cameras above.
 - **Automations** lists the rules with their last run, and the command log.
 - **Settings** holds the API token, notifications and the hub's state.
+
+While `read_only = true` the switches, buttons and sliders show their state
+but cannot be used; Settings names the mode.
 
 Without a token the dashboard only shows, and leaves out camera pictures. To
 control devices, enter the value of `CASITA_API_TOKEN` once under Settings;
