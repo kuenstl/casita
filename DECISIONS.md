@@ -455,24 +455,22 @@ Short notes on design choices, newest last.
 125. **Video connects only while the event connection is logged in.** That
     one tries a wrong password every 10 minutes; `ffmpeg` for each lens on
     top of it could lock the account.
-126. **Every room is a painted wall, and there are no cards.** User's wish
-    for a design that looks less machine-made. One card per value made a
-    plug with six readings seven equal boxes. Now a device is one entry
-    with its readings under it, straight on the room's colour. There are
-    six paints, given out in the order of `casita.toml`, and grey for what
-    is in no room. The frame around the rooms, the automations and the
-    settings stay black and white, so colour always means a room. Red is
-    not a paint: it is kept for danger (decision 89).
-127. **What is on lights its part of the wall.** By day it goes nearly
-    white, at night it shows the full paint on a dark wall. The switch and
-    the word "Ein" say the same without colour.
+126. **The dashboard is light and quiet, without cards.** User's wish. One
+    card per value made a plug with six readings seven equal boxes. Now a
+    device is one entry with its readings under it, and rooms are kept
+    apart by space and a thin line. Rooms painted in bright colours came
+    too close to the household's other app; rooms in dark colours were
+    rejected as too dark and too colourful.
+127. **Colour is information.** Green is on, red is danger (decision 89),
+    and nothing else has a colour. The switch and the word "Ein" say "on"
+    without it.
 128. **The icons are gone** (replaces decision 88). Next to "Temperatur
     21,5 °C" a thermometer says nothing. The one drawing left carries a
     value: a window with its blind as far down as the cover reports.
 129. **Readings that never arrived share one line** ("Nicht verfügbar:
     Batterie, Temperatur"), and the header mentions the connection only
     while it is missing. The settings still show it always.
-130. **The typeface Asap is part of the binary** (43 kB, SIL Open Font
+130. **The typeface Commissioner is part of the binary** (37 kB, SIL Open Font
     License, next to it in `web/`). It is narrow enough for German words
     and looks the same on every device; still nothing is loaded from
     elsewhere. Letters outside the Latin subset use the system's font.

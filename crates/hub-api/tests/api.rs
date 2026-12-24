@@ -877,7 +877,7 @@ async fn dashboard_files_are_served_with_a_strict_policy() {
         ("/", "text/html"),
         ("/app.js", "text/javascript"),
         ("/style.css", "text/css"),
-        ("/asap.woff2", "font/woff2"),
+        ("/commissioner.woff2", "font/woff2"),
         ("/sw.js", "text/javascript"),
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/icon.svg", "image/svg+xml"),

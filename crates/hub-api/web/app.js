@@ -330,7 +330,7 @@ function windowDrawing(entity) {
 /** Never heard from, and not reachable now. */
 const isSilent = (entity) => !entity.available && !entity.state;
 
-/** One entity as it stands on the wall: a switch, a cover or a reading. */
+/** One entity as it is shown: a switch, a cover or a reading. */
 function tile(entity) {
   let { value, unit } = reading(entity);
   // Nothing to show and no way to get it: say that once.
@@ -450,7 +450,7 @@ function tile(entity) {
   );
 }
 
-/** What stands on a room's wall: each control with its own readings under
+/** What a room shows: each control with its own readings under
     it, then the readings that belong to no control, by device. */
 function units(entities) {
   const isControl = (entity) => entity.kind === "cover" || (entity.kind === "switch" && can(entity, "toggle"));
@@ -514,11 +514,6 @@ function byDevice(a, b) {
   return ORDER[a.kind] - ORDER[b.kind] || a.name.localeCompare(b.name, LOCALE);
 }
 
-const PAINTS = 6;
-/** A room keeps its colour as long as it keeps its place in casita.toml.
-    What is in no room stands on a grey wall. */
-const paintOf = (room) => (!room || room.name === "Other" ? "none" : state.rooms.indexOf(room) % PAINTS);
-
 function renderRooms() {
   showAlarms();
   const container = $("rooms");
@@ -545,10 +540,10 @@ function renderRooms() {
         .sort(byDevice);
       return h(
         "section",
-        { class: "room", "data-paint": paintOf(room) },
+        { class: "room" },
         h("h2", { class: "room-name", text: room.name === "Other" ? "Sonstiges" : room.name }),
         entities.length
-          ? h("div", { class: "devices" }, ...units(entities))
+          ? h("div", {}, ...units(entities))
           : h("p", { class: "empty", text: "Hier ist noch nichts. Die Zuordnung des Raums in casita.toml prüfen." }),
       );
     }),
@@ -633,7 +628,6 @@ const chart = { id: null, hours: 24, points: [], request: 0 };
 
 function openChart(id) {
   chart.id = id;
-  $("chart").dataset.paint = paintOf(state.rooms.find((room) => room.entities.includes(id)));
   $("chart").showModal();
   loadChart();
 }

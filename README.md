@@ -731,9 +731,8 @@ Open `http://<hub>:8080/` in a browser. The dashboard is part of the binary:
 plain HTML, CSS and JavaScript, no external files, so it also works when the
 internet is down.
 
-- **Home** shows the devices by room, each room on a wall of its own
-  colour. Tap a switch to toggle it; what is on lights up its part of the
-  wall. Covers have open, stop, close and a position slider if the device
+- **Home** shows the devices by room. Tap a switch to toggle it; what is on
+  has a green background. Covers have open, stop, close and a position slider if the device
   is calibrated, and a small window shows how far down they are. Tap an
   underlined number to see its history (24 hours or 7 days). The dashboard
   always shows what the device reported, never what was merely requested:
@@ -758,8 +757,7 @@ hidden = ["*.linkquality", "*.voltage"]
 
 A member is a device (`<adapter>.<device>`, with all its values) or a single
 entity; naming an entity wins over naming its device. Rooms appear in file
-order, and the order also gives each its colour (six, then from the start);
-everything unassigned is under "Other", on grey. `hidden` takes a device, an
+order, everything unassigned under "Other". `hidden` takes a device, an
 entity or `*.<key>` for one value on every device. Ids are shown by
 `GET /entities`.
 
