@@ -11,5 +11,7 @@ pub mod record;
 pub mod recordings;
 pub mod rooms;
 pub mod shutdown;
+pub mod status;
 pub mod store;
+pub mod tasks;
 pub mod video;

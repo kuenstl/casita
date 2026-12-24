@@ -11,6 +11,8 @@ use std::time::Duration;
 use hub_core::entity::Timestamp;
 use hub_core::recordings::{Clip, FINISHED, Recordings, UNFINISHED};
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
+use hub_core::tasks;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -166,6 +168,8 @@ pub(crate) struct CameraRecorder {
     pub visits: Visits,
     pub recordings: Recordings,
     pub timing: Timing,
+    /// Whether recordings can be stored.
+    pub status: Reporter,
 }
 
 impl CameraRecorder {
@@ -202,7 +206,9 @@ impl CameraRecorder {
         let mut lenses: Vec<Writing> = self.lenses.iter().map(|_| Writing::Waiting).collect();
         info!(camera = %self.name, "recording");
         loop {
-            while finishing.try_join_next().is_some() {}
+            while let Some(finished) = finishing.try_join_next() {
+                tasks::propagate(finished);
+            }
             let started = Instant::now();
             // Whether some lens's video has begun anew, which needs a new file.
             let mut interrupted = false;
@@ -212,6 +218,7 @@ impl CameraRecorder {
                     Ok(false) => interrupted = true,
                     Err(err) => {
                         warn!(camera = %self.name, lens = number, %err, "cannot record");
+                        self.status.down(err.to_string());
                         let failed = std::mem::replace(writing, Writing::Failed);
                         self.close(failed, finishing);
                     }
@@ -296,11 +303,16 @@ impl CameraRecorder {
     /// Makes the finished file in the background, then makes room.
     fn finish(&self, finishing: &mut JoinSet<()>, mut clip: Clip, path: PathBuf) {
         let (program, camera) = (self.program.clone(), self.name.clone());
-        let recordings = self.recordings.clone();
+        let (recordings, status) = (self.recordings.clone(), self.status.clone());
         finishing.spawn(async move {
+            let about = tokio::fs::metadata(&path).await;
+            // A power cut can leave the name without what was written.
+            if about.as_ref().is_ok_and(|about| about.len() == 0) {
+                let _ = tokio::fs::remove_file(&path).await;
+                return;
+            }
             // Written to until its end.
-            let length = tokio::fs::metadata(&path)
-                .await
+            let length = about
                 .and_then(|about| about.modified())
                 .ok()
                 .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
@@ -309,8 +321,18 @@ impl CameraRecorder {
             clip.length = Duration::from_millis(u64::try_from(length).unwrap_or(0));
             let done = path.with_file_name(clip.file_name(FINISHED));
             match complete(&program, &path, &done).await {
-                Ok(()) => info!(%camera, lens = clip.lens, length = ?clip.length, "recorded"),
-                Err(err) => warn!(%camera, lens = clip.lens, %err, "recording not finished"),
+                Ok(None) => {
+                    info!(%camera, lens = clip.lens, length = ?clip.length, "recorded");
+                    status.up();
+                }
+                Ok(Some(problem)) => {
+                    warn!(%camera, lens = clip.lens, %problem, "ffmpeg could not finish a recording; it is kept as it is");
+                    status.down("ffmpeg could not finish a recording");
+                }
+                Err(err) => {
+                    warn!(%camera, lens = clip.lens, %err, "recording not finished");
+                    status.down(err.to_string());
+                }
             }
             match blocking(move || recordings.purge(Timestamp::now())).await {
                 Ok(0) => {}
@@ -324,9 +346,8 @@ impl CameraRecorder {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(std::io::Error::other)?
+    tasks::propagate(tokio::task::spawn_blocking(work).await)
+        .unwrap_or_else(|| Err(std::io::ErrorKind::Interrupted.into()))
 }
 
 async fn append(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
@@ -336,8 +357,9 @@ async fn append(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Turns the pieces in `part` into the file `done`. If `ffmpeg` cannot, the
-/// pieces are kept as they are: most players can make something of them.
-async fn complete(program: &str, part: &Path, done: &Path) -> std::io::Result<()> {
+/// pieces are kept as they are, because most players can make something of
+/// them, and what it said is returned.
+async fn complete(program: &str, part: &Path, done: &Path) -> std::io::Result<Option<String>> {
     let new = part.with_extension("new");
     let copy = Command::new(program)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
@@ -363,10 +385,11 @@ async fn complete(program: &str, part: &Path, done: &Path) -> std::io::Result<()
         Err(_) => Some("it took too long".to_owned()),
     };
     if let Some(problem) = problem {
-        warn!(%problem, "ffmpeg could not finish a recording; keeping it as it is");
         let _ = tokio::fs::remove_file(&new).await;
-        return tokio::fs::rename(part, done).await;
+        tokio::fs::rename(part, done).await?;
+        return Ok(Some(problem));
     }
     tokio::fs::rename(&new, done).await?;
-    tokio::fs::remove_file(part).await
+    tokio::fs::remove_file(part).await?;
+    Ok(None)
 }

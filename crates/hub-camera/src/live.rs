@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use hub_core::backoff::Backoff;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
 use hub_core::video::{Feed, Packet};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -206,6 +207,7 @@ pub(crate) struct Lens {
     timing: Timing,
     feed: Feed,
     kept: Arc<Mutex<Kept>>,
+    status: Reporter,
 }
 
 impl Lens {
@@ -219,7 +221,12 @@ impl Lens {
             timing,
             feed: Feed::default(),
             kept: Arc::default(),
+            status: Reporter::default(),
         }
+    }
+
+    pub fn report_to(&mut self, status: Reporter) {
+        self.status = status;
     }
 
     /// The same lens's small picture, which runs only while it is watched.
@@ -229,6 +236,7 @@ impl Lens {
             subtype: 1,
             feed: Feed::default(),
             kept: Arc::default(),
+            status: Reporter::default(),
             ..self.clone()
         }
     }
@@ -295,6 +303,7 @@ impl Lens {
                     debug!(lens = %self.name, "nobody is watching any more");
                     continue;
                 };
+                self.status.down(broken.to_string());
                 if said {
                     debug!(lens = %self.name, %broken, "still no video");
                 } else {
@@ -387,6 +396,7 @@ impl Lens {
                 if !running && matches!(part, Part::Piece(_)) {
                     running = true;
                     *said = false;
+                    self.status.up();
                     info!(lens = %self.name, "video is running");
                 }
                 match &part {

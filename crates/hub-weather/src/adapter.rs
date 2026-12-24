@@ -11,6 +11,7 @@ use hub_core::entity::{
 };
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
 use hub_core::store::StateStore;
 use tracing::{debug, info, warn};
 
@@ -56,6 +57,7 @@ pub struct WeatherAdapter {
     name: String,
     recorder: Option<Arc<Recorder>>,
     timing: Timing,
+    status: Reporter,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -92,7 +94,14 @@ impl WeatherAdapter {
                 tick: TICK,
                 stale_after: STALE_AFTER,
             },
+            status: Reporter::default(),
         })
+    }
+
+    /// Reports whether the weather service answers.
+    pub fn with_status(mut self, status: Reporter) -> Self {
+        self.status = status;
+        self
     }
 
     /// Points the adapter at another server and shortens every wait.
@@ -139,10 +148,10 @@ impl WeatherAdapter {
             .get(&self.url)
             .send()
             .await
-            .map_err(WeatherError::Request)?;
+            .map_err(request_error)?;
         let status = response.status();
         let mut body = LimitedBody::new(MAX_ANSWER_BYTES);
-        while let Some(chunk) = response.chunk().await.map_err(WeatherError::Request)? {
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
             body.push(&chunk).map_err(|_| WeatherError::TooLarge)?;
         }
         let body = body.into_text();
@@ -208,6 +217,7 @@ impl WeatherAdapter {
                             debug!("rain forecast received");
                         }
                         failing = false;
+                        self.status.up();
                         nowcast = Some(fresh);
                         last_answer = Some(tokio::time::Instant::now());
                         next_fetch = tokio::time::Instant::now() + timing.fetch_every;
@@ -218,6 +228,7 @@ impl WeatherAdapter {
                             warn!(%err, "no rain forecast; trying again every minute");
                         }
                         failing = true;
+                        self.status.down(err.to_string());
                         next_fetch = tokio::time::Instant::now() + timing.retry_after;
                     }
                 }
@@ -230,6 +241,11 @@ impl WeatherAdapter {
             }
         }
     }
+}
+
+/// Without the address, which says where the house is.
+fn request_error(err: reqwest::Error) -> WeatherError {
+    WeatherError::Request(err.without_url())
 }
 
 fn url(service: &str, latitude: f64, longitude: f64) -> String {

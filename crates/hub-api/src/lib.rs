@@ -1,6 +1,7 @@
 //! HTTP + WebSocket API.
 //!
-//! - `GET /health`
+//! - `GET /health` — whether everything the hub depends on works
+//! - `GET /status` — each part of the hub in detail, and the latest runs
 //! - `GET /entities`
 //! - `GET /entities/{id}`
 //! - `GET /entities/{id}/history?from=<ms>&to=<ms>&limit=<n>`
@@ -52,6 +53,7 @@ use hub_core::notify::{EndpointPolicy, Notifier, PushSubscription};
 use hub_core::recordings::Recordings;
 use hub_core::rooms::Rooms;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::StatusBoard;
 use hub_core::store::{Event, StateStore};
 use hub_core::video::CameraFeeds;
 use hub_history::{History, HistoryQuery};
@@ -73,6 +75,9 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// task and a buffer, and opening one needs no token.
 const MAX_WS_CLIENTS: usize = 64;
 
+/// How many of the hub's latest runs `/status` lists.
+const RUNS: u32 = 20;
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: StateStore,
@@ -93,6 +98,7 @@ pub struct AppState {
     pub allowed_hosts: Arc<[String]>,
     /// From where the token is accepted.
     pub control_from: ControlFrom,
+    pub status: StatusBoard,
     pub shutdown: Shutdown,
 }
 
@@ -106,6 +112,7 @@ pub struct PushInfo {
 pub fn router(state: AppState) -> Router {
     web::routes(Router::new())
         .route("/health", get(health))
+        .route("/status", get(status))
         .route("/entities", get(list_entities))
         .route("/entities/{id}", get(get_entity))
         .route("/entities/{id}/history", get(get_history))
@@ -195,10 +202,20 @@ fn parse_id(raw: &str) -> Result<EntityId, ApiError> {
     EntityId::parse(raw).map_err(|err| ApiError::BadRequest(err.to_string()))
 }
 
+/// "degraded" is still a 200: the hub answers and does what it can, and a
+/// restart would not bring back a broker that is away.
 async fn health(State(app): State<AppState>, access: Access) -> Json<Value> {
     let entities = app.store.list();
+    let problems = app.status.problems();
     Json(json!({
-        "status": "ok",
+        "status": if problems.is_empty() { "ok" } else { "degraded" },
+        "problems": problems.iter().map(|part| json!({
+            "name": part.name,
+            "since": part.since,
+            "message": part.last_problem.as_ref().map(|problem| &problem.message),
+        })).collect::<Vec<_>>(),
+        "started": app.status.started(),
+        "uptime_secs": app.status.uptime().as_secs(),
         "version": env!("CARGO_PKG_VERSION"),
         "read_only": app.commands.is_read_only(),
         // Whether the token is accepted from where this request came.
@@ -207,6 +224,37 @@ async fn health(State(app): State<AppState>, access: Access) -> Json<Value> {
         "entities": entities.len(),
         "available": entities.iter().filter(|e| e.available).count(),
     }))
+}
+
+async fn status(State(app): State<AppState>) -> Json<Value> {
+    // The rest is worth having above all when the database is in trouble.
+    let runs = app.history.runs(RUNS).await.unwrap_or_else(|err| {
+        warn!("runs query failed: {err}");
+        Vec::new()
+    });
+    Json(json!({
+        "started": app.status.started(),
+        "uptime_secs": app.status.uptime().as_secs(),
+        "memory_bytes": memory_bytes(),
+        "open_files": open_files(),
+        "parts": app.status.list(),
+        "runs": runs,
+    }))
+}
+
+/// The memory the hub itself occupies, without `ffmpeg`. Linux only.
+fn memory_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// Open files and connections. Linux only.
+fn open_files() -> Option<usize> {
+    Some(std::fs::read_dir("/proc/self/fd").ok()?.count())
 }
 
 async fn list_entities(State(app): State<AppState>) -> Json<Vec<Arc<Entity>>> {

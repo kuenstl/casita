@@ -13,6 +13,7 @@ use hub_core::entity::{EntityId, EntityState, Timestamp};
 use hub_core::notify::{Notification, Notifier};
 use hub_core::recordings::{Clip, Recordings};
 use hub_core::shutdown::{self, ShutdownTrigger};
+use hub_core::status::{PartState, StatusBoard};
 use hub_core::store::StateStore;
 use hub_core::video::{CameraFeeds, Watched};
 use serde_json::{Value, json};
@@ -273,6 +274,7 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
 struct Rig {
     host: String,
     store: StateStore,
+    board: StatusBoard,
     fake: Arc<Mutex<Fake>>,
     say: broadcast::Sender<Say>,
     notes: broadcast::Receiver<Notification>,
@@ -302,6 +304,7 @@ impl Rig {
             })
         };
         let store = StateStore::new(64);
+        let board = StatusBoard::default();
         let notifier = Notifier::default();
         let notes = notifier.subscribe();
         let options = CameraOptions {
@@ -320,13 +323,16 @@ impl Rig {
             recordings,
             fast: true,
         };
-        let adapter = CameraAdapter::new(store.clone(), notifier, options, None).unwrap();
+        let adapter = CameraAdapter::new(store.clone(), notifier, options, None)
+            .unwrap()
+            .with_status(&board);
         let feeds = adapter.feeds();
         let (trigger, shutdown) = shutdown::channel();
         let adapter = tokio::spawn(adapter.run(shutdown));
         Self {
             host,
             store,
+            board,
             fake,
             say,
             notes,
@@ -541,6 +547,11 @@ async fn the_picture_is_cut_from_the_video_already_running() {
     assert!(calls.contains("select='gte(n,6)'"), "{calls}");
     assert!(!calls.contains("still"), "{calls}");
     assert_eq!(std::fs::read(dir.join("given.mp4")).unwrap(), mp4());
+    let parts: Vec<_> = rig.board.list().into_iter().map(|p| p.name).collect();
+    assert_eq!(
+        parts,
+        ["camera.door", "camera.door.video_1", "camera.door.video_2"]
+    );
     rig.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -590,6 +601,12 @@ async fn video_is_recorded_while_a_person_is_there() {
         camera: "door".into(),
     };
     std::fs::write(dir.join(left.file_name("part")), "cut short").unwrap();
+    // One whose content never arrived on the disk.
+    let empty = Clip {
+        id: "f".repeat(32),
+        ..left.clone()
+    };
+    std::fs::write(dir.join(empty.file_name("part")), "").unwrap();
     let mut rig = Rig::connected(Fake {
         ffmpeg: Some(ffmpeg),
         lenses: 2,
@@ -652,6 +669,43 @@ async fn video_is_recorded_while_a_person_is_there() {
     let left = shelf.unfinished("door").unwrap();
     assert!(left.iter().all(|(clip, _)| clip.id == next));
     assert_eq!((left.len(), shelf.list().unwrap().len()), (2, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trouble_with_recording_is_reported_and_nothing_else_suffers() {
+    let (dir, ffmpeg) = recording_ffmpeg("trouble");
+    let shelf = Recordings::new(&dir.join("shelf"), Duration::from_secs(3600), 1 << 30);
+    let mut rig = Rig::connected(Fake {
+        ffmpeg: Some(ffmpeg),
+        lenses: 1,
+        recordings: Some(shelf.clone()),
+        ..Fake::default()
+    })
+    .await;
+    let state = |rig: &Rig| {
+        let parts = rig.board.list();
+        let part = parts.iter().find(|part| part.name == "recordings");
+        part.unwrap().state
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The directory is missing, as a disk that is not plugged in.
+    rig.events(human("Start"));
+    rig.until("the trouble", |rig| state(rig) == PartState::Down)
+        .await;
+    assert!(rig.note().await.picture_data.is_some());
+    rig.events(human("Stop"));
+
+    std::fs::create_dir(shelf.dir()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.events(human("Start"));
+    rig.note().await;
+    rig.events(human("Stop"));
+    rig.until("a recording", |rig| state(rig) == PartState::Up)
+        .await;
+    assert_eq!(shelf.list().unwrap().len(), 1);
+    rig.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -838,6 +892,9 @@ async fn a_camera_that_goes_quiet_is_unavailable_until_it_answers_again() {
     rig.fake.lock().unwrap().mute = false;
     rig.until("available again", |rig| rig.on("person") == Some(false))
         .await;
+    let part = rig.board.list().remove(0);
+    assert_eq!(part.name, "camera.door");
+    assert!(part.interruptions >= 1 && part.minor);
     assert!(rig.fake.lock().unwrap().attached >= 2);
     rig.stop().await;
 }
@@ -856,6 +913,9 @@ async fn a_wrong_password_is_not_tried_over_and_over() {
         assert_eq!((fake.logins, fake.attached), (0, 0));
     }
     assert_eq!(rig.on("person"), None);
+    let problem = rig.board.list().remove(0).last_problem.unwrap();
+    assert!(problem.message.contains("password"), "{}", problem.message);
+    assert!(!problem.message.contains("wrong"), "{}", problem.message);
     rig.stop().await;
 }
 

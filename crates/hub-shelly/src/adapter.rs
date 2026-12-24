@@ -9,7 +9,9 @@ use hub_core::command::{CommandRequest, CommandRouter};
 use hub_core::entity::{EntityId, Timestamp};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
+use hub_core::tasks;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -56,6 +58,8 @@ pub struct ShellyOptions {
     /// failed logins and slows down every client once there are too many,
     /// so this must not follow the fast reconnect backoff.
     pub auth_retry: Duration,
+    /// Told for each device whether it is connected.
+    pub status: StatusBoard,
 }
 
 impl Default for ShellyOptions {
@@ -66,6 +70,7 @@ impl Default for ShellyOptions {
             timing: Timing::default(),
             backoff: Backoff::standard(),
             auth_retry: Duration::from_secs(600),
+            status: StatusBoard::default(),
         }
     }
 }
@@ -111,6 +116,7 @@ impl ShellyAdapter {
             recorder,
             timing: options.timing,
             shutdown,
+            status: options.status,
             src: format!("casita-{}", std::process::id()),
         };
         Self {
@@ -138,12 +144,12 @@ impl ShellyAdapter {
     pub async fn run(mut self, mut discovered: Option<mpsc::Receiver<Discovered>>) {
         let shutdown = self.shared.ctx.shutdown.clone();
         let mut commands = self.commands.take();
-        let mut tasks = JoinSet::new();
+        let mut running = JoinSet::new();
         // Task key to the channel that tells the task its current address.
         let mut addresses: HashMap<Source, watch::Sender<String>> = HashMap::new();
 
         let mut start =
-            |key: Source, address: String, tasks: &mut JoinSet<()>| match addresses.get(&key) {
+            |key: Source, address: String, running: &mut JoinSet<()>| match addresses.get(&key) {
                 Some(current) => {
                     current.send_if_modified(|old| {
                         let changed = *old != address;
@@ -158,12 +164,16 @@ impl ShellyAdapter {
                     debug!(device = %key, %address, "shelly device added");
                     let (tx, rx) = watch::channel(address);
                     addresses.insert(key.clone(), tx);
-                    tasks.spawn(device_task(Arc::clone(&self.shared), key, rx));
+                    running.spawn(device_task(Arc::clone(&self.shared), key, rx));
                 }
             };
 
         for address in &self.static_devices {
-            start(Source::Listed(address.clone()), address.clone(), &mut tasks);
+            start(
+                Source::Listed(address.clone()),
+                address.clone(),
+                &mut running,
+            );
         }
         loop {
             tokio::select! {
@@ -175,7 +185,7 @@ impl ShellyAdapter {
                         None => std::future::pending().await,
                     }
                 } => match found {
-                    Some(found) => start(Source::Announced(found.name), found.address, &mut tasks),
+                    Some(found) => start(Source::Announced(found.name), found.address, &mut running),
                     // Discovery ended; keep serving the devices we know.
                     None => discovered = None,
                 },
@@ -188,9 +198,14 @@ impl ShellyAdapter {
                     Some(request) => self.shared.route(request),
                     None => commands = None,
                 },
+                Some(finished) = running.join_next(), if !running.is_empty() => {
+                    tasks::propagate(finished);
+                }
             }
         }
-        while tasks.join_next().await.is_some() {}
+        while let Some(finished) = running.join_next().await {
+            tasks::propagate(finished);
+        }
     }
 }
 
@@ -208,12 +223,19 @@ fn route_key(device_id: &str) -> String {
     EntityId::new(ADAPTER, device_id, "_").device().to_owned()
 }
 
+/// The device's name on the status board.
+pub(crate) fn part_name(device: &str) -> String {
+    format!("{ADAPTER}.{device}")
+}
+
 /// Keeps one device connected: session, mark unavailable, back off, repeat.
 async fn device_task(shared: Arc<Shared>, key: Source, mut address: watch::Receiver<String>) {
     let ctx = &shared.ctx;
     let listed = matches!(key, Source::Listed(_));
     let name = key.to_string();
     let mut backoff = shared.backoff.clone();
+    // What the board calls the device: its id, once that is known.
+    let mut known_as = name.clone();
     let (command_tx, mut commands) = mpsc::channel::<CommandRequest>(8);
     loop {
         // Commands addressed to a session that has since ended are stale.
@@ -258,20 +280,39 @@ async fn device_task(shared: Arc<Shared>, key: Source, mut address: watch::Recei
             if claims.get(device_id) == Some(&key) {
                 claims.remove(device_id);
             }
+            drop(claims);
+            if known_as != *device_id {
+                ctx.status.minor(&part_name(&known_as)).remove();
+                known_as.clone_from(device_id);
+            }
         }
+        // Another task may have the device; then it is not down.
+        let report = |err: &SessionError| {
+            let claims = shared.claims.lock().unwrap_or_else(|e| e.into_inner());
+            if !claims.contains_key(&known_as) {
+                ctx.status
+                    .minor(&part_name(&known_as))
+                    .down(err.to_string());
+            }
+        };
         let delay = match result {
             Ok(()) => return,
             Err(SessionError::Duplicate(device_id)) => {
                 debug!(device = %device_id, address = %target, "already connected elsewhere");
+                if known_as != device_id {
+                    ctx.status.minor(&part_name(&known_as)).remove();
+                }
                 DUPLICATE_RETRY
             }
             Err(err) if err.is_auth_failure() => {
+                report(&err);
                 let delay = shared.auth_retry;
                 let device = identified.as_deref().unwrap_or(&name);
                 warn!(device, address = %target, "shelly: {err}; retrying in {delay:.0?}");
                 delay
             }
             Err(err) => {
+                report(&err);
                 if identified.is_some() && started.elapsed() >= STABLE_AFTER {
                     backoff.reset();
                 }

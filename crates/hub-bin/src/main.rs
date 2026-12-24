@@ -20,9 +20,10 @@ use hub_core::notify::Notifier;
 use hub_core::record::Recorder;
 use hub_core::recordings::Recordings;
 use hub_core::shutdown::{self, Shutdown};
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
-use hub_history::History;
-use hub_mqtt::MqttClient;
+use hub_history::{History, Outcome};
+use hub_mqtt::{MqttClient, MqttOptions};
 use hub_notify::{Push, VapidKey};
 use hub_radio::{RadioAdapter, RadioOptions};
 use hub_shelly::{ShellyAdapter, ShellyOptions};
@@ -177,15 +178,58 @@ async fn purge_recordings(recordings: Recordings, shutdown: Shutdown) {
         }
         let recordings = recordings.clone();
         let purge = move || recordings.purge(hub_core::entity::Timestamp::now());
-        match tokio::task::spawn_blocking(purge).await {
-            Ok(Ok(0)) | Err(_) => {}
-            Ok(Ok(files)) => info!(files, "old recordings deleted"),
-            Ok(Err(err)) => warn!("cannot delete old recordings: {err}"),
+        match hub_core::tasks::propagate(tokio::task::spawn_blocking(purge).await) {
+            Some(Ok(0)) | None => {}
+            Some(Ok(files)) => info!(files, "old recordings deleted"),
+            Some(Err(err)) => warn!("cannot delete old recordings: {err}"),
         }
     }
 }
 
+/// Opens the database and runs the hub, noting there when it started and how
+/// it ended.
 async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown) -> Result<()> {
+    let status = StatusBoard::default();
+    let history = History::open(&config.history.path)
+        .await
+        .with_context(|| format!("open history database {}", config.history.path.display()))?
+        .with_status(status.part("history"));
+    if let Some(last) = history.runs(1).await?.first() {
+        let ago = Duration::from_millis(
+            u64::try_from(status.started().millis() - last.last_alive.millis()).unwrap_or(0),
+        );
+        // Whole seconds: the last sign of life is no more exact.
+        let ago = Duration::from_secs(ago.as_secs());
+        match last.outcome {
+            Outcome::Lost => warn!(
+                ago = ?ago,
+                "the last run ended without stopping: crash, kill or power cut"
+            ),
+            Outcome::Failed => warn!(
+                ago = ?ago,
+                "the last run failed: {}",
+                last.failure.as_deref().unwrap_or("unknown")
+            ),
+            Outcome::Stopped | Outcome::Running => {}
+        }
+    }
+    history.begin_run(env!("CARGO_PKG_VERSION")).await?;
+    let result = run_hub(config, history.clone(), status, recorder, shutdown).await;
+    let failure = result.as_ref().err().map(|err| format!("{err:#}"));
+    if let Err(err) = history.end_run(failure.as_deref()).await {
+        warn!("the end of this run was not recorded: {err}");
+    }
+    history.close().await;
+    result
+}
+
+async fn run_hub(
+    config: Config,
+    history: History,
+    status: StatusBoard,
+    recorder: Option<Arc<Recorder>>,
+    shutdown: Shutdown,
+) -> Result<()> {
     let gate = CommandGate::new(config.read_only);
     if gate.is_read_only() {
         info!("read_only is on: no command can be sent to any device");
@@ -214,9 +258,6 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
 
     // History first: restore last known states, then record everything the
     // adapters do from their very first update.
-    let history = History::open(&config.history.path)
-        .await
-        .with_context(|| format!("open history database {}", config.history.path.display()))?;
     let restored = history.restore_into(&store).await?;
     info!(
         path = %config.history.path.display(),
@@ -227,7 +268,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     // The writer stops last so it also records the adapters shutting down.
     let (stop_history, history_shutdown) = shutdown::channel();
     let retention = Duration::from_secs(u64::from(config.history.retention_days) * 86_400);
-    let history_writer =
+    let mut history_writer =
         history.spawn_writer(&store, Some(commands.audit()), retention, history_shutdown);
 
     // Notifications are kept in the database and, with a VAPID key, pushed
@@ -247,6 +288,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             history.clone(),
             notifier.subscribe(),
             push,
+            status.minor("notifications"),
             shutdown.clone(),
         );
         tasks.spawn(async move {
@@ -341,7 +383,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         };
         Some(
             CameraAdapter::new(store.clone(), notifier.clone(), options, recorder.clone())
-                .context("cannot start the camera adapter")?,
+                .context("cannot start the camera adapter")?
+                .with_status(&status),
         )
     };
 
@@ -367,6 +410,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         allowed_hosts: config.api.allowed_hosts.clone().into(),
         control_from: config.api.control_from,
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),
+        status: status.clone(),
         shutdown: shutdown.clone(),
     };
     tasks.spawn(async move {
@@ -377,7 +421,9 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     });
 
     let mqtt = config.mqtt.as_ref().map(|mqtt| {
-        let (client, task) = MqttClient::spawn(mqtt.into(), shutdown.clone());
+        let mut options = MqttOptions::from(mqtt);
+        options.status = status.part("mqtt");
+        let (client, task) = MqttClient::spawn(options, shutdown.clone());
         tasks.spawn(async move {
             let _ = task.await;
             "mqtt"
@@ -387,7 +433,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
 
     if config.z2m.enabled {
         let mqtt = mqtt.clone().context("z2m needs an [mqtt] section")?;
-        let mut adapter = Z2mAdapter::new(store.clone(), &config.z2m.base_topic, recorder.clone());
+        let mut adapter = Z2mAdapter::new(store.clone(), &config.z2m.base_topic, recorder.clone())
+            .with_status(status.part("z2m"));
         // A read-only hub does not even hand the adapters a way to be told.
         if !gate.is_read_only() {
             adapter = adapter.with_commands(&commands, Arc::new(mqtt.clone()));
@@ -411,7 +458,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
             timing: hub_somfy::Timing::default(),
         };
         let mut adapter = SomfyAdapter::new(store.clone(), options, recorder.clone())
-            .context("cannot start the somfy adapter")?;
+            .context("cannot start the somfy adapter")?
+            .with_status(status.part("somfy"));
         if !gate.is_read_only() {
             adapter = adapter.with_commands(&commands);
         }
@@ -442,8 +490,9 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
                 .to_owned(),
             ..RadioOptions::default()
         };
-        let mut adapter =
-            RadioAdapter::new(store.clone(), options).context("cannot start the radio adapter")?;
+        let mut adapter = RadioAdapter::new(store.clone(), options)
+            .context("cannot start the radio adapter")?
+            .with_status(&status);
         if !gate.is_read_only() {
             adapter = adapter.with_commands(&commands);
         }
@@ -467,7 +516,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
 
     if config.weather.enabled {
         let adapter = WeatherAdapter::new(store.clone(), &config.weather, recorder.clone())
-            .context("cannot start the weather adapter")?;
+            .context("cannot start the weather adapter")?
+            .with_status(status.part("weather"));
         let shutdown = shutdown.clone();
         tasks.spawn(async move {
             adapter.run(shutdown).await;
@@ -489,6 +539,7 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
                 .password
                 .as_ref()
                 .map(|p| p.expose().to_owned()),
+            status: status.clone(),
             ..ShellyOptions::default()
         };
         let discovered = if config.shelly.mdns {
@@ -523,10 +574,15 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
 
     // Every task runs until shutdown; one ending early is a bug worth a
     // restart by the service manager rather than a half-working hub.
+    let mut writing = true;
     let early_exit = tokio::select! {
         biased;
         _ = shutdown.requested() => None,
         Some(ended) = tasks.join_next(), if !tasks.is_empty() => Some(ended),
+        ended = &mut history_writer => {
+            writing = false;
+            Some(ended.map(|()| "history"))
+        }
     };
     // A task that ended because shutdown had just been requested is fine.
     let early_exit = early_exit.filter(|_| !shutdown.is_requested());
@@ -548,13 +604,13 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
     };
 
     stop_history.trigger();
-    if tokio::time::timeout(SHUTDOWN_GRACE, history_writer)
-        .await
-        .is_err()
+    if writing
+        && tokio::time::timeout(SHUTDOWN_GRACE, history_writer)
+            .await
+            .is_err()
     {
         warn!("history writer did not stop within {SHUTDOWN_GRACE:?}");
     }
-    history.close().await;
     failure.map_or(Ok(()), Err)
 }
 

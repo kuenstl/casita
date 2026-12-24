@@ -6,6 +6,7 @@ use std::time::Duration;
 use hub_core::command::WriteToken;
 use hub_core::config::MqttConfig;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
 use rumqttc::{AsyncClient, Event, EventLoop, Packet, QoS, SubscribeFilter};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -31,6 +32,8 @@ pub struct MqttOptions {
     pub keepalive: Duration,
     pub connect_timeout: Duration,
     pub backoff: Backoff,
+    /// Told whether the broker is connected.
+    pub status: Reporter,
 }
 
 impl From<&MqttConfig> for MqttOptions {
@@ -47,6 +50,7 @@ impl From<&MqttConfig> for MqttOptions {
             keepalive: Duration::from_secs(config.keepalive_secs.into()),
             connect_timeout: Duration::from_secs(10),
             backoff: Backoff::standard(),
+            status: Reporter::default(),
         }
     }
 }
@@ -232,6 +236,7 @@ async fn run(
                     Packet::ConnAck(_) => {
                         info!(%broker, "mqtt connected");
                         connected_at = Some(last_inbound);
+                        options.status.up();
                         inner.on_connected();
                     }
                     Packet::Publish(publish) => inner.dispatch(publish),
@@ -258,6 +263,7 @@ async fn run(
                 backoff.reset();
             }
         }
+        options.status.down(failure.as_str());
         let delay = backoff.next_delay();
         warn!(%broker, "mqtt connection failed: {failure}; retrying in {delay:.1?}");
         tokio::select! {
