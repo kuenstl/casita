@@ -19,6 +19,7 @@ const state = {
   // "<adapter>.<device>" -> what can be controlled on it
   controls: new Map(),
   view: "home",
+  cameras: [],
 };
 
 // ---------- small helpers ----------
@@ -581,6 +582,8 @@ function connect(attempt = 0) {
     opened = true;
     setOnline(true);
     loadHealth();
+    // The hub may have been set up differently since.
+    loadCameras();
   };
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
@@ -620,6 +623,260 @@ async function loadHealth() {
   mode.hidden = !state.health.read_only;
   mode.textContent = "Der Hub ist im Nur-Lese-Modus: Er zeigt alles an, sendet aber keine Befehle.";
   renderSettings();
+}
+
+// ---------- cameras ----------
+
+// iPhones only have the "managed" kind.
+const VideoSource = window.ManagedMediaSource || window.MediaSource;
+// The camera's large picture is H.265, which not every browser plays.
+const H265 = 'video/mp4; codecs="hvc1.1.6.L150"';
+// Seconds behind the newest picture: a little, so that it runs smoothly.
+const BEHIND = 1;
+const TOO_FAR_BEHIND = 3;
+// Without a new picture for so long, it is no longer live.
+const SILENCE_MS = 8000;
+
+/** One lens's live picture, from `start` until `stop`. */
+class LivePicture {
+  constructor(camera, lens, elements) {
+    this.path = `/cameras/${encodeURIComponent(camera.id)}/${lens}/live`;
+    this.video = elements.video;
+    this.status = elements.status;
+    this.note = elements.note;
+    this.small = !VideoSource || !VideoSource.isTypeSupported(H265);
+    this.running = false;
+    this.attempt = 0;
+    // While playing: { buffer, queue, url }
+    this.player = null;
+    this.video.addEventListener("error", () => {
+      if (this.running && this.player) this.cannotPlay();
+    });
+  }
+
+  say(text, live = false) {
+    if (this.status.textContent !== text) this.status.textContent = text;
+    this.status.classList.toggle("off", !live);
+  }
+
+  start() {
+    if (this.running) return;
+    if (!VideoSource) return this.say("Dieser Browser kann keine Livebilder zeigen");
+    this.running = true;
+    this.attempt = 0;
+    this.connect();
+  }
+
+  stop() {
+    this.running = false;
+    clearTimeout(this.retry);
+    this.hangUp();
+    this.say("Angehalten");
+  }
+
+  hangUp() {
+    clearTimeout(this.silence);
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) socket.close();
+    this.endPlayer();
+  }
+
+  connect() {
+    this.say("Verbinde");
+    this.note.hidden = !this.small;
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    const socket = new WebSocket(`${scheme}://${location.host}${this.path}${this.small ? "?size=small" : ""}`);
+    socket.binaryType = "arraybuffer";
+    this.socket = socket;
+    socket.onopen = () => {
+      socket.send(JSON.stringify({ token: token() }));
+      this.expect();
+    };
+    socket.onmessage = (event) => {
+      if (socket !== this.socket) return;
+      if (typeof event.data === "string") return this.begin(JSON.parse(event.data));
+      this.expect();
+      if (!this.player) return;
+      this.player.queue.push(event.data);
+      this.feed();
+    };
+    socket.onclose = (event) => {
+      if (socket !== this.socket) return;
+      this.hangUp();
+      if (event.code === 4401 || event.code === 4403) {
+        this.running = false;
+        this.say("Kein Zugriff");
+        return cameraNotice(TOKEN_WRONG);
+      }
+      this.say(event.code === 1013 ? "Zu viele Zuschauer" : "Verbinde neu");
+      this.again();
+    };
+  }
+
+  again() {
+    clearTimeout(this.retry);
+    this.retry = setTimeout(() => this.connect(), Math.min(15000, 1000 * 2 ** this.attempt++));
+  }
+
+  /** Something should arrive now and then. */
+  expect() {
+    clearTimeout(this.silence);
+    this.silence = setTimeout(() => this.say("Kein Bild von der Kamera"), SILENCE_MS);
+  }
+
+  /** A video begins, or begins anew. */
+  begin(message) {
+    const type = `video/mp4; codecs="${message.codec}"`;
+    if (!VideoSource.isTypeSupported(type)) return this.cannotPlay();
+    this.endPlayer();
+    const source = new VideoSource();
+    const player = { buffer: null, queue: [], url: URL.createObjectURL(source) };
+    this.player = player;
+    source.addEventListener(
+      "sourceopen",
+      () => {
+        if (player !== this.player) return;
+        player.buffer = source.addSourceBuffer(type);
+        player.buffer.addEventListener("updateend", () => {
+          if (player !== this.player) return;
+          this.follow();
+          this.feed();
+        });
+        this.feed();
+      },
+      { once: true },
+    );
+    // Otherwise the managed kind never opens.
+    this.video.disableRemotePlayback = true;
+    this.video.src = player.url;
+  }
+
+  endPlayer() {
+    if (!this.player) return;
+    URL.revokeObjectURL(this.player.url);
+    this.player = null;
+    this.video.removeAttribute("src");
+    this.video.load();
+  }
+
+  /** The large picture may still work elsewhere; here the small one has to do. */
+  cannotPlay() {
+    this.hangUp();
+    if (this.small) {
+      this.say("Bild nicht abspielbar");
+      return this.again();
+    }
+    this.small = true;
+    this.connect();
+  }
+
+  /** Hands the next piece to the player, one at a time. */
+  feed() {
+    const { buffer, queue } = this.player;
+    if (!buffer || buffer.updating || !queue.length) return;
+    try {
+      buffer.appendBuffer(queue[0]);
+      queue.shift();
+    } catch (error) {
+      if (error.name !== "QuotaExceededError" || !buffer.buffered.length) return this.cannotPlay();
+      // Full: drop what has been shown, then go on.
+      const shown = this.video.currentTime - 1;
+      if (shown > buffer.buffered.start(0)) buffer.remove(0, shown);
+      else this.cannotPlay();
+    }
+  }
+
+  /** Stays close to the newest picture and forgets the old ones. */
+  follow() {
+    const { buffer } = this.player;
+    const { video } = this;
+    const parts = buffer.buffered;
+    if (!parts.length) return;
+    const newest = parts.end(parts.length - 1);
+    const oldest = parts.start(parts.length - 1);
+    if (video.currentTime < oldest || newest - video.currentTime > TOO_FAR_BEHIND) {
+      video.currentTime = Math.max(oldest, newest - BEHIND);
+    }
+    // Catches up a little faster than life, which nobody notices.
+    video.playbackRate = newest - video.currentTime > BEHIND + 0.5 ? 1.1 : 1;
+    if (video.paused) video.play().catch(() => {});
+    if (video.currentTime - parts.start(0) > 30 && !buffer.updating) {
+      buffer.remove(0, video.currentTime - 10);
+    }
+    this.attempt = 0;
+    this.say("Live", true);
+  }
+}
+
+const TOKEN_MISSING = "Livebilder gibt es nur mit API-Token. Bitte in den Einstellungen eintragen.";
+const TOKEN_WRONG = "Das API-Token fehlt oder ist falsch. Bitte in den Einstellungen prüfen.";
+const livePictures = [];
+
+function cameraNotice(text) {
+  $("cameras-notice").hidden = !text;
+  $("cameras-notice").textContent = text || "";
+}
+
+function fullscreen(video) {
+  // iPhones only know the second way.
+  if (video.requestFullscreen) video.requestFullscreen().catch(() => {});
+  else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+}
+
+function cameraFigure(camera, lens) {
+  const label = camera.lenses > 1 ? `Linse ${lens}` : "Livebild";
+  const video = h("video", { muted: true, playsinline: true, "aria-label": `${camera.name}, ${label}` });
+  // The attribute alone does not count for elements made by a script.
+  video.muted = true;
+  const status = h("span", { class: "link off", role: "status", text: "Verbinde" });
+  const note = h("p", { class: "hint", hidden: true, text: "Kleines Bild: Dieser Browser spielt das große (H.265) nicht ab." });
+  livePictures.push(new LivePicture(camera, lens, { video, status, note }));
+  return h(
+    "figure",
+    { class: "camera" },
+    video,
+    h(
+      "figcaption",
+      {},
+      h("strong", { text: label }),
+      status,
+      h("button", {
+        type: "button",
+        text: "Vollbild",
+        "aria-label": `${camera.name}, ${label}: Vollbild`,
+        onclick: () => fullscreen(video),
+      }),
+    ),
+    note,
+  );
+}
+
+async function loadCameras() {
+  try {
+    state.cameras = (await api("/cameras")).cameras;
+  } catch {
+    return;
+  }
+  $("tab-cameras").hidden = !state.cameras.length;
+  livePictures.splice(0).forEach((picture) => picture.stop());
+  $("cameras").replaceChildren(
+    ...state.cameras.map((camera) => {
+      const lenses = Array.from({ length: camera.lenses }, (_, index) => cameraFigure(camera, index + 1));
+      return h("section", {}, h("h2", { text: camera.name }), h("div", { class: "cameras" }, ...lenses));
+    }),
+  );
+  playCameras();
+}
+
+/** Live pictures run only while somebody can see them. */
+function playCameras() {
+  const seen = state.view === "cameras" && document.visibilityState === "visible";
+  if (seen) cameraNotice(!state.cameras.length ? "Keine Kamera mit Livebild eingerichtet." : token() ? "" : TOKEN_MISSING);
+  for (const picture of livePictures) {
+    if (seen && token()) picture.start();
+    else picture.stop();
+  }
 }
 
 // ---------- history chart ----------
@@ -1012,7 +1269,7 @@ async function loadNotifications() {
 
 function renderSettings() {
   $("token-state").textContent = token()
-    ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern und Benachrichtigungen verwalten."
+    ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Livebilder ansehen und Benachrichtigungen verwalten."
     : "Ohne Token zeigt das Dashboard nur an, und Kamerabilder fehlen. Das Token wird nur in diesem Browser gespeichert.";
   $("token-remove").hidden = !token();
   $("push-state").textContent = pushStatus();
@@ -1034,12 +1291,13 @@ function renderSettings() {
 
 function showView() {
   const wanted = location.hash.slice(1);
-  state.view = ["home", "automations", "settings"].includes(wanted) ? wanted : "home";
+  state.view = ["home", "cameras", "automations", "settings"].includes(wanted) ? wanted : "home";
   for (const view of document.querySelectorAll(".view")) view.hidden = view.id !== `view-${state.view}`;
   for (const tab of document.querySelectorAll(".tabs a")) {
     if (tab.dataset.view === state.view) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   }
+  playCameras();
   if (state.view === "automations") loadAutomations();
   if (state.view === "settings") {
     loadHealth();
@@ -1109,6 +1367,7 @@ window.addEventListener("hashchange", showView);
 window.addEventListener("resize", () => $("chart").open && drawChart());
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") showView();
+  else playCameras();
 });
 setInterval(() => {
   if (document.visibilityState !== "visible") return;

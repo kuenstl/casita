@@ -13,6 +13,7 @@ use hub_core::entity::{EntityId, EntityState};
 use hub_core::notify::{Notification, Notifier};
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
+use hub_core::video::{CameraFeeds, Watched};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -274,6 +275,7 @@ struct Rig {
     say: broadcast::Sender<Say>,
     notes: broadcast::Receiver<Notification>,
     trigger: ShutdownTrigger,
+    feeds: Vec<CameraFeeds>,
     adapter: JoinHandle<()>,
     server: JoinHandle<()>,
 }
@@ -315,6 +317,7 @@ impl Rig {
             fast: true,
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None).unwrap();
+        let feeds = adapter.feeds();
         let (trigger, shutdown) = shutdown::channel();
         let adapter = tokio::spawn(adapter.run(shutdown));
         Self {
@@ -324,6 +327,7 @@ impl Rig {
             say,
             notes,
             trigger,
+            feeds,
             adapter,
             server,
         }
@@ -487,13 +491,19 @@ fn mp4() -> Vec<u8> {
         [&(content.len() as u32 + 8).to_be_bytes()[..], name, content].concat()
     };
     let numbers = |all: &[u32]| -> Vec<u8> { all.iter().flat_map(|n| n.to_be_bytes()).collect() };
+    let settings = boxed(b"avcC", &[1, 0x4d, 0, 0x1e]);
+    let format = boxed(b"avc1", &[&[0; 78][..], &settings].concat());
+    let mut moov = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &format].concat();
+    for name in [b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
+        moov = boxed(name, &moov);
+    }
     let track = [
         boxed(b"tfhd", &numbers(&[0x2_0020, 1, 0x101_0000])),
         boxed(b"trun", &numbers(&[0x5, 7, 0, 0x200_0000])),
     ];
     [
         boxed(b"ftyp", b"iso5"),
-        boxed(b"moov", b"tracks"),
+        moov,
         boxed(b"moof", &boxed(b"traf", &track.concat())),
         boxed(b"mdat", b"frames"),
     ]
@@ -527,6 +537,42 @@ async fn the_picture_is_cut_from_the_video_already_running() {
     assert!(calls.contains("select='gte(n,6)'"), "{calls}");
     assert!(!calls.contains("still"), "{calls}");
     assert_eq!(std::fs::read(dir.join("given.mp4")).unwrap(), mp4());
+    rig.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_small_picture_runs_only_for_viewers() {
+    let (dir, ffmpeg) = pretend_ffmpeg("small", &mp4());
+    let rig = Rig::connected(Fake {
+        ffmpeg: Some(ffmpeg),
+        lenses: 1,
+        ..Fake::default()
+    })
+    .await;
+    let calls = || std::fs::read_to_string(dir.join("called")).unwrap_or_default();
+    rig.until("the large picture", |_| calls().contains("subtype=0"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!calls().contains("subtype=1"));
+    assert_eq!((rig.feeds.len(), rig.feeds[0].id.as_str()), (1, "door"));
+
+    let mut viewer = rig.feeds[0].lenses[0].small.watch();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(3), viewer.next())
+            .await
+            .expect("video")
+    };
+    let Watched::Start { codec, init } = next().await else {
+        panic!("a packet before the start");
+    };
+    assert_eq!(&*codec, "avc1.4d001e");
+    let Watched::Packet(piece) = next().await else {
+        panic!("no packet");
+    };
+    assert_eq!([init, piece].concat(), mp4());
+    assert!(calls().contains("subtype=1"));
     rig.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

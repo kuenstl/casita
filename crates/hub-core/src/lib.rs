@@ -11,3 +11,4 @@ pub mod record;
 pub mod rooms;
 pub mod shutdown;
 pub mod store;
+pub mod video;

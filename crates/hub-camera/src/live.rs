@@ -7,148 +7,37 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bytes::Bytes;
 use hub_core::backoff::Backoff;
 use hub_core::shutdown::Shutdown;
+use hub_core::video::{Feed, Packet};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, info, warn};
 
+use crate::mp4::{Cutter, Init, NotMp4, Part, Piece};
 use crate::still::{StillError, VideoStream};
 
 /// How much video is kept, at least, once that much has arrived.
 const KEEP: Duration = Duration::from_secs(10);
 /// However the camera is set, no lens takes more memory than this.
 const MAX_KEPT_BYTES: usize = 32 * 1024 * 1024;
-/// No part of the MP4 comes near this.
-const MAX_BOX_BYTES: usize = 16 * 1024 * 1024;
 /// Length of a piece, in millionths of a second. A key frame always starts
 /// a new one.
 const PIECE_MICROS: &str = "500000";
 /// Older than this, the newest piece does not show what happens now.
 const FRESH: Duration = Duration::from_secs(3);
+/// How long a stream that only runs for viewers goes on without any, so
+/// that a page loaded anew does not start it anew.
+const LINGER: Duration = Duration::from_secs(10);
 /// `ffmpeg`'s last messages, to explain a failure.
 const KEPT_LINES: usize = 10;
-
-/// A piece of video: some frames that follow on the piece before.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Piece {
-    bytes: Bytes,
-    /// Starts with a key frame, so that decoding can begin here.
-    key: bool,
-    frames: u32,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Part {
-    /// What a player needs before the first piece.
-    Init(Bytes),
-    Piece(Piece),
-}
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("what ffmpeg wrote is not the expected MP4")]
-struct NotMp4;
-
-/// Cuts `ffmpeg`'s output into its parts as the bytes arrive.
-#[derive(Debug, Default)]
-struct Cutter {
-    buffer: Vec<u8>,
-    init: Vec<u8>,
-    /// The table of contents of the next piece.
-    moof: Vec<u8>,
-}
-
-fn number(bytes: &[u8], at: usize) -> Option<u32> {
-    let field = bytes.get(at..at.checked_add(4)?)?;
-    Some(u32::from_be_bytes(field.try_into().ok()?))
-}
-
-/// The content of the first box called `name` directly inside `content`.
-fn find<'a>(mut content: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
-    loop {
-        let size = number(content, 0)? as usize;
-        let inside = content.get(8..size)?;
-        if content[4..8] == *name {
-            return Some(inside);
-        }
-        content = &content[size..];
-    }
-}
-
-/// Whether a piece starts with a key frame, and how many frames it has.
-fn contents(moof: &[u8]) -> Option<(bool, u32)> {
-    /// "This frame needs others."
-    const NOT_KEY: u32 = 0x1_0000;
-    let track = find(moof.get(8..)?, b"traf")?;
-    let (header, run) = (find(track, b"tfhd")?, find(track, b"trun")?);
-    let (given, run_given) = (number(header, 0)?, number(run, 0)?);
-    let length = |given: u32, fields: &[(u32, usize)]| -> usize {
-        let present = fields.iter().filter(|(bit, _)| given & bit != 0);
-        present.map(|(_, length)| length).sum()
-    };
-    // After the number of frames; what is said of the first frame itself
-    // goes before what is said of all.
-    let first = 8 + length(run_given, &[(0x1, 4)]);
-    let flags = if run_given & 0x4 != 0 {
-        number(run, first)?
-    } else if run_given & 0x400 != 0 {
-        number(run, first + length(run_given, &[(0x100, 4), (0x200, 4)]))?
-    } else if given & 0x20 != 0 {
-        number(
-            header,
-            8 + length(given, &[(0x1, 8), (0x2, 4), (0x8, 4), (0x10, 4)]),
-        )?
-    } else {
-        0
-    };
-    Some((flags & NOT_KEY == 0, number(run, 4)?))
-}
-
-impl Cutter {
-    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Part>, NotMp4> {
-        self.buffer.extend_from_slice(bytes);
-        let mut parts = Vec::new();
-        while let Some(size) = number(&self.buffer, 0) {
-            let size = size as usize;
-            if !(8..=MAX_BOX_BYTES).contains(&size) {
-                return Err(NotMp4);
-            }
-            if self.buffer.len() < size {
-                break;
-            }
-            let whole: Vec<u8> = self.buffer.drain(..size).collect();
-            match &whole[4..8] {
-                b"ftyp" => self.init = whole,
-                b"moov" => {
-                    self.init.extend_from_slice(&whole);
-                    parts.push(Part::Init(std::mem::take(&mut self.init).into()));
-                }
-                b"moof" => self.moof = whole,
-                b"mdat" => {
-                    let (key, frames) = contents(&self.moof).ok_or(NotMp4)?;
-                    let mut bytes = std::mem::take(&mut self.moof);
-                    bytes.extend_from_slice(&whole);
-                    parts.push(Part::Piece(Piece {
-                        bytes: bytes.into(),
-                        key,
-                        frames,
-                    }));
-                }
-                // An index at the end, and the like.
-                _ => {}
-            }
-        }
-        Ok(parts)
-    }
-}
 
 /// The last seconds of one connection to the camera.
 #[derive(Debug, Default)]
 struct Kept {
-    init: Bytes,
+    init: Init,
     /// With the time each arrived. The first one starts with a key frame.
     pieces: VecDeque<(Instant, Piece)>,
     bytes: usize,
@@ -201,7 +90,7 @@ impl Kept {
             return None;
         }
         let start = self.pieces.iter().rposition(|(_, piece)| piece.key)?;
-        let mut file = self.init.to_vec();
+        let mut file = self.init.bytes.to_vec();
         let mut frames = 0;
         for (_, piece) in self.pieces.range(start..) {
             file.extend_from_slice(&piece.bytes);
@@ -257,19 +146,41 @@ pub(crate) struct Lens {
     video: VideoStream,
     /// Counts from 1.
     channel: u32,
+    /// Dahua's number for the stream: 0 is the large picture, 1 the small.
+    subtype: u8,
     timing: Timing,
+    feed: Feed,
     kept: Arc<Mutex<Kept>>,
 }
 
 impl Lens {
+    /// The large picture, which runs all the time.
     pub fn new(name: String, video: VideoStream, channel: u32, timing: Timing) -> Self {
         Self {
             name,
             video,
             channel,
+            subtype: 0,
             timing,
+            feed: Feed::default(),
             kept: Arc::default(),
         }
+    }
+
+    /// The same lens's small picture, which runs only while it is watched.
+    pub fn small(&self) -> Self {
+        Self {
+            name: format!("{} (small)", self.name),
+            subtype: 1,
+            feed: Feed::default(),
+            kept: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Where the video can be watched.
+    pub fn feed(&self) -> Feed {
+        self.feed.clone()
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
@@ -290,6 +201,10 @@ impl Lens {
         self.video.still(self.channel).await
     }
 
+    fn on_demand(&self) -> bool {
+        self.subtype != 0
+    }
+
     /// Keeps the video running. Connects only while `logged_in` says that
     /// the camera is there and takes the password: every wrong attempt
     /// counts towards locking the account.
@@ -298,9 +213,23 @@ impl Lens {
             let mut backoff = Backoff::new(self.timing.backoff.0, self.timing.backoff.1);
             // Whether a failure has been logged since it last worked.
             let mut said = false;
-            while logged_in.wait_for(|yes| *yes).await.is_ok() {
+            loop {
+                if self.on_demand() {
+                    self.feed.wanted().await;
+                }
+                if logged_in.wait_for(|yes| *yes).await.is_err() {
+                    return;
+                }
                 let started = Instant::now();
-                let broken = self.follow(&mut said).await;
+                let broken = tokio::select! {
+                    broken = self.follow(&mut said) => Some(broken),
+                    () = self.feed.unwanted_for(LINGER), if self.on_demand() => None,
+                };
+                self.feed.stop();
+                let Some(broken) = broken else {
+                    debug!(lens = %self.name, "nobody is watching any more");
+                    continue;
+                };
                 if said {
                     debug!(lens = %self.name, %broken, "still no video");
                 } else {
@@ -330,7 +259,7 @@ impl Lens {
             Ok(relay) => relay,
             Err(err) => return Broken::Start(err.kind()),
         };
-        let url = self.video.url(relay.port(), self.channel, 0);
+        let url = self.video.url(relay.port(), self.channel, self.subtype);
         let child = Command::new(self.video.program())
             .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
             .args(["-rtsp_transport", "tcp", "-i", &url])
@@ -395,6 +324,16 @@ impl Lens {
                     *said = false;
                     info!(lens = %self.name, "video is running");
                 }
+                match &part {
+                    Part::Init(Init { bytes, codec }) => match codec {
+                        Some(codec) => self.feed.start(codec, bytes.clone()),
+                        None => warn!(lens = %self.name, "browsers cannot show this video format"),
+                    },
+                    Part::Piece(piece) => self.feed.send(Packet {
+                        bytes: piece.bytes.clone(),
+                        key: piece.key,
+                    }),
+                }
                 self.kept().take(part, Instant::now());
             }
         }
@@ -419,95 +358,7 @@ async fn last_lines(stderr: impl AsyncRead + Unpin) -> VecDeque<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn boxed(name: &[u8; 4], content: &[u8]) -> Vec<u8> {
-        let size = (content.len() as u32 + 8).to_be_bytes();
-        [&size[..], name, content].concat()
-    }
-
-    fn numbers(all: &[u32]) -> Vec<u8> {
-        all.iter().flat_map(|n| n.to_be_bytes()).collect()
-    }
-
-    /// As ffmpeg writes them: "not a key frame" for all, and an exception
-    /// for the first if it is one.
-    fn piece(key: bool, frames: u32, size: usize) -> Vec<u8> {
-        let header = numbers(&[0x2_0038, 1, 6000, 900, 0x101_0000]);
-        let run = if key {
-            numbers(&[0x205, frames, 108, 0x200_0000, 900])
-        } else {
-            numbers(&[0x201, frames, 108, 900])
-        };
-        let track = [boxed(b"tfhd", &header), boxed(b"trun", &run)].concat();
-        let moof = [boxed(b"mfhd", &[0; 8]), boxed(b"traf", &track)].concat();
-        [boxed(b"moof", &moof), boxed(b"mdat", &vec![7; size])].concat()
-    }
-
-    fn init() -> Vec<u8> {
-        [boxed(b"ftyp", b"iso5"), boxed(b"moov", b"tracks")].concat()
-    }
-
-    fn cut(bytes: &[u8]) -> Vec<Part> {
-        Cutter::default().push(bytes).unwrap()
-    }
-
-    #[test]
-    fn output_is_cut_wherever_the_bytes_happen_to_break() {
-        let all = [
-            init(),
-            piece(true, 7, 100),
-            piece(false, 8, 50),
-            boxed(b"mfra", b""),
-        ]
-        .concat();
-        let mut cutter = Cutter::default();
-        let parts: Vec<Part> = all
-            .chunks(3)
-            .flat_map(|bytes| cutter.push(bytes).unwrap())
-            .collect();
-        let expected = |key, frames, size| {
-            Part::Piece(Piece {
-                bytes: piece(key, frames, size).into(),
-                key,
-                frames,
-            })
-        };
-        assert_eq!(
-            parts,
-            [
-                Part::Init(init().into()),
-                expected(true, 7, 100),
-                expected(false, 8, 50)
-            ]
-        );
-        assert_eq!(cut(&all), parts);
-    }
-
-    #[test]
-    fn frames_may_carry_their_own_flags() {
-        let moof = |run: &[u32]| {
-            let track = [
-                boxed(b"tfhd", &numbers(&[0, 1])),
-                boxed(b"trun", &numbers(run)),
-            ];
-            boxed(b"moof", &boxed(b"traf", &track.concat()))
-        };
-        let run = |flags| [0xf01, 1, 108, 6000, 900, flags, 0];
-        assert_eq!(contents(&moof(&run(0x200_0000))), Some((true, 1)));
-        assert_eq!(contents(&moof(&run(0x101_0000))), Some((false, 1)));
-        // Cut short.
-        assert_eq!(contents(&moof(&run(0)[..4])), None);
-        assert_eq!(contents(&[]), None);
-    }
-
-    #[test]
-    fn anything_else_is_noticed() {
-        for wrong in [&b"\xff\xd8\xff\xe0pretend"[..], &[0; 8]] {
-            assert_eq!(Cutter::default().push(wrong), Err(NotMp4));
-        }
-        // A piece without its table.
-        assert_eq!(Cutter::default().push(&boxed(b"mdat", b"")), Err(NotMp4));
-    }
+    use crate::mp4::tests::{cut, init, piece};
 
     #[test]
     fn ten_seconds_are_kept_from_a_key_frame_on() {

@@ -269,6 +269,40 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         });
     }
 
+    // Made before the API, which hands out its video, but started later.
+    let camera_adapter = if config.cameras.is_empty() {
+        None
+    } else {
+        let options = CameraOptions {
+            cameras: config
+                .cameras
+                .iter()
+                .map(|camera| CameraSpec {
+                    protocol: match camera.protocol {
+                        CameraProtocol::Http => Protocol::Http,
+                        CameraProtocol::App => Protocol::Dhip,
+                    },
+                    id: camera.device_id().to_owned(),
+                    name: camera.name.clone(),
+                    host: camera.host.clone(),
+                    user: camera.user.clone(),
+                    notify: camera.notify,
+                    lenses: camera.lenses,
+                })
+                .collect(),
+            password: config
+                .camera_password
+                .as_ref()
+                .map(|password| password.expose().to_owned())
+                .unwrap_or_default(),
+            ..CameraOptions::default()
+        };
+        Some(
+            CameraAdapter::new(store.clone(), notifier.clone(), options, recorder.clone())
+                .context("cannot start the camera adapter")?,
+        )
+    };
+
     // Bind before starting adapters so a busy port fails the start at once.
     let listener = tokio::net::TcpListener::bind(config.api.listen)
         .await
@@ -282,6 +316,11 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         rooms: Arc::new(config.rooms().map_err(anyhow::Error::msg)?),
         notifier: notifier.clone(),
         push: push_info,
+        cameras: camera_adapter
+            .as_ref()
+            .map(CameraAdapter::feeds)
+            .unwrap_or_default()
+            .into(),
         allowed_hosts: config.api.allowed_hosts.clone().into(),
         api_token: config.api.token.as_ref().map(|t| t.expose().into()),
         shutdown: shutdown.clone(),
@@ -372,35 +411,8 @@ async fn run(config: Config, recorder: Option<Arc<Recorder>>, shutdown: Shutdown
         info!(radios = config.radios.len(), "radio adapter started");
     }
 
-    if !config.cameras.is_empty() {
-        let options = CameraOptions {
-            cameras: config
-                .cameras
-                .iter()
-                .map(|camera| CameraSpec {
-                    protocol: match camera.protocol {
-                        CameraProtocol::Http => Protocol::Http,
-                        CameraProtocol::App => Protocol::Dhip,
-                    },
-                    id: camera.device_id().to_owned(),
-                    name: camera.name.clone(),
-                    host: camera.host.clone(),
-                    user: camera.user.clone(),
-                    notify: camera.notify,
-                    lenses: camera.lenses,
-                })
-                .collect(),
-            password: config
-                .camera_password
-                .as_ref()
-                .map(|password| password.expose().to_owned())
-                .unwrap_or_default(),
-            ..CameraOptions::default()
-        };
-        // Cameras are only read from, so this runs in read-only mode too.
-        let adapter =
-            CameraAdapter::new(store.clone(), notifier.clone(), options, recorder.clone())
-                .context("cannot start the camera adapter")?;
+    // Cameras are only read from, so this runs in read-only mode too.
+    if let Some(adapter) = camera_adapter {
         let shutdown = shutdown.clone();
         tasks.spawn(async move {
             adapter.run(shutdown).await;

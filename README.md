@@ -440,6 +440,12 @@ use up one of the camera's connections. The last lines are the result:
   a port on its own machine for `ffmpeg` and does the encryption itself.
   Cameras without TLS are spoken to plainly. The camera's certificate is
   not checked, because it is signed by the camera itself.
+- **Live pictures** are in the dashboard's "Kameras" tab, one to two
+  seconds behind. They need the API token (Settings) and run only while the
+  tab is visible. The large picture is H.265 (2880x1620); a browser that
+  does not play it gets the small one (640x360), and the tab says so. The
+  small one is fetched from the camera only while someone watches. iPhones
+  need iOS 17.1 or later.
 - While `ffmpeg` runs, and that is now all the time, the camera's user
   name and password are in its command line, visible to anyone who can list processes on the Pi (inside
   the container: nobody else). It is kept out of the hub's log.
@@ -558,6 +564,8 @@ Default address `0.0.0.0:8080`.
 | `GET /notifications?limit=` | notifications, newest first; `picture` ids only with the token |
 | `GET /pictures/{id}` | the JPEG that came with a notification; no token, the id is the secret |
 | `GET /push/key` | whether Web Push is on, and the public key to subscribe with |
+| `GET /cameras` | cameras with live video, and how many lenses each has |
+| `GET /cameras/<id>/<lens>/live` | live video over a WebSocket (H.265 or H.264 in MP4); `?size=small` for the small picture. The first message must be `{"token": "..."}` |
 | `GET /ws` | WebSocket: a snapshot, then every change |
 | `GET /` | the dashboard |
 | `POST /entities/{id}/command` | sends a command; needs the bearer token |
@@ -732,11 +740,14 @@ plain HTML, CSS and JavaScript, no external files, so it also works when the
 internet is down.
 
 - **Home** shows the devices by room. Tap a switch to toggle it; what is on
-  has a green background. Covers have open, stop, close and a position slider if the device
-  is calibrated, and a small window shows how far down they are. Tap an
-  underlined number to see its history (24 hours or 7 days). The dashboard
-  always shows what the device reported, never what was merely requested:
-  after a tap it says "Warte auf das Gerät" until the report arrives.
+  has a green background. Covers have open, stop, close and a position
+  slider if the device is calibrated, and a small window shows how far down
+  they are. Tap an underlined number to see its history (24 hours or 7
+  days). The dashboard always shows what the device reported, never what
+  was merely requested: after a tap it says "Warte auf das Gerät" until the
+  report arrives.
+- **Cameras** ("Kameras") shows live pictures; the tab is only there if a
+  camera has them. See the section on cameras above.
 - **Automations** lists the rules with their last run, and the command log.
 - **Settings** holds the API token, notifications and the hub's state.
 

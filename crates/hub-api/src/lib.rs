@@ -10,6 +10,9 @@
 //! - `GET /notifications?limit=<n>` — newest first; the ids of pictures only
 //!   with the bearer token
 //! - `GET /push/key` — whether Web Push is on, and the key to subscribe with
+//! - `GET /cameras` — those with live video, and how many lenses each has
+//! - `GET /cameras/{id}/{lens}/live?size=small` — live video over a
+//!   WebSocket, see the `video` module; needs the token
 //! - `GET /ws` — a snapshot, then every change as it happens
 //! - `GET /` and a few static files — the dashboard
 //! - `POST /entities/{id}/command` — the one route that reaches a device.
@@ -19,6 +22,7 @@
 //!   bearer token too, but touch no device and work while read-only.
 
 mod guard;
+mod video;
 mod web;
 
 use std::sync::Arc;
@@ -39,12 +43,13 @@ use hub_core::notify::{EndpointPolicy, Notifier, PushSubscription};
 use hub_core::rooms::Rooms;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::{Event, StateStore};
+use hub_core::video::CameraFeeds;
 use hub_history::{History, HistoryQuery};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
@@ -64,6 +69,8 @@ pub struct AppState {
     pub automations: AutomationBoard,
     pub rooms: Arc<Rooms>,
     pub notifier: Notifier,
+    /// Cameras with live video.
+    pub cameras: Arc<[CameraFeeds]>,
     /// Set when Web Push is configured.
     pub push: Option<PushInfo>,
     /// The bearer token that authorizes commands. Without one, no command
@@ -99,9 +106,12 @@ pub fn router(state: AppState) -> Router {
             post(push_subscribe).delete(push_unsubscribe),
         )
         .route("/push/test", post(push_test))
+        .route("/cameras", get(video::list))
+        .route("/cameras/{id}/{lens}/live", get(video::live))
         .route("/ws", get(websocket))
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .layer(Extension(Arc::new(Semaphore::new(MAX_WS_CLIENTS))))
+        .layer(Extension(video::Seats::default()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard::check_host,
@@ -463,33 +473,40 @@ async fn push_test(
     Ok(Json(json!({ "status": "sent", "notification": sent })))
 }
 
+/// Whether a WebSocket may be opened, and a place for it.
+fn open_socket(
+    app: &AppState,
+    headers: &HeaderMap,
+    slots: Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit, ApiError> {
+    if !guard::same_origin(headers, &app.allowed_hosts) {
+        return Err(ApiError::Command(
+            StatusCode::FORBIDDEN,
+            "foreign_origin",
+            "only the hub's own dashboard may connect from a browser".into(),
+        ));
+    }
+    slots.try_acquire_owned().map_err(|_| {
+        ApiError::Command(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many",
+            "too many open connections".into(),
+        )
+    })
+}
+
 async fn websocket(
     State(app): State<AppState>,
     Extension(slots): Extension<Arc<Semaphore>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
-) -> Response {
-    if !guard::same_origin(&headers, &app.allowed_hosts) {
-        return ApiError::Command(
-            StatusCode::FORBIDDEN,
-            "foreign_origin",
-            "only the hub's own dashboard may connect from a browser".into(),
-        )
-        .into_response();
-    }
-    let Ok(slot) = slots.try_acquire_owned() else {
-        return ApiError::Command(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many",
-            "too many open connections".into(),
-        )
-        .into_response();
-    };
-    upgrade.on_upgrade(move |socket| async move {
+) -> Result<Response, ApiError> {
+    let slot = open_socket(&app, &headers, slots)?;
+    Ok(upgrade.on_upgrade(move |socket| async move {
         stream(socket, app).await;
         drop(slot);
         debug!("websocket client gone");
-    })
+    }))
 }
 
 fn snapshot_message(entities: &[Arc<Entity>]) -> String {

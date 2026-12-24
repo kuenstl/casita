@@ -22,6 +22,7 @@
     <a class="brand" href="#home">casita</a>
     <nav class="tabs" aria-label="Ansichten">
       <a href="#home" data-view="home"><span>Zuhause</span></a>
+      <a href="#cameras" data-view="cameras" id="tab-cameras" hidden><span>Kameras</span></a>
       <a href="#automations" data-view="automations"><span>Automatisierungen</span></a>
       <a href="#settings" data-view="settings"><span>Einstellungen</span></a>
     </nav>
@@ -34,6 +35,12 @@
       <p class="notice alarm" id="alarm" role="alert" hidden></p>
       <p class="notice" id="mode" hidden></p>
       <div class="rooms" id="rooms"><p class="empty">Geräte werden geladen</p></div>
+    </section>
+
+    <section id="view-cameras" class="view" aria-label="Kameras" hidden>
+      <h1>Kameras</h1>
+      <p class="notice" id="cameras-notice" hidden></p>
+      <div id="cameras"></div>
     </section>
 
     <section id="view-automations" class="view" aria-label="Automatisierungen" hidden>

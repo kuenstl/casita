@@ -12,6 +12,7 @@ use hub_core::notify::{MAX_PICTURE_BYTES, Notifier};
 use hub_core::record::Recorder;
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
+use hub_core::video::{CameraFeeds, LensFeeds};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -325,6 +326,8 @@ struct Follower {
     password: String,
     video: VideoStream,
     lenses: Vec<Lens>,
+    /// The same lenses' small pictures, for viewers.
+    small: Vec<Lens>,
     /// Tells the lenses whether the camera is there and takes the password.
     logged_in: watch::Sender<bool>,
     /// Whether the missing ffmpeg has been mentioned.
@@ -603,9 +606,11 @@ impl CameraAdapter {
                     let name = format!("{} {channel}", spec.name);
                     Lens::new(name, video.clone(), channel, live_timing)
                 };
+                let lenses: Vec<Lens> = (1..=lenses).map(lens).collect();
                 Ok(Follower {
                     password: options.password.clone(),
-                    lenses: (1..=lenses).map(lens).collect(),
+                    small: lenses.iter().map(Lens::small).collect(),
+                    lenses,
                     logged_in: watch::Sender::new(false),
                     video,
                     no_ffmpeg_said: Arc::default(),
@@ -628,6 +633,27 @@ impl CameraAdapter {
             })
             .collect::<Result<_, CameraError>>()?;
         Ok(Self { followers })
+    }
+
+    /// The cameras whose video can be watched.
+    pub fn feeds(&self) -> Vec<CameraFeeds> {
+        self.followers
+            .iter()
+            .filter(|follower| !follower.lenses.is_empty())
+            .map(|follower| CameraFeeds {
+                id: follower.spec.id.clone(),
+                name: follower.spec.name.clone(),
+                lenses: follower
+                    .lenses
+                    .iter()
+                    .zip(&follower.small)
+                    .map(|(large, small)| LensFeeds {
+                        large: large.feed(),
+                        small: small.feed(),
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 
     fn register(&self) {
@@ -657,7 +683,7 @@ impl CameraAdapter {
         self.register();
         let mut tasks = tokio::task::JoinSet::new();
         for follower in self.followers {
-            for lens in &follower.lenses {
+            for lens in follower.lenses.iter().chain(&follower.small) {
                 let logged_in = follower.logged_in.subscribe();
                 tasks.spawn(lens.clone().run(logged_in, shutdown.clone()));
             }

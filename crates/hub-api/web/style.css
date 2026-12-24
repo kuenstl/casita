@@ -190,11 +190,17 @@ input {
   font-weight: 500;
 }
 
-/* The three words side by side on the narrowest phones too. */
-@media (max-width: 22rem) {
+/* All the words side by side on a phone, with the cameras' four. */
+@media (max-width: 30rem) {
   .tabs a {
     padding: 0 0.25rem;
     font-size: 0.875rem;
+  }
+}
+
+@media (max-width: 21rem) {
+  .tabs a {
+    font-size: 0.75rem;
   }
 }
 
@@ -509,6 +515,7 @@ button.device:hover:not([aria-disabled="true"]) .toggle {
 .controls button,
 .ranges button,
 .row button,
+.camera button,
 dialog header button,
 .toast button {
   min-height: 2.75rem;
@@ -549,6 +556,7 @@ dialog header button,
 .controls button:hover:not(:disabled),
 .ranges button:hover:not([aria-pressed="true"]),
 .row button:hover:not(.primary),
+.camera button:hover,
 dialog header button:hover {
   background: var(--touch);
 }
@@ -704,6 +712,57 @@ button.reading:hover .figure {
   margin: 0.25rem 0 0.35rem;
   color: var(--soft);
   font-style: italic;
+}
+
+/* ---------- cameras ---------- */
+
+.cameras {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(26rem, 100%), 1fr));
+  gap: 1.5rem 3rem;
+}
+
+.camera {
+  margin: 0;
+}
+
+.camera video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  /* Night pictures look wrong on anything but black. */
+  background: #000;
+  border-radius: 0.5rem;
+}
+
+.camera video:fullscreen {
+  border-radius: 0;
+}
+
+.camera figcaption {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.6rem;
+}
+
+.camera button {
+  margin-left: auto;
+}
+
+/* Green while the picture is live, like everything that is on. */
+.camera .link {
+  margin: 0;
+  color: var(--on);
+}
+
+.camera .link.off {
+  color: var(--soft);
+  font-weight: 400;
+}
+
+.camera .hint {
+  margin: 0.35rem 0 0;
 }
 
 /* ---------- automations and lists ---------- */
