@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hub_core::command::{Action, Command, CommandError, CommandGate, CommandRouter};
-use hub_core::entity::{EntityId, EntityState};
+use hub_core::command::{Action, Command, CommandError, CommandGate, CommandRouter, Source};
+use hub_core::entity::{EntityId, EntityState, SensorValue};
 use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::store::StateStore;
 use hub_radio::{RadioAdapter, RadioOptions};
@@ -17,6 +17,8 @@ const PIN: &str = "4711";
 #[derive(Debug, Default)]
 struct Fake {
     power: u32,
+    /// 0 internet radio, 1 Spotify, 2 DAB.
+    mode: u32,
     volume: u32,
     mute: u32,
     nav: u32,
@@ -63,7 +65,7 @@ fn answer(fake: &mut Fake, line: &str) -> (u16, String) {
             ),
         )
     };
-    let waking = node.contains(".audio.") || node.contains(".nav.");
+    let waking = node.contains(".audio.") || node.ends_with(".mode") || node.contains(".nav.");
     if verb == "SET" && waking && fake.blocked > 0 {
         fake.blocked -= 1;
         return status("FS_NODE_BLOCKED");
@@ -71,6 +73,35 @@ fn answer(fake: &mut Fake, line: &str) -> (u16, String) {
     match (verb, node, value) {
         ("GET", "netRemote.sys.power", _) => number(fake.power),
         ("GET", "netRemote.sys.caps.volumeSteps", _) => number(21),
+        ("GET", "netRemote.sys.audio.volume", _) => number(fake.volume),
+        ("GET", "netRemote.sys.mode", _) => number(fake.mode),
+        ("LIST_GET_NEXT", "netRemote.sys.caps.validModes/-1", _) => {
+            let items: String = [
+                ("IR", "Internetradio"),
+                ("Spotify", "Spotify"),
+                ("DAB", "DAB"),
+            ]
+            .iter()
+            .enumerate()
+            .map(|(key, (id, label))| {
+                format!(
+                    "<item key=\"{key}\">\n<field name=\"id\"><c8_array>{id}</c8_array></field>\n\
+                         <field name=\"selectable\"><u8>1</u8></field>\n\
+                         <field name=\"label\"><c8_array>{label}</c8_array></field>\n</item>\n"
+                )
+            })
+            .collect();
+            (
+                200,
+                format!(
+                    "<fsapiResponse>\n<status>FS_OK</status>\n{items}<listend/>\n</fsapiResponse>"
+                ),
+            )
+        }
+        ("SET", "netRemote.sys.mode", Some(v)) if fake.power == 1 => {
+            fake.mode = v;
+            status("FS_OK")
+        }
         ("SET", "netRemote.sys.power", Some(v)) => {
             fake.power = v;
             status("FS_OK")
@@ -170,12 +201,25 @@ impl Hub {
         }
     }
 
+    /// The value of `source` or `volume`, while it is available.
+    fn extra(&self, key: &str) -> Option<SensorValue> {
+        let entity = self.store.get(&EntityId::new("radio", "kitchen", key))?;
+        match entity.state.clone()? {
+            EntityState::Sensor { value } if entity.available => Some(value),
+            _ => None,
+        }
+    }
+
     async fn send(&self, action: Action) -> Result<(), CommandError> {
+        self.send_to("power", action).await
+    }
+
+    async fn send_to(&self, key: &str, action: Action) -> Result<(), CommandError> {
         self.router
             .send(
                 "test",
                 Command {
-                    entity: id(),
+                    entity: EntityId::new("radio", "kitchen", key),
                     action,
                 },
             )
@@ -390,11 +434,89 @@ async fn read_only_only_ever_asks() {
         assert!(
             fake.seen
                 .iter()
-                .all(|line| line == "GET netRemote.sys.power"),
+                .all(|line| line.starts_with("GET ") || line.starts_with("LIST_GET_NEXT ")),
             "{:?}",
             fake.seen
         );
         assert_eq!(fake.power, 0);
     }
+    hub.stop().await;
+}
+
+fn text(value: &str) -> Option<SensorValue> {
+    Some(SensorValue::Text(value.into()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shows_and_changes_source_and_volume() {
+    let (host, fake) = radio(Fake {
+        power: 1,
+        mode: 2,
+        volume: 5,
+        mute: 1,
+        ..Fake::default()
+    })
+    .await;
+    let hub = start(&host, PIN, false);
+    // A source the hub cannot switch to is shown as the radio calls it.
+    until("DAB", || hub.extra("source") == text("DAB")).await;
+    until("25 %", || {
+        hub.extra("volume") == Some(SensorValue::Number(25.0))
+    })
+    .await;
+
+    let spotify = Action::SetSource {
+        input: Source::Spotify,
+    };
+    hub.send_to("source", spotify).await.unwrap();
+    until("Spotify", || hub.extra("source") == text("spotify")).await;
+    hub.send_to("volume", Action::SetVolume { volume: 50 })
+        .await
+        .unwrap();
+    until("50 %", || {
+        hub.extra("volume") == Some(SensorValue::Number(50.0))
+    })
+    .await;
+    assert_eq!(
+        sets(&fake),
+        [
+            "SET netRemote.sys.mode 1",
+            "SET netRemote.sys.audio.mute 0",
+            "SET netRemote.sys.audio.volume 10",
+        ]
+    );
+
+    // Each command only where it belongs.
+    assert!(hub.send(spotify).await.is_err());
+    assert!(hub.send_to("source", Action::TurnOn).await.is_err());
+
+    fake.lock().unwrap().silent = true;
+    until("both unavailable", || {
+        hub.extra("source").is_none() && hub.extra("volume").is_none()
+    })
+    .await;
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_a_source_switches_the_radio_on() {
+    let (host, fake) = radio(Fake {
+        mode: 1,
+        blocked: 2,
+        ..Fake::default()
+    })
+    .await;
+    let hub = start(&host, PIN, false);
+    until("known", || hub.extra("source") == text("spotify")).await;
+    hub.send_to(
+        "source",
+        Action::SetSource {
+            input: Source::InternetRadio,
+        },
+    )
+    .await
+    .unwrap();
+    until("on", || hub.power() == Some((true, true))).await;
+    assert_eq!(fake.lock().unwrap().mode, 0);
     hub.stop().await;
 }

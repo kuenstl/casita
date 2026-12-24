@@ -69,6 +69,8 @@ pub enum ActionKind {
     Stop,
     SetPosition,
     Play,
+    SetVolume,
+    SetSource,
 }
 
 impl ActionKind {
@@ -84,6 +86,26 @@ impl ActionKind {
             Self::Stop => "stop",
             Self::SetPosition => "set_position",
             Self::Play => "play",
+            Self::SetVolume => "set_volume",
+            Self::SetSource => "set_source",
+        }
+    }
+}
+
+/// Where a radio's sound comes from. Only what the hub can switch to; a
+/// radio may play from elsewhere (DAB, a cable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    InternetRadio,
+    Spotify,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InternetRadio => "internet_radio",
+            Self::Spotify => "spotify",
         }
     }
 }
@@ -110,14 +132,23 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         volume: Option<u8>,
     },
+    /// Volume in percent of the device's own scale.
+    SetVolume {
+        volume: u8,
+    },
+    /// `input`, because in the command log `source` is who asked.
+    SetSource {
+        input: Source,
+    },
 }
 
-/// The numbers an action may carry, as written in the config file.
+/// What an action may carry, as written in the config file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ActionParts {
     pub position: Option<u8>,
     pub preset: Option<u8>,
     pub volume: Option<u8>,
+    pub input: Option<Source>,
 }
 
 impl Action {
@@ -131,25 +162,38 @@ impl Action {
             Self::Stop => ActionKind::Stop,
             Self::SetPosition { .. } => ActionKind::SetPosition,
             Self::Play { .. } => ActionKind::Play,
+            Self::SetVolume { .. } => ActionKind::SetVolume,
+            Self::SetSource { .. } => ActionKind::SetSource,
         }
     }
 
-    /// Builds an action from its kind and the numbers given with it, as
+    /// Builds an action from its kind and what is given with it, as
     /// written in the config file.
     pub fn from_parts(kind: ActionKind, parts: ActionParts) -> Result<Self, InvalidAction> {
         let ActionParts {
             position,
             preset,
             volume,
+            input,
         } = parts;
-        if kind != ActionKind::Play && (preset.is_some() || volume.is_some()) {
+        let takes_volume = matches!(kind, ActionKind::Play | ActionKind::SetVolume);
+        if (preset.is_some() && kind != ActionKind::Play) || (volume.is_some() && !takes_volume) {
             return Err(InvalidAction::PlayPartsUnexpected(kind));
+        }
+        if input.is_some() && kind != ActionKind::SetSource {
+            return Err(InvalidAction::SourceUnexpected(kind));
         }
         let action = match (kind, position) {
             (ActionKind::SetPosition, Some(position)) => Self::SetPosition { position },
             (ActionKind::SetPosition, None) => return Err(InvalidAction::PositionMissing),
             (_, Some(_)) => return Err(InvalidAction::PositionUnexpected(kind)),
             (ActionKind::Play, None) => Self::Play { preset, volume },
+            (ActionKind::SetVolume, None) => Self::SetVolume {
+                volume: volume.ok_or(InvalidAction::VolumeMissing)?,
+            },
+            (ActionKind::SetSource, None) => Self::SetSource {
+                input: input.ok_or(InvalidAction::SourceMissing)?,
+            },
             (ActionKind::TurnOn, None) => Self::TurnOn,
             (ActionKind::TurnOff, None) => Self::TurnOff,
             (ActionKind::Toggle, None) => Self::Toggle,
@@ -173,7 +217,12 @@ impl Action {
             Self::Play {
                 volume: Some(volume),
                 ..
-            } if volume > 100 => Err(InvalidAction::VolumeOutOfRange(volume)),
+            }
+            | Self::SetVolume { volume }
+                if volume > 100 =>
+            {
+                Err(InvalidAction::VolumeOutOfRange(volume))
+            }
             _ => Ok(()),
         }
     }
@@ -193,6 +242,8 @@ impl std::fmt::Display for Action {
                 }
                 Ok(())
             }
+            Self::SetVolume { volume } => write!(f, "set_volume {volume}"),
+            Self::SetSource { input } => write!(f, "set_source {}", input.as_str()),
             other => f.write_str(other.kind().as_str()),
         }
     }
@@ -212,6 +263,12 @@ pub enum InvalidAction {
     VolumeOutOfRange(u8),
     #[error("{} takes no preset or volume", .0.as_str())]
     PlayPartsUnexpected(ActionKind),
+    #[error("set_volume needs a volume")]
+    VolumeMissing,
+    #[error("set_source needs an input (internet_radio or spotify)")]
+    SourceMissing,
+    #[error("{} takes no input", .0.as_str())]
+    SourceUnexpected(ActionKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +539,7 @@ mod tests {
     #[test]
     fn play_carries_an_optional_preset_and_volume() {
         let parts = |preset, volume| ActionParts {
+            input: None,
             position: None,
             preset,
             volume,
@@ -706,5 +764,55 @@ mod tests {
         };
         let (result, ()) = tokio::join!(send, hold);
         assert_eq!(result, Err(CommandError::Timeout));
+    }
+
+    #[test]
+    fn volume_and_source_are_built_and_logged() {
+        let parts = |volume, input| ActionParts {
+            volume,
+            input,
+            ..ActionParts::default()
+        };
+        let source = Action::SetSource {
+            input: Source::Spotify,
+        };
+        assert_eq!(
+            Action::from_parts(ActionKind::SetSource, parts(None, Some(Source::Spotify))),
+            Ok(source)
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::SetVolume, parts(Some(30), None)),
+            Ok(Action::SetVolume { volume: 30 })
+        );
+        for (kind, volume, input) in [
+            (ActionKind::SetSource, None, None),
+            (ActionKind::SetSource, Some(1), Some(Source::Spotify)),
+            (ActionKind::SetVolume, None, None),
+            (ActionKind::SetVolume, Some(101), None),
+            (ActionKind::TurnOn, None, Some(Source::Spotify)),
+        ] {
+            assert!(
+                Action::from_parts(kind, parts(volume, input)).is_err(),
+                "{kind:?} {volume:?} {input:?}"
+            );
+        }
+
+        // Who asked and what was chosen are both in the log.
+        let record = CommandRecord {
+            at: Timestamp(1),
+            source: "api".into(),
+            command: Command {
+                entity: EntityId::new("radio", "kitchen", "source"),
+                action: source,
+            },
+            result: RESULT_OK.into(),
+            detail: None,
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains(r#""input":"spotify""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<CommandRecord>(&json).unwrap(),
+            record
+        );
     }
 }

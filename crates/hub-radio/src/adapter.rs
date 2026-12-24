@@ -1,18 +1,24 @@
-//! Mirrors each radio's power state as a switch and carries out commands.
+//! Mirrors each radio's power, source and volume and carries out commands.
 
 use std::time::Duration;
 
-use hub_core::command::{Action, ActionKind, Command, CommandRequest, CommandRouter, WriteToken};
-use hub_core::entity::{DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, Timestamp};
+use hub_core::command::{
+    Action, ActionKind, Command, CommandRequest, CommandRouter, Source, WriteToken,
+};
+use hub_core::entity::{
+    DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
+};
 use hub_core::shutdown::Shutdown;
 use hub_core::store::StateStore;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::fsapi::{self, FsError, Radio};
+use crate::fsapi::{self, FsError, Mode, Radio};
 
 const ADAPTER: &str = "radio";
 const KEY: &str = "power";
+const SOURCE_KEY: &str = "source";
+const VOLUME_KEY: &str = "volume";
 const POLL_EVERY: Duration = Duration::from_secs(10);
 /// One missed answer is not "gone": radios on Wi-Fi drop a request now
 /// and then.
@@ -20,6 +26,7 @@ const MISSES_UNTIL_UNAVAILABLE: u8 = 2;
 /// A radio that is waking up refuses some settings for a moment.
 const RETRY_EVERY: Duration = Duration::from_millis(700);
 const VOLUME_TRIES: u8 = 3;
+const MODE_TRIES: u8 = 4;
 const PRESET_TRIES: u8 = 8;
 
 /// The radios to mirror.
@@ -35,12 +42,31 @@ pub struct RadioOptions {
 
 struct Device {
     id: EntityId,
+    source_id: EntityId,
+    volume_id: EntityId,
     name: String,
     radio: Radio,
     on: Option<bool>,
+    /// The radio's modes and volume steps, asked for once.
+    modes: Option<Vec<Mode>>,
+    steps: Option<u32>,
     misses: u8,
     /// Whether the last poll failed, so that it is logged once.
     silent: bool,
+}
+
+impl Device {
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            name: self.name.clone(),
+            manufacturer: None,
+            model: Some("Internet radio (Frontier Silicon)".into()),
+        }
+    }
+
+    fn owns(&self, id: &EntityId) -> bool {
+        [&self.id, &self.source_id, &self.volume_id].contains(&id)
+    }
 }
 
 pub struct RadioAdapter {
@@ -59,9 +85,13 @@ impl RadioAdapter {
             .map(|(id, name, host)| {
                 Ok(Device {
                     id: EntityId::new(ADAPTER, id, KEY),
+                    source_id: EntityId::new(ADAPTER, id, SOURCE_KEY),
+                    volume_id: EntityId::new(ADAPTER, id, VOLUME_KEY),
                     name: name.clone(),
                     radio: Radio::new(host, &options.pin)?,
                     on: None,
+                    modes: None,
+                    steps: None,
                     misses: 0,
                     silent: false,
                 })
@@ -82,8 +112,8 @@ impl RadioAdapter {
     }
 
     /// Lets the adapter take commands from `router`. Not calling this
-    /// keeps it strictly read-only: it then only asks the radios whether
-    /// they are on.
+    /// keeps it strictly read-only: it then only asks the radios for
+    /// their state.
     pub fn with_commands(mut self, router: &CommandRouter) -> Self {
         self.commands = Some(router.register(ADAPTER));
         self
@@ -95,11 +125,7 @@ impl RadioAdapter {
                 id: device.id.clone(),
                 kind: EntityKind::Switch,
                 name: device.name.clone(),
-                device: DeviceInfo {
-                    name: device.name.clone(),
-                    manufacturer: None,
-                    model: Some("Internet radio (Frontier Silicon)".into()),
-                },
+                device: device.info(),
                 class: Some("radio".into()),
                 unit: None,
                 commands: vec![
@@ -126,6 +152,8 @@ impl RadioAdapter {
                 if let Err(err) = store.set_state(&device.id, state, now) {
                     warn!(%err, "cannot store the radio's state");
                 }
+                Self::poll_source(store, device).await;
+                Self::poll_volume(store, device).await;
             }
             Err(err) => {
                 device.misses = device.misses.saturating_add(1);
@@ -136,9 +164,136 @@ impl RadioAdapter {
                     warn!(radio = %device.name, %err, "radio does not answer");
                 }
                 device.silent = true;
-                let _ = store.set_available(&device.id, false, now);
+                for id in [&device.id, &device.source_id, &device.volume_id] {
+                    let _ = store.set_available(id, false, now);
+                }
             }
         }
+    }
+
+    /// Source and volume are extras: a radio that does not tell them
+    /// still switches on and off.
+    async fn poll_source(store: &StateStore, device: &mut Device) {
+        if device.modes.is_none() {
+            let Ok(modes) = device.radio.modes().await else {
+                return;
+            };
+            store.upsert(EntityInfo {
+                id: device.source_id.clone(),
+                kind: EntityKind::Sensor,
+                name: format!("{} Source", device.name),
+                device: device.info(),
+                class: Some("source".into()),
+                unit: None,
+                commands: if modes.iter().any(|m| m.source.is_some() && m.selectable) {
+                    vec![ActionKind::SetSource]
+                } else {
+                    Vec::new()
+                },
+            });
+            device.modes = Some(modes);
+        }
+        let mode = device.radio.get(fsapi::MODE).await.ok().and_then(|key| {
+            let modes = device.modes.as_ref()?;
+            modes.iter().find(|mode| mode.key == key)
+        });
+        let state = mode.map(|mode| EntityState::Sensor {
+            value: SensorValue::Text(
+                mode.source
+                    .map_or_else(|| mode.label.clone(), |s| s.as_str().to_owned()),
+            ),
+        });
+        Self::store_extra(store, &device.source_id, state);
+    }
+
+    async fn poll_volume(store: &StateStore, device: &mut Device) {
+        let steps = match device.steps {
+            Some(steps) => steps,
+            None => {
+                let Ok(steps) = device.radio.get(fsapi::VOLUME_STEPS).await else {
+                    return;
+                };
+                store.upsert(EntityInfo {
+                    id: device.volume_id.clone(),
+                    kind: EntityKind::Sensor,
+                    name: format!("{} Volume", device.name),
+                    device: device.info(),
+                    class: Some("volume".into()),
+                    unit: Some("%".into()),
+                    commands: vec![ActionKind::SetVolume],
+                });
+                device.steps = Some(steps);
+                steps
+            }
+        };
+        let state = device.radio.get(fsapi::VOLUME).await.ok().map(|step| {
+            let percent = fsapi::volume_percent(step, steps);
+            EntityState::Sensor {
+                value: SensorValue::Number(f64::from(percent)),
+            }
+        });
+        Self::store_extra(store, &device.volume_id, state);
+    }
+
+    fn store_extra(store: &StateStore, id: &EntityId, state: Option<EntityState>) {
+        let now = Timestamp::now();
+        let result = match state {
+            Some(state) => store.set_state(id, state, now),
+            None => store.set_available(id, false, now),
+        };
+        if let Err(err) = result {
+            warn!(%err, "cannot store the radio's state");
+        }
+    }
+
+    async fn set_volume(
+        radio: &Radio,
+        token: &WriteToken,
+        percent: u8,
+        retry_every: Duration,
+    ) -> Result<(), FsError> {
+        let set = || async {
+            let steps = radio.get(fsapi::VOLUME_STEPS).await?;
+            radio.set(token, fsapi::MUTE, 0).await?;
+            radio
+                .set(token, fsapi::VOLUME, fsapi::volume_step(percent, steps))
+                .await
+        };
+        retry(VOLUME_TRIES, retry_every, set).await
+    }
+
+    /// Switches to a source, and the radio on if it is off: choosing what
+    /// to listen to means wanting to hear it.
+    async fn set_source(
+        device: &Device,
+        source: Source,
+        token: &WriteToken,
+        retry_every: Duration,
+    ) -> Result<(), String> {
+        let key = device
+            .modes
+            .iter()
+            .flatten()
+            .find(|mode| mode.source == Some(source) && mode.selectable)
+            .map(|mode| mode.key)
+            .ok_or_else(|| format!("this radio has no {}", source.as_str()))?;
+        let radio = &device.radio;
+        if radio
+            .get(fsapi::POWER)
+            .await
+            .map_err(|err| err.to_string())?
+            == 0
+        {
+            radio
+                .set(token, fsapi::POWER, 1)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        retry(MODE_TRIES, retry_every, || {
+            radio.set(token, fsapi::MODE, key)
+        })
+        .await
+        .map_err(|err| format!("the source was not changed: {err}"))
     }
 
     /// Carries out the part of a command that must work for it to count
@@ -150,6 +305,15 @@ impl RadioAdapter {
         retry_every: Duration,
     ) -> Result<Option<u8>, String> {
         let radio = &device.radio;
+        let kind = command.action.kind();
+        let wanted = match kind {
+            ActionKind::SetSource => &device.source_id,
+            ActionKind::SetVolume => &device.volume_id,
+            _ => &device.id,
+        };
+        if command.entity != *wanted {
+            return Err(format!("{} cannot do {}", command.entity, kind.as_str()));
+        }
         let power = |on: bool| async move {
             radio
                 .set(token, fsapi::POWER, u32::from(on))
@@ -175,19 +339,19 @@ impl RadioAdapter {
             Action::Play { preset, volume } => {
                 power(true).await?;
                 if let Some(percent) = volume {
-                    let set = || async {
-                        let steps = radio.get(fsapi::VOLUME_STEPS).await?;
-                        radio.set(token, fsapi::MUTE, 0).await?;
-                        radio
-                            .set(token, fsapi::VOLUME, fsapi::volume_step(percent, steps))
-                            .await
-                    };
-                    retry(VOLUME_TRIES, retry_every, set)
+                    Self::set_volume(radio, token, percent, retry_every)
                         .await
                         .map_err(|err| format!("switched on, but the volume was not set: {err}"))?;
                 }
                 Ok(preset)
             }
+            Action::SetVolume { volume } => Self::set_volume(radio, token, volume, retry_every)
+                .await
+                .map(|()| None)
+                .map_err(|err| err.to_string()),
+            Action::SetSource { input } => Self::set_source(device, input, token, retry_every)
+                .await
+                .map(|()| None),
             other => Err(format!(
                 "{} cannot do {}",
                 command.entity,
@@ -238,7 +402,7 @@ impl RadioAdapter {
                         let Some(index) = self
                             .devices
                             .iter()
-                            .position(|device| device.id == request.command.entity)
+                            .position(|device| device.owns(&request.command.entity))
                         else {
                             let _ = request.reply.send(Err(format!("{} is not a radio", request.command.entity)));
                             continue;
