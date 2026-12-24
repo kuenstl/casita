@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#1c1f1e" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="casita">
   <title>casita</title>
@@ -62,6 +63,14 @@
         <button type="submit" class="primary">Token speichern</button>
         <button type="button" id="token-remove">Token entfernen</button>
       </form>
+
+      <div id="install" hidden>
+        <h2>App</h2>
+        <p class="hint" id="install-state"></p>
+        <div class="row">
+          <button type="button" class="primary" id="install-start" hidden>App installieren</button>
+        </div>
+      </div>
 
       <h2>Benachrichtigungen</h2>
       <p class="hint" id="push-state"></p>
