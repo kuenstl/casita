@@ -48,7 +48,8 @@ jobs:
         run: |
           sudo systemctl start casita-backup
           grep '^ok ' /var/lib/casita-backup/status
-          sudo cp /var/backups/casita/casita-*.tar.gz backup.tar.gz
+          # Only root may look into that folder, so root looks for the name.
+          sudo sh -c 'cp /var/backups/casita/casita-*.tar.gz backup.tar.gz'
           before=$(sudo sha256sum /etc/casita/casita.env /etc/mosquitto/casita.passwd)
           sudo systemctl stop casita zigbee2mqtt mosquitto
           sudo rm -r /etc/casita /var/lib/casita /var/lib/zigbee2mqtt /etc/mosquitto/casita.*
