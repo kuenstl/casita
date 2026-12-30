@@ -1874,6 +1874,7 @@ async function loadNotifications() {
 
 // What the hub depends on, by its name in /health.
 const PARTS = {
+  backup: "Sicherung",
   history: "Datenbank",
   mqtt: "MQTT-Broker",
   recordings: "Aufnahmen",

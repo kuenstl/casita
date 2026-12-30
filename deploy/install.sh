@@ -4,6 +4,7 @@
 #   cargo build --release --locked
 #   sudo ./deploy/install.sh
 #   sudo ./deploy/install.sh --zigbee /dev/serial/by-id/...   # with Zigbee
+#   sudo ./deploy/install.sh --restore casita-2026-12-31.tar.gz
 #
 # Safe to run again: programs and services are renewed; configuration,
 # passwords and data are only created where they are missing. What an earlier
@@ -30,8 +31,11 @@ fail() { echo "error: $*" >&2; exit 1; }
 dongle=
 [ ! -f "$ETC/zigbee2mqtt.env" ] ||
     dongle=$(sed -n 's/^ZIGBEE2MQTT_CONFIG_SERIAL_PORT=//p' "$ETC/zigbee2mqtt.env")
+backup=
 while [ $# -gt 0 ]; do
     case $1 in
+        --restore) [ $# -ge 2 ] || fail "--restore needs a backup, casita-....tar.gz"
+            backup=$2; shift 2 ;;
         --zigbee) [ $# -ge 2 ] || fail "--zigbee needs the dongle: ls /dev/serial/by-id/"
             dongle=$2; shift 2 ;;
         *) fail "unknown argument $1" ;;
@@ -41,6 +45,18 @@ done
 [ "$(id -u)" = 0 ] || fail "run it with sudo"
 [ -d /run/systemd/system ] || fail "this system does not use systemd"
 [ -f target/release/casita ] || fail "build it first, without sudo: cargo build --release --locked"
+if [ -n "$backup" ]; then
+    # It holds passwords and is unpacked by root: only a backup of ours.
+    tar -tzf "$backup" 2> /dev/null | grep -qx 'etc/casita/casita.toml' ||
+        fail "$backup is no backup of casita"
+    ! tar -tzf "$backup" | grep -qvE '^(etc/(casita|mosquitto)|var/lib/(casita|zigbee2mqtt))/' ||
+        fail "$backup holds more than a backup of casita does"
+    [ ! -e "$ETC/casita.env" ] && [ ! -e "$DATA/casita.db" ] ||
+        fail "casita is already installed here; a backup is only restored to a system without it"
+    # A dongle named now replaces the one in the backup.
+    [ -n "$dongle" ] || dongle=$(tar -xzOf "$backup" etc/casita/zigbee2mqtt.env 2> /dev/null |
+        sed -n 's/^ZIGBEE2MQTT_CONFIG_SERIAL_PORT=//p')
+fi
 [ -z "$dongle" ] || [ -e "$dongle" ] || fail "there is no $dongle; see: ls /dev/serial/by-id/"
 for name in casita mosquitto zigbee2mqtt; do
     if command -v docker > /dev/null &&
@@ -78,6 +94,14 @@ fi
 
 say "casita"
 account casita "$DATA"
+if [ -n "$backup" ]; then
+    # Owners go by name, so the accounts come first.
+    [ -z "$dongle" ] || account zigbee2mqtt "$Z2M_DATA"
+    tar -xzf "$backup" -C / --same-owner --no-overwrite-dir
+    chown -R casita:casita "$DATA"
+    [ ! -d "$Z2M_DATA" ] || chown -R zigbee2mqtt:zigbee2mqtt "$Z2M_DATA"
+    echo "restored $backup"
+fi
 install -d -m 755 "$ETC"
 install -d -m 700 -o casita -g casita "$DATA"
 install -m 755 target/release/casita /usr/local/bin/casita.new
@@ -120,7 +144,21 @@ if [ -d casita-data ] && [ ! -e "$DATA/casita.db" ]; then
     chown -R casita:casita "$DATA"
     echo "took over the history and recordings in casita-data"
 fi
-install -m 644 deploy/casita.service /etc/systemd/system/casita.service
+install -m 644 deploy/casita.service deploy/casita-backup.service deploy/casita-backup.timer \
+    /etc/systemd/system/
+install -m 755 deploy/backup.sh /usr/local/sbin/casita-backup
+if [ ! -f "$ETC/backup.env" ]; then
+    secret "$ETC/backup.env" << 'ENV'
+# Every night a backup is made: settings, passwords, history and the Zigbee
+# network. Put it on something other than the card the hub runs from, such
+# as a USB stick or a share of your NAS that is mounted here. While this is
+# empty, it goes to /var/backups/casita and is lost together with the card.
+BACKUP_DIR=
+# So many are kept.
+BACKUP_KEEP=14
+ENV
+    echo "wrote $ETC/backup.env (say there where backups go)"
+fi
 
 if [ -n "$dongle" ]; then
     say "Mosquitto"
@@ -244,6 +282,7 @@ if [ -n "$dongle" ]; then
         echo "Zigbee2MQTT does not start: sudo journalctl -u zigbee2mqtt -n 30"
 fi
 systemctl enable -q casita
+systemctl enable -q --now casita-backup.timer
 systemctl restart casita || true
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     # shellcheck disable=SC1091 # written above

@@ -106,6 +106,32 @@ opening more than that account's own topics. **An MQTT user you added
 yourself can do nothing until it is listed there.** If you change
 `base_topic`, change it there too.
 
+### Backups
+
+Every night at 03:17 a backup is made: settings, passwords, history and the
+Zigbee network with its paired devices. **At first it goes to
+`/var/backups/casita`, on the same card as the hub, and is lost together with
+it.** So plug in a USB stick or mount a share of your NAS (in `/etc/fstab`,
+with `nofail`), and name the folder in `/etc/casita/backup.env`:
+
+```sh
+BACKUP_DIR=/mnt/stick/casita
+BACKUP_KEEP=14          # so many are kept
+```
+
+Then try it: `sudo systemctl start casita-backup`. It refuses a folder that is
+on the hub's own card after all, because the stick is not plugged in, say. If a
+night's backup fails, or there is none for three days, you get a message and
+the dashboard names it under the hub's problems.
+
+- **Keep the backups safe.** They hold all passwords, readable. Nothing is
+  encrypted.
+- **Recordings are not in them.** They are in `/var/lib/casita/recordings`.
+- **On a new Pi**, plug in the dongle and run
+  `sudo ./deploy/install.sh --restore casita-2026-12-31.tar.gz` instead of a plain
+  `install.sh`. It only works where casita is not installed yet. If the
+  dongle is a different one, add `--zigbee` with its name.
+
 ### Coming from Docker
 
 Earlier versions ran in Docker. In the folder you started them from, before

@@ -209,6 +209,25 @@ impl History {
         })
     }
 
+    /// Copies the database at `from`, also while a hub is writing to it.
+    /// `to` must not exist yet.
+    pub async fn copy(from: &Path, to: &Path) -> Result<(), HistoryError> {
+        let options = SqliteConnectOptions::from_str("sqlite:")?
+            .filename(from)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(30));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(to.to_string_lossy().into_owned())
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+        Ok(())
+    }
+
     /// Reports whether the database can be written, and what was lost when
     /// it could not.
     pub fn with_status(mut self, status: Reporter) -> Self {

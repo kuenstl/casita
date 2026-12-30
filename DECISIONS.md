@@ -658,3 +658,11 @@ Short notes on design choices, newest last.
     encrypted once is not spoken to without. The keys are in a text file, so
     that one can be removed by hand after a camera was replaced. The event
     protocol has nothing of the kind.
+177. **Backups are made by a script of root's, not by the hub.** They hold what
+    the hub may not read: the passwords and the Zigbee network. The hub only
+    learns from one line in a file how it went, and says so. The database is
+    copied with SQLite's `VACUUM INTO`, which gives a whole one while the hub
+    writes on.
+178. **A backup on the same card is refused if another place was named.** An
+    empty mount point looks like any folder, and the mistake would only be
+    noticed on the day the card breaks.

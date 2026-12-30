@@ -1,0 +1,11 @@
+# Installed by deploy/install.sh, which overwrites changes.
+[Unit]
+Description=Backup of casita every night
+
+[Timer]
+OnCalendar=*-*-* 03:17
+# After a night without power.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
