@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use hub_core::command::{Action, ActionKind, ActionParts, Command};
+use hub_core::command::{Action, ActionKind, ActionParts, Command, Source};
 use hub_core::entity::{CoverMotion, EntityId, EntityKind, EntityState, SensorValue};
 use jiff::civil::Weekday;
 use serde::Deserialize;
@@ -263,9 +263,15 @@ pub struct Rule {
 /// Whether an entity of `kind` could ever accept `action`.
 pub fn fits(kind: EntityKind, action: ActionKind) -> bool {
     match kind {
-        EntityKind::Switch | EntityKind::Light => ActionKind::SWITCH.contains(&action),
-        EntityKind::Cover => !ActionKind::SWITCH.contains(&action),
-        EntityKind::Sensor | EntityKind::BinarySensor => false,
+        EntityKind::Switch => ActionKind::SWITCH.contains(&action) || action == ActionKind::Play,
+        EntityKind::Light => ActionKind::SWITCH.contains(&action),
+        EntityKind::Cover => matches!(
+            action,
+            ActionKind::Open | ActionKind::Close | ActionKind::Stop | ActionKind::SetPosition
+        ),
+        // A radio's volume and source: readings that can also be set.
+        EntityKind::Sensor => matches!(action, ActionKind::SetVolume | ActionKind::SetSource),
+        EntityKind::BinarySensor => false,
     }
 }
 
@@ -340,6 +346,7 @@ struct RawStep {
     position: Option<u8>,
     preset: Option<u8>,
     volume: Option<u8>,
+    input: Option<Source>,
     notify: Option<String>,
     title: Option<String>,
     delay: Option<String>,
@@ -479,8 +486,12 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
         .map_or(Ok(Duration::ZERO), |delay| duration("delay", delay))?;
     let action = match (raw.notify, raw.entity, raw.action) {
         (Some(message), None, None) => {
-            if raw.position.is_some() || raw.preset.is_some() || raw.volume.is_some() {
-                return Err("a notify action has no position, preset or volume".into());
+            if raw.position.is_some()
+                || raw.preset.is_some()
+                || raw.volume.is_some()
+                || raw.input.is_some()
+            {
+                return Err("a notify action has no position, preset, volume or input".into());
             }
             let title = raw.title.unwrap_or_else(|| DEFAULT_TITLE.to_owned());
             if message.trim().is_empty() || title.trim().is_empty() {
@@ -502,6 +513,7 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
                         position: raw.position,
                         preset: raw.preset,
                         volume: raw.volume,
+                        input: raw.input,
                     },
                 )
                 .map_err(|err| err.to_string())?,
@@ -847,6 +859,10 @@ mod tests {
         assert!(!fits(EntityKind::Cover, ActionKind::TurnOn));
         assert!(!fits(EntityKind::Switch, ActionKind::Open));
         assert!(!fits(EntityKind::Sensor, ActionKind::TurnOn));
+        assert!(fits(EntityKind::Switch, ActionKind::Play));
+        assert!(!fits(EntityKind::Cover, ActionKind::Play));
+        assert!(fits(EntityKind::Sensor, ActionKind::SetVolume));
+        assert!(!fits(EntityKind::Switch, ActionKind::SetSource));
     }
 
     #[test]

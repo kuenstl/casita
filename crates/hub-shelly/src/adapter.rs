@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::ADAPTER;
-use crate::connection::{SessionContext, SessionError, run_session};
+use crate::connection::{SessionContext, SessionError, name_key, run_session};
 use crate::discovery::Discovered;
 use crate::status::DeviceMeta;
 
@@ -57,6 +57,8 @@ impl std::fmt::Display for Source {
 pub struct ShellyOptions {
     /// Devices to connect to regardless of discovery (`host` or `host:port`).
     pub static_devices: Vec<String>,
+    /// What to call a device instead of its own name, by its address.
+    pub names: HashMap<String, String>,
     pub password: Option<String>,
     pub timing: Timing,
     pub backoff: Backoff,
@@ -72,6 +74,7 @@ impl Default for ShellyOptions {
     fn default() -> Self {
         Self {
             static_devices: Vec::new(),
+            names: HashMap::new(),
             password: None,
             timing: Timing::default(),
             backoff: Backoff::standard(),
@@ -209,6 +212,11 @@ impl ShellyAdapter {
         let ctx = SessionContext {
             store,
             password: options.password,
+            names: options
+                .names
+                .into_iter()
+                .map(|(address, name)| (name_key(&address), name))
+                .collect(),
             recorder,
             timing: options.timing,
             shutdown,
