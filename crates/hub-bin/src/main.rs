@@ -133,7 +133,8 @@ fn init_tracing(level: LogLevel) {
         .init();
 }
 
-/// Container health check: one plain HTTP request to our own API.
+/// Whether the hub is up: one plain HTTP request to our own API. The
+/// install script waits for it.
 fn healthcheck(config: &Config) -> Result<()> {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -157,7 +158,7 @@ fn healthcheck(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Resolves on SIGINT (Ctrl-C) or SIGTERM (`docker stop`).
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM (`systemctl stop`).
 async fn wait_for_signal() -> Result<&'static str> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).context("install SIGINT handler")?;

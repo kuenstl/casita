@@ -1,13 +1,12 @@
-# Copied to deploy/zigbee2mqtt/data/configuration.yaml by deploy/setup.sh.
-# Zigbee2MQTT rewrites that file itself (network key, paired devices), so the
-# copy is not kept in git. MQTT user and password, the frontend's login token
-# and `enable_external_js: false` come from compose.yaml.
+# Copied to /var/lib/zigbee2mqtt/configuration.yaml by deploy/install.sh.
+# Zigbee2MQTT rewrites that file itself (network key, paired devices). The
+# dongle, the MQTT login, the frontend's port and token and
+# `enable_external_js: false` come from /etc/casita/zigbee2mqtt.env.
 version: 5
 mqtt:
   base_topic: zigbee2mqtt
-  server: mqtt://mosquitto:1883
+  server: mqtt://127.0.0.1:1883
 serial:
-  port: /dev/ttyACM0
   # Sonoff ZBDongle-P: zstack. Sonoff ZBDongle-E: ember.
   adapter: zstack
 advanced:
@@ -19,7 +18,7 @@ availability:
   enabled: true
 frontend:
   enabled: true
-  port: 8080
+  port: 8081
 homeassistant:
   # Lets Home Assistant keep seeing the Zigbee devices through its MQTT
   # integration while casita runs in parallel.

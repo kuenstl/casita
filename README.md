@@ -53,49 +53,87 @@ Secrets are read from the environment, never from the file:
 `read_only = true` (the default, also when the key is missing) makes it
 impossible to send a command to any device.
 
-## Docker
+## Install
 
-`compose.yaml` runs casita, Mosquitto and Zigbee2MQTT on one host, for
-example the Raspberry Pi that also runs Home Assistant.
+For Debian, Raspberry Pi OS (64 bit) and Ubuntu, for example on the Raspberry
+Pi that also runs Home Assistant. Rust comes from [rustup.rs](https://rustup.rs);
+building needs a C compiler (`sudo apt install build-essential git`).
 
 ```sh
-./deploy/setup.sh            # generates passwords, .env and config files
-ls /dev/serial/by-id/        # find the Zigbee dongle, put it in .env as ZIGBEE_DEVICE
-$EDITOR deploy/zigbee2mqtt/data/configuration.yaml   # serial.adapter: zstack (ZBDongle-P) or ember (ZBDongle-E)
-docker compose up -d --build
-curl localhost:8080/health
+git clone https://github.com/kuenstl/casita && cd casita
+cargo build --release --locked       # takes a while on a Pi
+sudo ./deploy/install.sh
 ```
 
-| Service | Where | Notes |
+With Zigbee, name the dongle; `ls /dev/serial/by-id/` shows it. The script
+then also sets up Mosquitto and Zigbee2MQTT. This can be done later, too:
+
+```sh
+sudo ./deploy/install.sh --zigbee /dev/serial/by-id/usb-...
+```
+
+| Service | Where | Settings |
 | --- | --- | --- |
-| casita | `http://<host>:8080` | host networking, for mDNS |
-| Zigbee2MQTT frontend | `http://<host>:8081` | pair devices here; asks for `Z2M_FRONTEND_TOKEN` from `.env` |
-| Mosquitto | `<host>:1883` | users `casita`, `zigbee2mqtt`, `homeassistant`; what each may do is in `deploy/mosquitto/acl` |
+| `casita` | `http://<host>:8080` | `/etc/casita/casita.toml`, passwords in `/etc/casita/casita.env` |
+| `zigbee2mqtt` | `http://<host>:8081`; pair devices here | `/var/lib/zigbee2mqtt/configuration.yaml`; dongle, login and passwords in `/etc/casita/zigbee2mqtt.env` |
+| `mosquitto` | `127.0.0.1:1883`, this machine only | `/etc/mosquitto/conf.d/casita.conf`; who may do what in `/etc/mosquitto/casita.acl` |
 
-Building the image on a Pi takes a while the first time. casita's database
-is in the `casita-data` volume; its config is `deploy/casita.toml`.
+After a change: `sudo systemctl restart casita` (or `zigbee2mqtt`,
+`mosquitto`). The log: `journalctl -u casita -f`. History and recordings are
+in `/var/lib/casita`.
 
-**Updating from a version without `Z2M_FRONTEND_TOKEN`:** if `git pull` may
-not write to `deploy/mosquitto`, the Mosquitto container has taken the folder
-over; `sudo chown "$USER" deploy/mosquitto deploy/mosquitto/mosquitto.conf`
-gives it back. Then:
+**Updating:** `git pull`, build and run `sudo ./deploy/install.sh` again. It
+renews programs and services and leaves settings, passwords and data alone.
+Mosquitto and `ffmpeg` are the system's own packages and get their updates
+with `apt`. Zigbee2MQTT and, if the system has no Node.js 22 or 24, the
+Node.js for it come from their projects in the versions named at the top of
+the script.
 
-```sh
-./deploy/setup.sh                      # adds the token to .env
-docker compose up -d --build
-docker compose restart mosquitto       # reads the new access rules
-```
+Each service has its own account without rights elsewhere on the machine:
+casita can write only to its own directory, Zigbee2MQTT only to its own and
+the dongle. Your own changes to a service go into
+`sudo systemctl edit casita`.
 
 Zigbee2MQTT's "external extensions" and "external converters" are switched
-off in `compose.yaml`: they let whoever reaches its frontend or the broker
-run code on the Pi. If you use one, that line has to go.
+off in `/etc/casita/zigbee2mqtt.env`: they let whoever reaches its frontend or
+the broker run code on the Pi. If you use one, that line has to go.
 
-The broker has no encryption: the MQTT passwords travel readable over the
-network from any device that logs in to it. `deploy/mosquitto/acl` keeps
-such a password from opening more than that account's own topics. **An MQTT
-user you added yourself can do nothing until it is listed there**, and
-neither can a `somfy` user from an earlier version. If you change
+The broker has no encryption and therefore listens only on the machine
+itself. If other devices have to reach it, change `listener` in
+`/etc/mosquitto/conf.d/casita.conf`; their passwords then travel readably
+through the network. `/etc/mosquitto/casita.acl` keeps such a password from
+opening more than that account's own topics. **An MQTT user you added
+yourself can do nothing until it is listed there.** If you change
 `base_topic`, change it there too.
+
+### Coming from Docker
+
+Earlier versions ran in Docker. In the folder you started them from, before
+the steps above:
+
+```sh
+docker stop casita-casita-1 casita-zigbee2mqtt-1 casita-mosquitto-1
+docker cp casita-casita-1:/data ./casita-data
+git pull
+```
+
+`install.sh` then takes over what it finds there: the passwords and keys in
+`.env`, your `deploy/casita.toml`, history and recordings in `casita-data`, and
+the Zigbee network with its paired devices in `deploy/zigbee2mqtt/data`.
+If git refuses to pull because of your changes to `deploy/casita.toml`, run
+`git stash` before and `git stash pop` after it.
+
+The broker used to be open to the home network; now it is not, see above.
+MQTT users you added yourself are not taken over
+(`sudo mosquitto_passwd /etc/mosquitto/casita.passwd <name>`).
+
+Once all of it works, remove what is left:
+
+```sh
+docker rm casita-casita-1 casita-zigbee2mqtt-1 casita-mosquitto-1
+docker volume rm casita_casita-data casita_mosquitto-data
+rm -r casita-data .env
+```
 
 ### Moving Zigbee from ZHA to Zigbee2MQTT
 
@@ -104,13 +142,15 @@ Assistant, the dongle has to move from ZHA to Zigbee2MQTT, and Home Assistant
 then reads the same devices over MQTT:
 
 1. In Home Assistant, remove the ZHA integration (this frees the dongle).
-2. Run the steps above. Zigbee2MQTT creates a new Zigbee network.
+2. Run `install.sh` with `--zigbee`. Zigbee2MQTT creates a new Zigbee network.
 3. Open the Zigbee2MQTT frontend, enable "Permit join" and pair each device
    again (for the Sonoff sensors: hold the button for about 5 seconds until
    the LED blinks).
 4. In Home Assistant, add the MQTT integration with broker `127.0.0.1`,
-   port 1883, user `homeassistant` and `HA_MQTT_PASSWORD` from `.env`. The
-   devices appear on their own. Entity ids will differ from the ZHA ones, so
+   port 1883, user `homeassistant` and the password that
+   `sudo cat /etc/casita/homeassistant.env` shows. If Home Assistant runs in
+   Docker, it reaches this address only with `network_mode: host`. The devices
+   appear on their own. Entity ids will differ from the ZHA ones, so
    dashboards and automations that used them need updating.
 
 ## First evening on the Pi
@@ -122,61 +162,67 @@ before the next; the bold line is what you should see.
 Zigbee is offline from step 2 until the sensors are paired again in step 5,
 and Home Assistant automations that use the two sensors stop until step 6.
 
-1. **Get it and set it up.**
+1. **Get it and build it.** The first build on a Pi takes a while.
 
    ```sh
+   sudo apt install build-essential git    # and Rust from https://rustup.rs
    git clone https://github.com/kuenstl/casita && cd casita
-   ./deploy/setup.sh
+   cargo build --release --locked
    ls /dev/serial/by-id/
    ```
 
-   Put the dongle's path into `.env` as `ZIGBEE_DEVICE`. In
-   `deploy/zigbee2mqtt/data/configuration.yaml` set `serial.adapter`:
-   `zstack` for a ZBDongle-P, `ember` for a ZBDongle-E.
-   **`.env` exists and `ZIGBEE_DEVICE` no longer says CHANGE-ME.**
+   **`target/release/casita --version` answers, and the list shows the
+   dongle.**
 
 2. **Free the dongle.** In Home Assistant remove the ZHA integration.
 
-3. **Record from the first minute.** In `compose.yaml` add one line to the
-   `casita` service:
-
-   ```yaml
-       command: ["--record", "/data/recorded"]
-   ```
-
-4. **Start.** The first image build on a Pi takes a while.
+3. **Install.** With the dongle's path from step 1:
 
    ```sh
-   docker compose up -d --build
-   docker compose ps
-   curl localhost:8080/health
+   sudo ./deploy/install.sh --zigbee /dev/serial/by-id/usb-...
    ```
 
-   **All three services are up and `/health` answers.** If Zigbee2MQTT keeps
-   restarting, `docker compose logs zigbee2mqtt` usually names the cause:
-   wrong `ZIGBEE_DEVICE`, wrong `serial.adapter`, or ZHA still holding the
-   dongle.
+   The settings are made for a ZBDongle-P. For a ZBDongle-E, set
+   `serial.adapter` in `/var/lib/zigbee2mqtt/configuration.yaml` to `ember`
+   and run `sudo systemctl restart zigbee2mqtt`.
+   **The script ends with "casita answers", and
+   `systemctl status zigbee2mqtt` says "active (running)".** If not,
+   `journalctl -u zigbee2mqtt` usually names the cause: the wrong dongle, the
+   wrong `serial.adapter`, or ZHA still holding it.
+
+4. **Record from the first minute.** `sudo systemctl edit casita`, and between
+   the comments:
+
+   ```ini
+   [Service]
+   ExecStart=
+   ExecStart=/usr/local/bin/casita --record /var/lib/casita/recorded
+   ```
+
+   Then `sudo systemctl restart casita`.
+   **`journalctl -u casita` says "recording raw device messages".**
 
 5. **Pair the two sensors.** Open `http://<pi>:8081`, log in with
-   `Z2M_FRONTEND_TOKEN` from `.env`, enable "Permit join",
-   hold each sensor's button about 5 seconds until the LED blinks, and give
+   the token in `/etc/casita/zigbee2mqtt.env` (`sudo cat`), enable "Permit
+   join", hold each sensor's button about 5 seconds until the LED blinks, and give
    each a name. **Both show humidity and temperature in the Zigbee2MQTT
    frontend.**
 
 6. **Give them back to Home Assistant.** Add its MQTT integration: broker
-   `127.0.0.1`, port 1883, user `homeassistant`, `HA_MQTT_PASSWORD` from
-   `.env`. Point dashboards and automations at the new entity ids.
+   `127.0.0.1`, port 1883, user `homeassistant`, the password from
+   `sudo cat /etc/casita/homeassistant.env`. Point dashboards and automations
+   at the new entity ids.
 
 7. **Look at the hub.** Open `http://<pi>:8080`.
    **The sensors and every Shelly appear with live values, and "Mehr"
    says "Modus: Nur lesen".** Switch a Shelly at the wall: its tile
    changes within a second. A Shelly that is missing: check
-   `docker compose logs casita` for its name; if mDNS does not find it, add
-   it under `[[shelly.device]]` in `deploy/casita.toml` and restart casita.
+   `journalctl -u casita` for its name; if mDNS does not find it, add
+   it under `[[shelly.device]]` in `/etc/casita/casita.toml` and restart casita.
 
 8. **Rooms and one rule.** Copy the ids from the dashboard into `[[room]]`
-   blocks and write one automation in `deploy/casita.toml`
-   (see [Automations](#automations)), then `docker compose restart casita`.
+   blocks and write one automation in `/etc/casita/casita.toml`
+   (see [Automations](#automations)), then `sudo systemctl restart casita`.
    **The Automations page lists the rule; when its trigger happens the log
    shows a dry-run line and nothing switches.**
 
@@ -184,23 +230,23 @@ and Home Assistant automations that use the two sensors stop until step 6.
    the blinds up, down and to a position, wait for a few sensor reports.
 
    ```sh
-   docker compose cp casita:/data/recorded ./recorded
+   sudo cp -r /var/lib/casita/recorded . && sudo chown -R "$USER" recorded
    ```
 
    **`recorded/z2m.jsonl` and `recorded/shelly.jsonl` exist.** They contain
    no passwords, but **they are private**: a Shelly reports the coordinates
    of your home and the name of your Wi-Fi. Do not publish them. They are
    what the test fixtures should be replaced with, once those values and the
-   addresses are replaced. Afterwards remove
-   the `command:` line again and run `docker compose up -d`.
+   addresses are replaced. Afterwards run
+   `sudo systemctl revert casita && sudo systemctl restart casita`.
 
 Leave it running read-only for a few days. Then:
 [Notifications](#notifications) for push on the phone, and
 [Going live](#going-live) for the first real command, with one socket.
 
-Not tried on a Pi yet: the image build with the current dependencies and
-recording inside the container. If a step does not behave as written, the
-output of `docker compose logs casita` is what to send.
+Not tried on a Pi yet: the build and `install.sh`. The script was tried on
+Ubuntu 24.04 with a pretend dongle. If a step does not behave as written, the
+output of `journalctl -u casita` is what to send.
 
 ## Zigbee2MQTT
 
@@ -220,8 +266,7 @@ over their WebSocket RPC endpoint (`ws://<ip>/rpc`). Nothing has to be
 configured on the devices. Entities look like
 `shelly.shelly1minig4-aabbccddeeff.switch_0`.
 
-- mDNS needs the hub on the same network segment as the devices; in Docker
-  that means host networking. If discovery cannot work, list devices under
+- mDNS needs the hub on the same network segment as the devices. If discovery cannot work, list devices under
   `[[shelly.device]]` instead (both can be combined).
 - If the devices have a password, set `CASITA_SHELLY_PASSWORD` **and list
   each of them under `[[shelly.device]]`** with a fixed address. The hub does
@@ -412,7 +457,6 @@ video for about a minute and a half, says what it saw and changes nothing:
 ```sh
 CASITA_CAMERA_PASSWORD='...' casita --check-camera 192.168.1.70
 # another account: --check-camera viewer@192.168.1.70
-# with Docker: docker compose run --rm casita --check-camera 192.168.1.70
 ```
 
 Walk past the camera when it says so. Close DMSS first, so that it does not
@@ -489,7 +533,7 @@ record = false           # this camera records nothing
 ```
 
 - **Space.** The P5D-5F-PV's two lenses take about 10 MB a minute. If the
-  history is on the same disk (as in the Docker setup), leave it some room:
+  history is on the same disk (as `install.sh` sets it up), leave it some room:
   `max_gb` counts the recordings only and does not look at what is free.
 - **Whether the video plays depends on the browser.** It is the camera's large
   picture as it comes, H.265 on the P5D-5F-PV. Where the browser does not play
@@ -909,9 +953,10 @@ end-to-end encrypted; the service sees only that the hub sent something.
 Without internet they do not arrive.
 
 1. **Key.** `casita --generate-vapid-key` prints a key; put it in
-   `CASITA_VAPID_PRIVATE_KEY` (`deploy/setup.sh` does this for a new
-   `.env`). Never change it afterwards, or every device has to turn
-   notifications on again.
+   `CASITA_VAPID_PRIVATE_KEY` (`install.sh` has written
+   one to `/etc/casita/casita.env`; remove the `#` in front of it once the
+   contact below is set). Never change it afterwards, or every device has to
+   turn notifications on again.
 2. **Contact.** Push services want a way to reach whoever runs the sender:
 
    ```toml
@@ -974,7 +1019,8 @@ when it is back. Without it there are none.
 1. Run with `read_only = true` and watch the dry-run lines for a few days.
 2. Remove the same automations from Home Assistant; a rule should live in
    one hub only.
-3. Set `CASITA_API_TOKEN` (the Docker setup script generates one) and
+3. Set `CASITA_API_TOKEN` (`install.sh` generates one in
+   `/etc/casita/casita.env`) and
    `read_only = false`, then restart. The hub refuses to start writable
    without a token. Enter it in the dashboard on its HTTPS address (see
    [Notifications](#notifications)); on the plain `http://` address the hub
@@ -1002,8 +1048,8 @@ curl localhost:8080/status   # everything
 
 `/health` says `degraded`, with the reason under `problems`, while the
 database or a recording cannot be written or the MQTT broker, Zigbee2MQTT,
-the Somfy bridge or the weather service is away. It still answers `200`, so Docker calls the
-container healthy: a restart would not help. A single device that is away
+the Somfy bridge or the weather service is away. It still answers `200`: the hub
+itself works, and a restart would not help. A single device that is away
 does not count; [device-offline alerts](#device-offline-alerts) are for that.
 
 `/status` lists under `parts` what the hub is connected to, including each

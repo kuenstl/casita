@@ -1,6 +1,6 @@
 # Who may read and write which MQTT topics. Without this file every account
 # could do everything, and the weakest device's password would open the house.
-# After a change: docker compose restart mosquitto
+# After a change: sudo systemctl restart mosquitto
 #
 # The topics follow the defaults: `zigbee2mqtt` ([z2m] base_topic) and
 # `homeassistant` (discovery). If you changed one of them, change it here too.

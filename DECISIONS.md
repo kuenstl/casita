@@ -107,14 +107,14 @@ Short notes on design choices, newest last.
 36. **A simulator example instead of mocks in the binary.**
     `cargo run -p hub-bin --example simulator` runs the test broker and a fake
     Shelly so the whole hub can be tried without hardware.
-37. **Runtime image is distroless (glibc only), running as non-root.** The
+37. (No longer: 169.) **Runtime image is distroless (glibc only), running as non-root.** The
     binary links SQLite statically, so nothing else is needed. Because there
     is no shell or curl in the image, the binary has a `--healthcheck` mode
     for Docker's health check.
-38. **casita uses host networking in compose; Mosquitto and Zigbee2MQTT do
+38. (No longer: 169.) **casita uses host networking in compose; Mosquitto and Zigbee2MQTT do
     not.** mDNS discovery needs the host's network. The broker is published
     on port 1883 so casita and Home Assistant reach it on localhost.
-39. **Broker requires passwords from day one.** `deploy/setup.sh` generates
+39. (Now `install.sh`: 169.) **Broker requires passwords from day one.** `deploy/setup.sh` generates
     them into `.env` and Mosquitto's password file; neither is in git.
     Zigbee2MQTT gets its credentials through `ZIGBEE2MQTT_CONFIG_*`
     variables, so its config file holds no secret.
@@ -369,7 +369,7 @@ Short notes on design choices, newest last.
     dependency. The user agreed to `ffmpeg` as an external program: the
     hub starts it once per detected person for one frame and stops it
     after 12 seconds at the latest. Without `ffmpeg` the text still goes.
-107. **The Docker image takes a static `ffmpeg` from
+107. (No longer: 169.) **The Docker image takes a static `ffmpeg` from
     `mwader/static-ffmpeg`.** The runtime image is distroless, so
     there is no package manager to install one with. This is a third
     party's build, pinned by digest (162); it makes the image larger.
@@ -592,11 +592,11 @@ Short notes on design choices, newest last.
     is to any camera that asks for HTTP "Basic", and has no option against
     it. The relay looks at what `ffmpeg` sends, not at what the camera asks:
     `ffmpeg` is on our side and writes it one way only.
-162. **`ffmpeg` is pinned by digest and gets no secrets.** It reads what comes
+162. (Pinning no longer: 169.) **`ffmpeg` is pinned by digest and gets no secrets.** It reads what comes
     from the network. Its environment is empty but for `PATH`. That keeps
     the secrets out of its hands, not out of reach of somebody who has taken
     it over: it runs as the same user as the hub.
-163. **The casita container runs without privileges and on a read-only file
+163. (Now systemd does it: 170.) **The casita container runs without privileges and on a read-only file
     system**; only `/data` and `/tmp` can be written. Mosquitto and
     Zigbee2MQTT are left as their images want them.
 166. **Video comes over RTSP through the `retina` crate, no longer through
@@ -615,3 +615,20 @@ Short notes on design choices, newest last.
     in the tests by counting its frames.
 168. **A picture still needs `ffmpeg`.** It has to be decoded, and there is no
     mature H.265 decoder in Rust.
+169. **No Docker, also for Zigbee.** User's wish. casita is one program and
+    never needed it; Mosquitto and `ffmpeg` are packages of the system and
+    get their security updates from there, without anybody raising a version
+    here. Zigbee2MQTT is built from its repository at a fixed version, as its
+    own guide describes. Debian's Node.js is too old for it, so the script
+    fetches one from nodejs.org with a checksum rather than adding another
+    package source. One script installs and updates; it was tried in a
+    container with systemd.
+170. **Both services are confined by systemd** instead of by a container: own
+    account, no capabilities, the file system read-only but for their own
+    directory, and Zigbee2MQTT sees no device but serial ones. The programs
+    belong to root, so neither service can change what it runs.
+171. **The broker listens only on the machine itself.** Everything that uses
+    it runs there, and MQTT passwords are readable on the network. In Docker
+    the port was open to the home network.
+172. **A new push key is written commented out.** The hub refuses to start with
+    a key and without a contact address, and only the user knows that.

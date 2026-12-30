@@ -1,0 +1,49 @@
+# Installed by deploy/install.sh, which overwrites changes. Your own go into
+# `sudo systemctl edit zigbee2mqtt`.
+[Unit]
+Description=Zigbee2MQTT
+Wants=network-online.target
+After=network-online.target mosquitto.service
+
+[Service]
+Type=notify
+User=zigbee2mqtt
+Environment=NODE_ENV=production
+Environment=ZIGBEE2MQTT_DATA=/var/lib/zigbee2mqtt
+EnvironmentFile=/etc/casita/zigbee2mqtt.env
+WorkingDirectory=/opt/zigbee2mqtt/app
+ExecStart=@NODE@ index.js
+StateDirectory=zigbee2mqtt
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=120
+WatchdogSec=10
+Restart=always
+RestartSec=10
+
+# It needs the network, the dongle and its own directory.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-ttyACM rw
+DeviceAllow=char-ttyAMA rw
+RemoveIPC=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

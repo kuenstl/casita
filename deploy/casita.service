@@ -1,0 +1,49 @@
+# Installed by deploy/install.sh, which overwrites changes. Your own go into
+# `sudo systemctl edit casita`.
+[Unit]
+Description=casita home automation hub
+Wants=network-online.target
+After=network-online.target mosquitto.service
+
+[Service]
+User=casita
+Environment=CASITA_CONFIG=/etc/casita/casita.toml
+# Read by systemd, so the hub's account cannot read the file itself.
+EnvironmentFile=/etc/casita/casita.env
+ExecStart=/usr/local/bin/casita
+StateDirectory=casita
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/casita
+UMask=0077
+Restart=always
+RestartSec=2
+# A mistake in the configuration does not go away by trying again.
+RestartPreventExitStatus=2
+
+# It needs the network and its own directory, and nothing else.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# Netlink tells mDNS which network interfaces there are.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
