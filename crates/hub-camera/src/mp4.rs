@@ -2,6 +2,7 @@
 //! collected in, and the finished recording, in which a player can jump
 //! about. Nothing is decoded; the camera's frames are only packed.
 
+use std::collections::VecDeque;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
@@ -217,12 +218,74 @@ impl Head {
     }
 }
 
+/// Gives frames the times at which they are decoded. They arrive in the
+/// order for that, but only say when they are shown, and a camera may look
+/// ahead: 0, 3, 1, 2. Browsers take uneven steps between decoding times for
+/// a break in the video, so these are the same times in order (0, 1, 2, 3),
+/// moved back as far as it takes.
+#[derive(Debug, Default)]
+struct Clockwork {
+    /// Frames whose turn has not come, and the times of all of them in order.
+    waiting: VecDeque<(i64, Frame)>,
+    times: Vec<i64>,
+    /// The latest times seen, to notice a frame that comes after a later one.
+    recent: VecDeque<i64>,
+    /// How many frames are held back: none until the camera looks ahead.
+    ahead: usize,
+    moved: i64,
+    last: Option<i64>,
+}
+
+impl Clockwork {
+    /// More than H.264 and H.265 allow.
+    const LOOK_BACK: usize = 17;
+
+    /// Takes a frame and the time it is shown. Returns the one whose turn it
+    /// is, with the time it is decoded.
+    fn push(&mut self, shown: i64, frame: Frame) -> Option<(i64, Frame)> {
+        let later = self.recent.iter().filter(|time| **time > shown).count();
+        self.ahead = self.ahead.max(later);
+        if self.recent.len() == Self::LOOK_BACK {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(shown);
+        self.waiting.push_back((shown, frame));
+        let at = self.times.partition_point(|time| *time <= shown);
+        self.times.insert(at, shown);
+        (self.waiting.len() > self.ahead)
+            .then(|| self.pop())
+            .flatten()
+    }
+
+    fn pop(&mut self) -> Option<(i64, Frame)> {
+        let (_, frame) = self.waiting.pop_front()?;
+        let mut decoded = self.times.remove(0) + self.moved;
+        if let Some(last) = self.last.filter(|last| decoded <= *last) {
+            // The first time the camera looks ahead, or two frames at once.
+            let next = last + self.step();
+            self.moved += next - decoded;
+            decoded = next;
+        }
+        self.last = Some(decoded);
+        Some((decoded, frame))
+    }
+
+    /// The time between two frames.
+    fn step(&self) -> i64 {
+        let mut times: Vec<i64> = self.recent.iter().copied().collect();
+        times.sort_unstable();
+        let steps = times.windows(2).map(|pair| pair[1] - pair[0]);
+        steps.filter(|step| *step > 0).min().unwrap_or(1)
+    }
+}
+
 /// Packs frames into pieces.
 #[derive(Debug)]
 pub struct Packer {
     /// In units of the clock. A key frame always starts a new piece.
     length: i64,
     first: Option<i64>,
+    clockwork: Clockwork,
     /// With the time each is decoded.
     waiting: Vec<(i64, Frame)>,
     pieces: u32,
@@ -234,6 +297,7 @@ impl Packer {
         Self {
             length: i64::from(format.clock / 2),
             first: None,
+            clockwork: Clockwork::default(),
             waiting: Vec::new(),
             pieces: 0,
         }
@@ -243,13 +307,11 @@ impl Packer {
     /// complete: how long a frame lasts is only known from the one after.
     pub fn push(&mut self, frame: Frame) -> Option<Piece> {
         let first = *self.first.get_or_insert(frame.time);
-        let shown = frame.time - first;
-        // Frames come in the order they are decoded. That is also the order
-        // they are shown in, unless the camera looks ahead.
-        let decoded = match self.waiting.last() {
-            Some((last, _)) => shown.max(last + 1),
-            None => shown.max(0),
-        };
+        let (decoded, frame) = self.clockwork.push(frame.time - first, frame)?;
+        self.add(decoded, frame)
+    }
+
+    fn add(&mut self, decoded: i64, frame: Frame) -> Option<Piece> {
         let begun = self.waiting.first().map(|(at, _)| *at);
         let complete = begun.is_some_and(|at| frame.key || decoded - at >= self.length);
         let piece = complete.then(|| self.pack(decoded));
@@ -257,7 +319,7 @@ impl Packer {
         piece
     }
 
-    /// Everything that has come so far, the last frame with a made-up length.
+    /// The frames that no piece has yet, the last with a made-up length.
     pub fn finish(&mut self) -> Option<Piece> {
         let (last, _) = self.waiting.last()?;
         let end = last + self.length / 5;
@@ -565,24 +627,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn frames_shown_in_another_order_stay_in_the_order_they_came() {
-        let pieces = pack(&[
-            (0, true),
-            (120, false),
-            (40, false),
-            (80, false),
-            (160, false),
-        ]);
-        assert_eq!(
-            rows(&pieces[0]),
-            [
-                (120, 1, true, 0),
-                (1, 2, false, 0),
-                (1, 3, false, -81),
-                (38, 4, false, -42),
-                (100, 5, false, 0)
-            ]
-        );
+    fn frames_shown_in_another_order_are_decoded_at_even_steps() {
+        let mut packer = Packer::new(&format());
+        // As a camera that looks two frames ahead sends them.
+        let order = [
+            0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 15, 13, 14, 18, 16, 17,
+        ];
+        let mut times = Vec::new();
+        for (at, n) in order.into_iter().enumerate() {
+            let frame = Frame {
+                data: vec![n],
+                time: 5000 + i64::from(n) * 40,
+                key: at == 0,
+            };
+            if let Some(piece) = packer.push(frame) {
+                let moof = find(&piece.bytes, &[b"moof"]).unwrap();
+                let tfdt = find(moof, &[b"traf", b"tfdt"]).unwrap();
+                let mut decoded = i64::from_be_bytes(tfdt[4..].try_into().unwrap());
+                for (length, _, _, delay) in rows(&piece) {
+                    times.push((decoded, decoded + i64::from(delay)));
+                    decoded += i64::from(length);
+                }
+            }
+        }
+        assert!(times.len() >= 10, "{times:?}");
+        // Every frame is shown when it says.
+        let shown: Vec<_> = times.iter().map(|(_, shown)| *shown).collect();
+        let said: Vec<_> = order.iter().map(|n| i64::from(*n) * 40).collect();
+        assert_eq!(shown, said[..shown.len()]);
+        // A step of more than twice the one before is a break to a browser.
+        // Once it is known how far the camera looks ahead, all are the same.
+        let steps: Vec<_> = times.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        assert!(steps.windows(2).all(|w| w[1] <= 2 * w[0]), "{steps:?}");
+        assert!(steps[4..].iter().all(|step| *step == 40), "{steps:?}");
     }
 
     #[test]
