@@ -12,7 +12,8 @@ use crate::rpc::Target;
 /// What `Shelly.GetDeviceInfo` tells us about a device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceMeta {
-    /// e.g. `shelly1minig4-aabbccddeeff`; unique and stable.
+    /// e.g. `shelly1minig4-aabbccddeeff`; unique and stable. As it stands
+    /// in entity ids: two spellings of one id must not pass for two devices.
     pub id: String,
     pub name: String,
     pub model: Option<String>,
@@ -22,7 +23,9 @@ pub struct DeviceMeta {
 
 impl DeviceMeta {
     pub fn parse(info: &Value) -> Option<Self> {
-        let id = info.get("id")?.as_str()?.to_owned();
+        let id = EntityId::new(ADAPTER, info.get("id")?.as_str()?, "_")
+            .device()
+            .to_owned();
         let text = |key: &str| {
             info.get(key)
                 .and_then(Value::as_str)

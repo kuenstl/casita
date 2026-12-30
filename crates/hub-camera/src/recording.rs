@@ -15,13 +15,13 @@ use hub_core::status::Reporter;
 use hub_core::tasks;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{info, warn};
 
 use crate::live::{Cursor, Lens};
+use crate::still::ffmpeg;
 
 /// `ffmpeg` only copies some megabytes.
 const FINISH_LIMIT: Duration = Duration::from_secs(120);
@@ -361,7 +361,7 @@ async fn append(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
 /// them, and what it said is returned.
 async fn complete(program: &str, part: &Path, done: &Path) -> std::io::Result<Option<String>> {
     let new = part.with_extension("new");
-    let copy = Command::new(program)
+    let copy = ffmpeg(program)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "mp4", "-i"])
         .arg(part)

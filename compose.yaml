@@ -45,6 +45,11 @@ services:
     # Host networking so mDNS discovery of Shelly devices works. The API is
     # then on port 8080 of the host and the broker at 127.0.0.1:1883.
     network_mode: host
+    # It needs no privileges, and writes only to its volume.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
     environment:
       CASITA_MQTT_PASSWORD: ${CASITA_MQTT_PASSWORD:?run deploy/setup.sh first}
       CASITA_SHELLY_PASSWORD: ${CASITA_SHELLY_PASSWORD:-}

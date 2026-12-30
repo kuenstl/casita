@@ -5,13 +5,17 @@
 //! for `rtsps://...`, and such a request the camera never answers: inside
 //! the TLS connection it wants plain `rtsp://`. So `ffmpeg` talks plain
 //! RTSP to a port on this machine, and the relay passes it on.
+//!
+//! It also keeps the password from being sent readably: `ffmpeg` does that
+//! for any camera that asks (HTTP "Basic"), and whoever poses as the camera
+//! would ask.
 
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, split};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -47,9 +51,9 @@ impl Relay {
         let task = tokio::spawn(async move {
             // One at a time: each run of ffmpeg has its own relay.
             while let Ok((client, _)) = listener.accept().await {
-                if let Err(err) = pass_on(client, &address).await {
+                if let Err(trouble) = pass_on(client, &address).await {
                     *report.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(format!("the camera's video port cannot be reached: {err}"));
+                        Some(trouble.to_string());
                 }
             }
         });
@@ -64,8 +68,8 @@ impl Relay {
         self.port
     }
 
-    /// Why the camera could not be reached. `ffmpeg` does not know: it only
-    /// sees its connection to the relay close.
+    /// Why the camera could not be reached or was not given the password.
+    /// `ffmpeg` does not know: it only sees its connection to the relay close.
     pub fn trouble(&self) -> Option<String> {
         self.trouble
             .lock()
@@ -86,20 +90,93 @@ async fn connect(address: &str) -> io::Result<TcpStream> {
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-/// Fails only when the camera cannot be reached. How a connection ends
-/// later is for `ffmpeg` to judge.
-async fn pass_on(mut client: TcpStream, address: &str) -> io::Result<()> {
+#[derive(Debug, thiserror::Error)]
+enum Trouble {
+    #[error("the camera's video port cannot be reached: {0}")]
+    Unreachable(#[from] io::Error),
+    #[error(
+        "the camera's video port asks for the password in readable form; \
+         it was not sent (switch the camera to digest login)"
+    )]
+    Readable,
+}
+
+/// Looks for a login other than digest in what `ffmpeg` sends. `ffmpeg`
+/// writes `Authorization: Basic ...` or `Authorization: Digest ...`; it is
+/// on our side, so there is no need to expect tricks in the spelling.
+#[derive(Debug, Default)]
+struct LoginGuard {
+    /// How much of [`Self::NAME`] the last bytes were.
+    matched: usize,
+}
+
+impl LoginGuard {
+    const NAME: &[u8] = b"authorization:";
+
+    /// Whether `bytes`, which follow on those before, may be sent.
+    fn allows(&mut self, bytes: &[u8]) -> bool {
+        for byte in bytes {
+            let byte = byte.to_ascii_lowercase();
+            if self.matched == Self::NAME.len() {
+                match byte {
+                    b' ' => continue,
+                    b'd' => self.matched = 0,
+                    _ => return false,
+                }
+            } else if byte == Self::NAME[self.matched] {
+                self.matched += 1;
+            } else {
+                self.matched = usize::from(byte == Self::NAME[0]);
+            }
+        }
+        true
+    }
+}
+
+/// Passes on both directions until both have ended or one breaks. How a
+/// connection ends is for `ffmpeg` to judge; only a readable password is
+/// an error.
+async fn exchange(client: TcpStream, camera: impl AsyncRead + AsyncWrite) -> Result<(), Trouble> {
+    let (mut from_client, mut to_client) = client.into_split();
+    let (mut from_camera, mut to_camera) = split(camera);
+    let up = async {
+        let mut guard = LoginGuard::default();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = from_client.read(&mut buffer).await?;
+            if read == 0 {
+                to_camera.shutdown().await?;
+                return Ok(());
+            }
+            if !guard.allows(&buffer[..read]) {
+                return Err(Trouble::Readable);
+            }
+            to_camera.write_all(&buffer[..read]).await?;
+            to_camera.flush().await?;
+        }
+    };
+    let down = async {
+        copy(&mut from_camera, &mut to_client).await?;
+        to_client.shutdown().await?;
+        Ok(())
+    };
+    match tokio::try_join!(up, down) {
+        Err(Trouble::Readable) => Err(Trouble::Readable),
+        Ok(_) | Err(Trouble::Unreachable(_)) => Ok(()),
+    }
+}
+
+/// Fails when the camera cannot be reached or wants a readable password.
+async fn pass_on(client: TcpStream, address: &str) -> Result<(), Trouble> {
     let camera = connect(address).await?;
     let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
     let handshake = TlsConnector::from(tls_config()?).connect(name, camera);
-    if let Ok(Ok(mut camera)) = timeout(PATIENCE, handshake).await {
-        let _ = copy_bidirectional(&mut client, &mut camera).await;
+    if let Ok(Ok(camera)) = timeout(PATIENCE, handshake).await {
+        exchange(client, camera).await
     } else {
         // No TLS there: an ordinary RTSP port, which needs a new connection.
-        let mut camera = connect(address).await?;
-        let _ = copy_bidirectional(&mut client, &mut camera).await;
+        exchange(client, connect(address).await?).await
     }
-    Ok(())
 }
 
 fn tls_config() -> io::Result<Arc<ClientConfig>> {
@@ -117,7 +194,7 @@ fn tls_config() -> io::Result<Arc<ClientConfig>> {
 
 /// Cameras sign their own certificates, so there is nobody to vouch for
 /// them. This is no worse than plain RTSP, the only alternative: the
-/// password itself is never sent, only a digest of it.
+/// password itself is never sent, only a digest of it (see [`LoginGuard`]).
 #[derive(Debug)]
 struct AnyCertificate(Arc<CryptoProvider>);
 
@@ -163,5 +240,37 @@ impl ServerCertVerifier for AnyCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_digest_login_may_pass() {
+        let allows = |text: &str, chunk: usize| {
+            let mut guard = LoginGuard::default();
+            text.as_bytes().chunks(chunk).all(|part| guard.allows(part))
+        };
+        let request =
+            |login: &str| format!("DESCRIBE rtsp://c/a RTSP/1.0\r\nCSeq: 2\r\n{login}\r\n");
+        for chunk in [1, 7, 4096] {
+            for good in [
+                "",
+                "Authorization: Digest username=\"basic\"\r\n",
+                "X-A: authorizatio\r\n",
+            ] {
+                assert!(allows(&request(good), chunk), "{good} in {chunk}");
+            }
+            for bad in [
+                "Authorization: Basic YTpi\r\n",
+                "authorization:basic YTpi\r\n",
+                "Authorization: Digest x\r\nAuthorization: Basic YTpi\r\n",
+                "Authorization: Bearer x\r\n",
+            ] {
+                assert!(!allows(&request(bad), chunk), "{bad} in {chunk}");
+            }
+        }
     }
 }

@@ -115,3 +115,49 @@ async fn a_camera_that_is_away_is_reported() {
     let trouble = relay.trouble().expect("a reason");
     assert!(trouble.contains("cannot be reached"), "{trouble}");
 }
+
+/// Whoever poses as the camera could otherwise simply ask for it.
+#[tokio::test]
+async fn a_readable_password_is_not_passed_on() {
+    let camera = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = Relay::open(camera.local_addr().unwrap().to_string())
+        .await
+        .unwrap();
+    let serve = async {
+        let (stream, _) = camera.accept().await.unwrap();
+        drop(stream);
+        let (mut stream, _) = camera.accept().await.unwrap();
+        let mut asked = [0u8; 7];
+        stream.read_exact(&mut asked).await.unwrap();
+        stream
+            .write_all(b"RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"c\"\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+        String::from_utf8(rest).unwrap()
+    };
+    let talk = async {
+        let mut client = TcpStream::connect(("127.0.0.1", relay.port()))
+            .await
+            .unwrap();
+        client.write_all(b"OPTIONS").await.unwrap();
+        let mut refusal = [0u8; 64];
+        client.read_exact(&mut refusal).await.unwrap();
+        // As ffmpeg answers it: "admin:secret".
+        client
+            .write_all(b"OPTIONS a RTSP/1.0\r\nAuthorization: Basic YWRtaW46c2VjcmV0\r\n\r\n")
+            .await
+            .unwrap();
+        // The relay hangs up.
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest).await;
+    };
+    let both = async { tokio::join!(serve, talk) };
+    let (heard, ()) = tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the relay does not hang");
+    assert!(!heard.contains("YWRt"), "{heard}");
+    let trouble = relay.trouble().expect("a reason");
+    assert!(trouble.contains("readable"), "{trouble}");
+}
