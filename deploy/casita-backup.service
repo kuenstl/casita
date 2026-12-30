@@ -1,0 +1,19 @@
+# Installed by deploy/install.sh, which overwrites changes. Try it with
+# `sudo systemctl start casita-backup`.
+[Unit]
+Description=Backup of casita
+# A drive or a share for the backup is there by then.
+After=remote-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/casita-backup
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

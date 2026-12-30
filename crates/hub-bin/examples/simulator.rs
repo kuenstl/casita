@@ -18,6 +18,7 @@ use hub_somfy::fake_bridge::FakeBridge;
 use serde_json::{Value, json};
 
 const Z2M_DEVICES: &str = include_str!("../../hub-z2m/tests/fixtures/bridge_devices.json");
+const MORE_DEVICES: &str = include_str!("../../hub-z2m/tests/fixtures/more_devices.json");
 const SHELLY_INFO: &str = include_str!("../../hub-shelly/tests/fixtures/plus1pm/device_info.json");
 const SHELLY_CONFIG: &str = include_str!("../../hub-shelly/tests/fixtures/plus1pm/config.json");
 const SHELLY_STATUS: &str = include_str!("../../hub-shelly/tests/fixtures/plus1pm/status.json");
@@ -109,6 +110,24 @@ impl Shade {
     }
 }
 
+/// Changes a pretend device's report the way the device would.
+fn obey(report: &mut Value, request: &Value) {
+    for (key, value) in request.as_object().into_iter().flatten() {
+        let toggled = if report[key] == "ON" { "OFF" } else { "ON" };
+        report[key] = if value == "TOGGLE" {
+            json!(toggled)
+        } else {
+            value.clone()
+        };
+        match (key.as_str(), value.as_str()) {
+            ("brightness", _) => report["state"] = json!("ON"),
+            ("state", Some("LOCK")) => report["lock_state"] = json!("locked"),
+            ("state", Some("UNLOCK")) => report["lock_state"] = json!("unlocked"),
+            _ => {}
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let mut ports = std::env::args()
@@ -120,7 +139,30 @@ async fn main() {
 
     let broker = MockBroker::start_with(mqtt_port, None).await;
     broker.publish("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#, true);
-    broker.publish("zigbee2mqtt/bridge/devices", Z2M_DEVICES, true);
+    let mut devices = parse(Z2M_DEVICES);
+    if let (Value::Array(all), Value::Array(more)) = (&mut devices, parse(MORE_DEVICES)) {
+        all.extend(more);
+    }
+    broker.publish("zigbee2mqtt/bridge/devices", devices.to_string(), true);
+    // What these report; a command changes what it names.
+    let mut reports = [
+        (
+            "bedroom radiator",
+            json!({
+                "local_temperature": 19.8, "occupied_heating_setpoint": 21.0,
+                "system_mode": "heat", "running_state": "heat", "battery": 84,
+            }),
+        ),
+        (
+            "house door",
+            json!({"state": "LOCK", "lock_state": "locked"}),
+        ),
+        ("attic fan", json!({"fan_state": "OFF", "fan_mode": "low"})),
+        ("hall bulb", json!({"state": "ON", "brightness": 127})),
+    ];
+    for (name, report) in &reports {
+        broker.publish(&format!("zigbee2mqtt/{name}"), report.to_string(), true);
+    }
     broker.publish(
         "zigbee2mqtt/bathroom/availability",
         r#"{"state":"online"}"#,
@@ -168,7 +210,7 @@ async fn main() {
          members = [\"z2m.0x00124b002f8a11d2\", \"shelly.shellyplus1pm-aabbccddeeff\"]\n\
          [[room]]\nname = \"Living room\"\n\
          members = [\"z2m.0xa4c138f06a1b2c3d\", \"z2m.0x00158d00018255df\"]\n\
-         [[room]]\nname = \"Bedroom\"\nmembers = [\"somfy.somfy.shade_1\"]\n\
+         [[room]]\nname = \"Bedroom\"\nmembers = [\"somfy.somfy.shade_1\", \"z2m.0x0c4314fffe000001\"]\n\
          [[room]]\nname = \"Terrace\"\nmembers = [\"somfy.somfy.shade_2\"]\n\
          [[group]]\nname = \"First floor\"\n\
          members = [\"z2m.0xa4c138f06a1b2c3d\", \"somfy.somfy.shade_1\"]",
@@ -223,7 +265,18 @@ async fn main() {
                     let report = json!({ "state": state, "position": blind });
                     broker.publish("zigbee2mqtt/living blind", report.to_string(), true);
                 }
-                _ => {}
+                _ => {
+                    for (name, report) in &mut reports {
+                        if *topic == format!("zigbee2mqtt/{name}/set") {
+                            obey(report, &request);
+                            broker.publish(
+                                &format!("zigbee2mqtt/{name}"),
+                                report.to_string(),
+                                true,
+                            );
+                        }
+                    }
+                }
             }
         }
         seen_publishes = published.len();

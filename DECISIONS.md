@@ -184,7 +184,7 @@ Short notes on design choices, newest last.
 55. **Loop guard: more than 20 firings a minute disables a rule** until
     restart. A feedback loop between two rules would otherwise wear out a
     relay.
-56. **Shelly lights and light brightness are not commandable yet**; they
+56. (They are now: 173.) **Shelly lights and light brightness are not commandable yet**; they
     were not asked for in Phase 2. The action type has room for them.
 57. **The dashboard is plain HTML, CSS and JavaScript inside the binary**
     (`include_bytes!`), no build step, no framework, no external file. It
@@ -225,7 +225,7 @@ Short notes on design choices, newest last.
 67. **One task stores and sends notifications.** Stored first, then sent
     without blocking the next one. Sends still in flight at shutdown are
     dropped; the notification is in the database either way.
-68. **Dashboard checks in a browser are run by hand** (Playwright against
+68. (Now in CI: 175.) **Dashboard checks in a browser are run by hand** (Playwright against
     the simulator), not in CI, to keep CI free of Node.
 69. **Matter is parked.** The Shelly devices here already speak a local
     WebSocket API with more detail than Matter gives, and nothing else in
@@ -439,7 +439,7 @@ Short notes on design choices, newest last.
     one per run of `ffmpeg`, avoids a patched `ffmpeg` and changing the
     camera's settings. It uses `tokio-rustls`, which reqwest already brings.
     When the camera does not speak TLS, the relay goes on in plain RTSP.
-122. **The camera's certificate is not checked.** It is signed by the camera
+122. (But its key is remembered: 176.) **The camera's certificate is not checked.** It is signed by the camera
     itself. Someone in the home network could pose as the camera, as with
     plain RTSP; the password is sent only as a digest (161).
 123. **Each lens's video runs all the time**, in pieces of half a second that
@@ -641,3 +641,36 @@ Short notes on design choices, newest last.
     the port was open to the home network.
 172. **A new push key is written commented out.** The hub refuses to start with
     a key and without a contact address, and only the user knows that.
+173. **Lights are dimmed, thermostats set, locks locked, fans switched.** A
+    thermostat's target is a reading that takes a command, as a radio's
+    volume is (165); a fan is a switch. Only a lock is a new kind of entity:
+    as a yes/no sensor nobody would know which of the two is "on".
+174. **No automation can unlock a door.** States come from the network, and
+    whoever poses as a device could otherwise trigger the rule. Locking is
+    allowed. The dashboard asks before it unlocks.
+175. **The dashboard is tested in a real browser in CI** (`web-tests`), against
+    the hub and the simulator. That brings Node into CI, but nowhere else:
+    Playwright is the only package, and the browser is the runner's own.
+176. **A camera's key is believed the first time and then remembered**, as SSH
+    does. Whoever takes over its address later gets neither the login nor
+    the chance to show other pictures. The key, not the certificate: a
+    renewed certificate would otherwise look like an attack. A camera that
+    encrypted once is not spoken to without. The keys are in a text file, so
+    that one can be removed by hand after a camera was replaced. The event
+    protocol has nothing of the kind.
+177. **Backups are made by a script of root's, not by the hub.** They hold what
+    the hub may not read: the passwords and the Zigbee network. The hub only
+    learns from one line in a file how it went, and says so. The database is
+    copied with SQLite's `VACUUM INTO`, which gives a whole one while the hub
+    writes on.
+178. **A backup on the same card is refused if another place was named.** An
+    empty mount point looks like any folder, and the mistake would only be
+    noticed on the day the card breaks.
+179. **Releases are built by GitHub, for a tag, in Debian 12.** Building on a Pi
+    takes long. A release is a folder with the program and `deploy/`, so
+    `install.sh` works the same as in the repository. Nothing on the Pi
+    updates itself.
+180. **CI installs casita on its own machine**, makes a backup, and once a week
+    also builds Zigbee2MQTT, restores the backup and asks for known
+    vulnerabilities: those can break without a change here. GitHub mails when
+    they do.

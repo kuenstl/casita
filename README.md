@@ -55,13 +55,22 @@ impossible to send a command to any device.
 
 ## Install
 
-For Debian, Raspberry Pi OS (64 bit) and Ubuntu, for example on the Raspberry
-Pi that also runs Home Assistant. Rust comes from [rustup.rs](https://rustup.rs);
-building needs a C compiler (`sudo apt install build-essential git`).
+For Debian 12 or newer, Raspberry Pi OS (64 bit) and Ubuntu, for example on the
+Raspberry Pi that also runs Home Assistant:
+
+```sh
+curl -fL https://github.com/kuenstl/casita/releases/latest/download/casita-linux-arm64.tar.gz | tar xz
+cd casita
+sudo ./deploy/install.sh
+```
+
+On a PC it is `casita-linux-amd64.tar.gz`. To build it yourself instead, with
+Rust from [rustup.rs](https://rustup.rs) and a C compiler (`sudo apt install
+build-essential git`), which takes a while on a Pi:
 
 ```sh
 git clone https://github.com/kuenstl/casita && cd casita
-cargo build --release --locked       # takes a while on a Pi
+cargo build --release --locked
 sudo ./deploy/install.sh
 ```
 
@@ -82,7 +91,7 @@ After a change: `sudo systemctl restart casita` (or `zigbee2mqtt`,
 `mosquitto`). The log: `journalctl -u casita -f`. History and recordings are
 in `/var/lib/casita`.
 
-**Updating:** `git pull`, build and run `sudo ./deploy/install.sh` again. It
+**Updating:** the same steps again (`git pull` instead of `git clone`). It
 renews programs and services and leaves settings, passwords and data alone.
 Mosquitto and `ffmpeg` are the system's own packages and get their updates
 with `apt`. Zigbee2MQTT and, if the system has no Node.js 22 or 24, the
@@ -106,15 +115,42 @@ opening more than that account's own topics. **An MQTT user you added
 yourself can do nothing until it is listed there.** If you change
 `base_topic`, change it there too.
 
+### Backups
+
+Every night at 03:17 a backup is made: settings, passwords, history and the
+Zigbee network with its paired devices. **At first it goes to
+`/var/backups/casita`, on the same card as the hub, and is lost together with
+it.** So plug in a USB stick or mount a share of your NAS (in `/etc/fstab`,
+with `nofail`), and name the folder in `/etc/casita/backup.env`:
+
+```sh
+BACKUP_DIR=/mnt/stick/casita
+BACKUP_KEEP=14          # so many are kept
+```
+
+Then try it: `sudo systemctl start casita-backup`. It refuses a folder that is
+on the hub's own card after all, because the stick is not plugged in, say. If a
+night's backup fails, or there is none for three days, you get a message and
+the dashboard names it under the hub's problems.
+
+- **Keep the backups safe.** They hold all passwords, readable. Nothing is
+  encrypted.
+- **Recordings are not in them.** They are in `/var/lib/casita/recordings`.
+- **On a new Pi**, plug in the dongle and run
+  `sudo ./deploy/install.sh --restore casita-2026-12-31.tar.gz` instead of a plain
+  `install.sh`. It only works where casita is not installed yet. If the
+  dongle is a different one, add `--zigbee` with its name.
+
 ### Coming from Docker
 
-Earlier versions ran in Docker. In the folder you started them from, before
-the steps above:
+Earlier versions ran in Docker. Stay in the folder you started them from:
 
 ```sh
 docker stop casita-casita-1 casita-zigbee2mqtt-1 casita-mosquitto-1
 docker cp casita-casita-1:/data ./casita-data
 git pull
+cargo build --release --locked       # or put the `casita` of a download here
+sudo ./deploy/install.sh             # with --zigbee, if you use it
 ```
 
 `install.sh` then takes over what it finds there: the passwords and keys in
@@ -162,17 +198,10 @@ before the next; the bold line is what you should see.
 Zigbee is offline from step 2 until the sensors are paired again in step 5,
 and Home Assistant automations that use the two sensors stop until step 6.
 
-1. **Get it and build it.** The first build on a Pi takes a while.
-
-   ```sh
-   sudo apt install build-essential git    # and Rust from https://rustup.rs
-   git clone https://github.com/kuenstl/casita && cd casita
-   cargo build --release --locked
-   ls /dev/serial/by-id/
-   ```
-
-   **`target/release/casita --version` answers, and the list shows the
-   dongle.**
+1. **Get it**, as described under [Install](#install), but do not run
+   `install.sh` yet. Look for the dongle: `ls /dev/serial/by-id/`.
+   **`./casita --version` answers (`target/release/casita --version` if you
+   built it), and the list shows the dongle.**
 
 2. **Free the dongle.** In Home Assistant remove the ZHA integration.
 
@@ -259,6 +288,16 @@ Turn on Zigbee2MQTT's availability feature (`availability: {enabled: true}`
 in its `configuration.yaml`) so the hub learns when a single device drops off.
 Without it, devices count as reachable whenever the bridge is online.
 
+- **Thermostats** show the temperature, the mode and whether they heat, and
+  take a target temperature within their own limits. The mode is changed at
+  the thermostat or in Zigbee2MQTT.
+- **Locks** can be locked and unlocked. An automation may lock a door
+  (`do = "lock"`) but not unlock it, and the dashboard asks again before it
+  unlocks. **Whether a door is locked can be seen by everyone who can read
+  the hub**, as with all states; hide it from the dashboard with `[dashboard]`
+  if you like, but the API still shows it.
+- **Fans** are switched on and off; their mode and speed are only shown.
+
 ## Shelly
 
 Gen2, Gen3 and Gen4 devices are found via mDNS (`_shelly._tcp`) and followed
@@ -286,13 +325,14 @@ configured on the devices. Entities look like
   Restart the hub after fixing the password.
 - While read-only the hub only ever calls `Shelly.GetDeviceInfo`,
   `Shelly.GetConfig` and `Shelly.GetStatus`. Commands add `Switch.Set`,
-  `Switch.Toggle`, `Cover.Open`, `Cover.Close`, `Cover.Stop` and
+  `Switch.Toggle`, `Light.Set`, `Light.Toggle`, `Cover.Open`, `Cover.Close`, `Cover.Stop` and
   `Cover.GoToPosition`; nothing else can be sent.
 - A cover takes `set_position` once the device reports it as calibrated
   (`pos_control`); calibrating while the hub runs is picked up without a
   restart. Positions are percent open, as the device reports them
   (`current_pos`: 0 closed, 100 open).
-- Shelly lights are mirrored but cannot be commanded yet.
+- Lights (`light:0` and so on) are switched and dimmed with `Light.Set` and
+  `Light.Toggle`. Colour is not supported.
 
 Not supported yet: Gen1 devices and battery devices that sleep.
 
@@ -494,7 +534,15 @@ use up one of the camera's connections. The last lines are the result:
 - **Video over TLS.** The P5D-5F-PV refuses unencrypted video. The hub
   encrypts it where the camera can, and speaks plainly to cameras without
   TLS. The camera's certificate is not checked, because it is signed by the
-  camera itself. The password goes only to a camera that asks for a digest
+  camera itself. **But the hub remembers its key** (in `camera-keys`, next to
+  the history) and takes video only from the camera it saw first. If another
+  one answers there, or one that does not encrypt any more, there is no video,
+  and you get a message. After you replaced or reset a camera, remove its
+  line from that file and restart. For a camera that makes itself a new key
+  again and again, `check_key = false` under `[[camera]]` turns this off.
+  Events come over a protocol without certificates; there, somebody posing
+  as the camera can still catch the hash of the password, so choose a long
+  one. The password itself goes only to a camera that asks for a digest
   of it; one that wants it readable (HTTP "Basic") gets no login, and the
   log says so.
 - **Live pictures** are in the dashboard's "Kameras" tab, one to two
@@ -742,8 +790,11 @@ An entity that can be controlled lists what it accepts in `commands`:
 | --- | --- |
 | Shelly switch | `turn_on`, `turn_off`, `toggle` |
 | Shelly cover | `open`, `close`, `stop`, and `set_position` once calibrated |
-| Zigbee switch or light | `turn_on`, `turn_off`, `toggle` |
+| Zigbee switch or fan | `turn_on`, `turn_off`, `toggle` |
+| Light, Shelly or Zigbee | the same, and `set_brightness` with `brightness` in percent (1 to 100) if it can be dimmed |
 | Zigbee cover | `open`, `close`, `stop`, `set_position`, as far as the device allows |
+| Zigbee thermostat, its target temperature | `set_temperature` with `temperature` in °C |
+| Zigbee lock | `lock`, `unlock`; `unlock` not from an automation |
 | Internet radio | `turn_on`, `turn_off`, `toggle`, `play` with optional `preset` and `volume` |
 | Its volume | `set_volume` with `volume` in percent |
 | Its source | `set_source` with `input`: `internet_radio` or `spotify` |

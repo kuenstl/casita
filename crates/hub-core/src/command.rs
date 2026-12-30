@@ -71,6 +71,10 @@ pub enum ActionKind {
     Play,
     SetVolume,
     SetSource,
+    SetBrightness,
+    SetTemperature,
+    Lock,
+    Unlock,
 }
 
 impl ActionKind {
@@ -88,6 +92,10 @@ impl ActionKind {
             Self::Play => "play",
             Self::SetVolume => "set_volume",
             Self::SetSource => "set_source",
+            Self::SetBrightness => "set_brightness",
+            Self::SetTemperature => "set_temperature",
+            Self::Lock => "lock",
+            Self::Unlock => "unlock",
         }
     }
 }
@@ -107,6 +115,38 @@ impl Source {
             Self::InternetRadio => "internet_radio",
             Self::Spotify => "spotify",
         }
+    }
+}
+
+/// A temperature in tenths of a degree Celsius; written as `21.5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Celsius(i16);
+
+impl Celsius {
+    /// No thermostat goes further; its own limits are narrower.
+    const RANGE: std::ops::RangeInclusive<f64> = 0.0..=50.0;
+
+    pub fn degrees(self) -> f64 {
+        f64::from(self.0) / 10.0
+    }
+}
+
+impl TryFrom<f64> for Celsius {
+    type Error = String;
+
+    fn try_from(degrees: f64) -> Result<Self, Self::Error> {
+        if Self::RANGE.contains(&degrees) {
+            Ok(Self((degrees * 10.0).round() as i16))
+        } else {
+            Err(format!("temperature {degrees} is out of range (0 to 50)"))
+        }
+    }
+}
+
+impl From<Celsius> for f64 {
+    fn from(temperature: Celsius) -> Self {
+        temperature.degrees()
     }
 }
 
@@ -140,6 +180,16 @@ pub enum Action {
     SetSource {
         input: Source,
     },
+    /// Percent, 1..=100. Switches the light on.
+    SetBrightness {
+        brightness: u8,
+    },
+    /// What a thermostat heats up to.
+    SetTemperature {
+        temperature: Celsius,
+    },
+    Lock,
+    Unlock,
 }
 
 /// What an action may carry, as written in the config file.
@@ -149,6 +199,8 @@ pub struct ActionParts {
     pub preset: Option<u8>,
     pub volume: Option<u8>,
     pub input: Option<Source>,
+    pub brightness: Option<u8>,
+    pub temperature: Option<Celsius>,
 }
 
 impl Action {
@@ -164,6 +216,10 @@ impl Action {
             Self::Play { .. } => ActionKind::Play,
             Self::SetVolume { .. } => ActionKind::SetVolume,
             Self::SetSource { .. } => ActionKind::SetSource,
+            Self::SetBrightness { .. } => ActionKind::SetBrightness,
+            Self::SetTemperature { .. } => ActionKind::SetTemperature,
+            Self::Lock => ActionKind::Lock,
+            Self::Unlock => ActionKind::Unlock,
         }
     }
 
@@ -175,6 +231,8 @@ impl Action {
             preset,
             volume,
             input,
+            brightness,
+            temperature,
         } = parts;
         let takes_volume = matches!(kind, ActionKind::Play | ActionKind::SetVolume);
         if (preset.is_some() && kind != ActionKind::Play) || (volume.is_some() && !takes_volume) {
@@ -182,6 +240,12 @@ impl Action {
         }
         if input.is_some() && kind != ActionKind::SetSource {
             return Err(InvalidAction::SourceUnexpected(kind));
+        }
+        if brightness.is_some() && kind != ActionKind::SetBrightness {
+            return Err(InvalidAction::BrightnessUnexpected(kind));
+        }
+        if temperature.is_some() && kind != ActionKind::SetTemperature {
+            return Err(InvalidAction::TemperatureUnexpected(kind));
         }
         let action = match (kind, position) {
             (ActionKind::SetPosition, Some(position)) => Self::SetPosition { position },
@@ -194,6 +258,14 @@ impl Action {
             (ActionKind::SetSource, None) => Self::SetSource {
                 input: input.ok_or(InvalidAction::SourceMissing)?,
             },
+            (ActionKind::SetBrightness, None) => Self::SetBrightness {
+                brightness: brightness.ok_or(InvalidAction::BrightnessMissing)?,
+            },
+            (ActionKind::SetTemperature, None) => Self::SetTemperature {
+                temperature: temperature.ok_or(InvalidAction::TemperatureMissing)?,
+            },
+            (ActionKind::Lock, None) => Self::Lock,
+            (ActionKind::Unlock, None) => Self::Unlock,
             (ActionKind::TurnOn, None) => Self::TurnOn,
             (ActionKind::TurnOff, None) => Self::TurnOff,
             (ActionKind::Toggle, None) => Self::Toggle,
@@ -223,6 +295,9 @@ impl Action {
             {
                 Err(InvalidAction::VolumeOutOfRange(volume))
             }
+            Self::SetBrightness { brightness } if !(1..=100).contains(&brightness) => {
+                Err(InvalidAction::BrightnessOutOfRange(brightness))
+            }
             _ => Ok(()),
         }
     }
@@ -244,6 +319,10 @@ impl std::fmt::Display for Action {
             }
             Self::SetVolume { volume } => write!(f, "set_volume {volume}"),
             Self::SetSource { input } => write!(f, "set_source {}", input.as_str()),
+            Self::SetBrightness { brightness } => write!(f, "set_brightness {brightness}"),
+            Self::SetTemperature { temperature } => {
+                write!(f, "set_temperature {}", temperature.degrees())
+            }
             other => f.write_str(other.kind().as_str()),
         }
     }
@@ -251,6 +330,16 @@ impl std::fmt::Display for Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidAction {
+    #[error("brightness {0} is out of range (1 to 100)")]
+    BrightnessOutOfRange(u8),
+    #[error("set_brightness needs a brightness")]
+    BrightnessMissing,
+    #[error("{} takes no brightness", .0.as_str())]
+    BrightnessUnexpected(ActionKind),
+    #[error("set_temperature needs a temperature")]
+    TemperatureMissing,
+    #[error("{} takes no temperature", .0.as_str())]
+    TemperatureUnexpected(ActionKind),
     #[error("position {0} is out of range (0 to 100)")]
     PositionOutOfRange(u8),
     #[error("set_position needs a position")]
@@ -539,10 +628,9 @@ mod tests {
     #[test]
     fn play_carries_an_optional_preset_and_volume() {
         let parts = |preset, volume| ActionParts {
-            input: None,
-            position: None,
             preset,
             volume,
+            ..ActionParts::default()
         };
         assert_eq!(
             Action::from_parts(ActionKind::Play, parts(Some(2), Some(100))),
@@ -590,6 +678,43 @@ mod tests {
                 preset: None,
                 volume: Some(80)
             }
+        );
+    }
+
+    #[test]
+    fn brightness_and_temperature_are_checked_wherever_they_come_from() {
+        let action = |json| serde_json::from_value::<Action>(json);
+        let warm = action(json!({"action": "set_temperature", "temperature": 21.5})).unwrap();
+        assert_eq!(warm.to_string(), "set_temperature 21.5");
+        assert_eq!(
+            serde_json::to_value(warm).unwrap(),
+            json!({"action": "set_temperature", "temperature": 21.5})
+        );
+        for degrees in [-1.0, 50.1, 1e9] {
+            let bad = json!({"action": "set_temperature", "temperature": degrees});
+            assert!(action(bad).is_err(), "{degrees}");
+        }
+        for brightness in [0, 101] {
+            assert_eq!(
+                Action::SetBrightness { brightness }.validate(),
+                Err(InvalidAction::BrightnessOutOfRange(brightness))
+            );
+        }
+        let parts = ActionParts {
+            brightness: Some(40),
+            ..ActionParts::default()
+        };
+        assert_eq!(
+            Action::from_parts(ActionKind::SetBrightness, parts),
+            Ok(Action::SetBrightness { brightness: 40 })
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::TurnOn, parts),
+            Err(InvalidAction::BrightnessUnexpected(ActionKind::TurnOn))
+        );
+        assert_eq!(
+            Action::from_parts(ActionKind::SetTemperature, ActionParts::default()),
+            Err(InvalidAction::TemperatureMissing)
         );
     }
 

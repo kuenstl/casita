@@ -338,7 +338,7 @@ fn respond(state: &State, request: &Value, issued: &mut Option<Issued>) -> Value
     reply
 }
 
-/// Executes `Switch.*` and `Cover.*` the way a device does: the status
+/// Executes `Switch.*`, `Light.*` and `Cover.*` the way a device does: the status
 /// changes and the change is announced with `NotifyStatus`.
 fn command(state: &State, method: &str, params: &Value) -> Result<Value, (i64, String)> {
     let Some((kind, verb)) = method.split_once('.') else {
@@ -346,11 +346,13 @@ fn command(state: &State, method: &str, params: &Value) -> Result<Value, (i64, S
     };
     let component = format!("{}:{}", kind.to_ascii_lowercase(), params["id"]);
     let current = state.status.lock().unwrap().get(&component).cloned();
-    let known = matches!(method, "Switch.Set" | "Switch.Toggle")
-        || matches!(
-            method,
-            "Cover.Open" | "Cover.Close" | "Cover.Stop" | "Cover.GoToPosition"
-        );
+    let known = matches!(
+        method,
+        "Switch.Set" | "Switch.Toggle" | "Light.Set" | "Light.Toggle"
+    ) || matches!(
+        method,
+        "Cover.Open" | "Cover.Close" | "Cover.Stop" | "Cover.GoToPosition"
+    );
     if !known {
         return Err((404, "No handler for method".into()));
     }
@@ -370,7 +372,19 @@ fn command(state: &State, method: &str, params: &Value) -> Result<Value, (i64, S
             };
             (json!({"output": on}), json!({"was_on": current["output"]}))
         }
-        ("Switch", _) => {
+        ("Light", "Set") => {
+            let mut light = Map::new();
+            if let Some(on) = params["on"].as_bool() {
+                light.insert("output".into(), json!(on));
+            }
+            match params["brightness"].as_u64() {
+                Some(1..=100) => light.insert("brightness".into(), params["brightness"].clone()),
+                Some(_) => return Err((-105, "Argument 'brightness' is invalid".into())),
+                None => None,
+            };
+            (Value::Object(light), Value::Null)
+        }
+        ("Switch" | "Light", _) => {
             let was_on = current["output"].as_bool().unwrap_or(false);
             (json!({"output": !was_on}), json!({"was_on": was_on}))
         }

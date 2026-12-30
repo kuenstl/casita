@@ -1,5 +1,7 @@
 //! casita: a small home automation hub.
 
+mod backup;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use hub_api::{AppState, PushInfo};
 use hub_automation::{Engine, OfflineAlerts, SystemClock, parse_rules};
+use hub_camera::certificates::KnownKeys;
 use hub_camera::check;
 use hub_camera::video::VideoStream;
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
@@ -50,6 +53,8 @@ Options:
                        events (port 37777) and video (port 554) for
                        about a minute and a half, say what was
                        seen and exit. Password from CASITA_CAMERA_PASSWORD
+      --copy-database <from> <to>
+                       Copy the history database, also while the hub runs
   -h, --help           Show this help
   -V, --version        Show version";
 
@@ -62,6 +67,10 @@ enum Cli {
         config: PathBuf,
     },
     GenerateVapidKey,
+    CopyDatabase {
+        from: PathBuf,
+        to: PathBuf,
+    },
     CheckCamera {
         user: String,
         host: String,
@@ -79,6 +88,13 @@ fn parse_args(mut args: impl Iterator<Item = String>, env_config: Option<String>
             "-h" | "--help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
             "--generate-vapid-key" => return Ok(Cli::GenerateVapidKey),
+            "--copy-database" => {
+                let mut path = || args.next().context("--copy-database needs two paths");
+                return Ok(Cli::CopyDatabase {
+                    from: path()?.into(),
+                    to: path()?.into(),
+                });
+            }
             "--check-camera" => {
                 let target = args.next().context("--check-camera needs an address")?;
                 let (user, host) = target.split_once('@').unwrap_or(("admin", &target));
@@ -331,6 +347,15 @@ async fn run_hub(
         });
     }
 
+    if let Some(file) = std::env::var_os(backup::ENV_STATUS) {
+        let status = status.part("backup");
+        let (notifier, shutdown) = (notifier.clone(), shutdown.clone());
+        tasks.spawn(async move {
+            backup::watch(file.into(), status, notifier, shutdown).await;
+            "backup"
+        });
+    }
+
     let recordings = config.recordings();
     if config.cameras.iter().any(|camera| camera.records()) {
         let dir = recordings.dir();
@@ -356,7 +381,11 @@ async fn run_hub(
     let camera_adapter = if config.cameras.is_empty() {
         None
     } else {
+        let keys = config.history.path.with_file_name("camera-keys");
+        let keys = KnownKeys::open(&keys)
+            .with_context(|| format!("read the cameras' keys in {}", keys.display()))?;
         let options = CameraOptions {
+            keys: Some(keys),
             cameras: config
                 .cameras
                 .iter()
@@ -372,6 +401,7 @@ async fn run_hub(
                     notify: camera.notify,
                     lenses: camera.lenses,
                     record: camera.record,
+                    check_key: camera.check_key,
                 })
                 .collect(),
             password: config
@@ -663,6 +693,15 @@ async fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Cli::CopyDatabase { from, to } => {
+            return match History::copy(&from, &to).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: cannot copy {}: {err}", from.display());
                     ExitCode::FAILURE
                 }
             };

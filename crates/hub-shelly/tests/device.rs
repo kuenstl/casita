@@ -867,6 +867,49 @@ async fn a_hung_device_times_out_and_an_offline_one_is_unavailable() {
     hub.stop().await;
 }
 
+#[tokio::test]
+async fn light_commands() {
+    const LIGHT: &str = "shelly.shellydimmerg3-aabbccddeeff.light_0";
+    let dimmer = FakeShelly::start(
+        json!({"id": "shellydimmerg3-aabbccddeeff", "name": "Lamp", "gen": 3}),
+        json!({"light:0": {"id": 0, "name": null}, "light:1": {"id": 1, "name": null}}),
+        json!({
+            "light:0": {"id": 0, "output": false, "brightness": 50},
+            // Not every light can be dimmed.
+            "light:1": {"id": 1, "output": false},
+        }),
+    )
+    .await;
+    let hub = Hub::start(options(&[dimmer.address()], None), None);
+    let light = |on, brightness| Some(EntityState::Light { on, brightness });
+    let state = || hub.entity(LIGHT).and_then(|entity| entity.state.clone());
+    until("the light is mirrored", || {
+        state() == light(false, Some(50))
+    })
+    .await;
+
+    hub.send(LIGHT, Action::SetBrightness { brightness: 20 })
+        .await
+        .unwrap();
+    until("dimmed and on", || state() == light(true, Some(20))).await;
+    hub.send(LIGHT, Action::Toggle).await.unwrap();
+    until("off", || state() == light(false, Some(20))).await;
+    hub.send(LIGHT, Action::TurnOn).await.unwrap();
+    until("on as it was", || state() == light(true, Some(20))).await;
+
+    let plain = LIGHT.replace("light_0", "light_1");
+    assert_eq!(
+        hub.entity(&plain).unwrap().info.commands,
+        ActionKind::SWITCH
+    );
+    assert!(matches!(
+        hub.send(&plain, Action::SetBrightness { brightness: 20 })
+            .await,
+        Err(CommandError::Unsupported { .. })
+    ));
+    hub.stop().await;
+}
+
 async fn cover_device(calibrated: bool) -> FakeShelly {
     let mut status = fixture("2pmg3/status.json");
     status["cover:0"]["pos_control"] = json!(calibrated);

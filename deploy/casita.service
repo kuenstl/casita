@@ -8,6 +8,8 @@ After=network-online.target mosquitto.service
 [Service]
 User=casita
 Environment=CASITA_CONFIG=/etc/casita/casita.toml
+# How the last backup went, see casita-backup.service.
+Environment=CASITA_BACKUP_STATUS=/var/lib/casita-backup/status
 # Read by systemd, so the hub's account cannot read the file itself.
 EnvironmentFile=/etc/casita/casita.env
 ExecStart=/usr/local/bin/casita

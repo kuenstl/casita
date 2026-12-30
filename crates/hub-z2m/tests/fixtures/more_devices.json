@@ -1,0 +1,64 @@
+[
+  {
+    "ieee_address": "0x0c4314fffe000001",
+    "type": "EndDevice",
+    "friendly_name": "bedroom radiator",
+    "disabled": false,
+    "definition": {
+      "model": "TRVZB",
+      "vendor": "SONOFF",
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            { "type": "numeric", "name": "occupied_heating_setpoint", "property": "occupied_heating_setpoint", "access": 7, "unit": "°C", "value_min": 4, "value_max": 35, "value_step": 0.5 },
+            { "type": "numeric", "name": "local_temperature", "property": "local_temperature", "access": 5, "unit": "°C" },
+            { "type": "numeric", "name": "local_temperature_calibration", "property": "local_temperature_calibration", "access": 7, "unit": "°C", "value_min": -7, "value_max": 7 },
+            { "type": "enum", "name": "system_mode", "property": "system_mode", "access": 7, "values": ["off", "auto", "heat"] },
+            { "type": "enum", "name": "running_state", "property": "running_state", "access": 5, "values": ["idle", "heat"] }
+          ]
+        },
+        { "type": "binary", "name": "child_lock", "property": "child_lock", "access": 7, "value_on": "LOCK", "value_off": "UNLOCK", "category": "config" },
+        { "type": "numeric", "name": "battery", "property": "battery", "access": 5, "unit": "%", "category": "diagnostic" }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0c4314fffe000002",
+    "type": "EndDevice",
+    "friendly_name": "house door",
+    "disabled": false,
+    "definition": {
+      "model": "BE468",
+      "vendor": "Schlage",
+      "exposes": [
+        {
+          "type": "lock",
+          "features": [
+            { "type": "binary", "name": "state", "property": "state", "access": 7, "value_on": "LOCK", "value_off": "UNLOCK" },
+            { "type": "enum", "name": "lock_state", "property": "lock_state", "access": 1, "values": ["not_fully_locked", "locked", "unlocked"] }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0c4314fffe000003",
+    "type": "Router",
+    "friendly_name": "attic fan",
+    "disabled": false,
+    "definition": {
+      "model": "99432",
+      "vendor": "Hampton Bay",
+      "exposes": [
+        {
+          "type": "fan",
+          "features": [
+            { "type": "binary", "name": "state", "property": "fan_state", "access": 7, "value_on": "ON", "value_off": "OFF" },
+            { "type": "enum", "name": "mode", "property": "fan_mode", "access": 7, "values": ["low", "medium", "high", "on", "smart"] }
+          ]
+        }
+      ]
+    }
+  }
+]

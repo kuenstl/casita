@@ -12,8 +12,9 @@ use retina::codec::{CodecItem, FrameFormat, ParametersRef};
 use tokio::time::timeout;
 use url::Url;
 
+use crate::certificates::KnownKey;
 use crate::mp4::{Format, Frame};
-use crate::relay::Relay;
+use crate::relay::{Relay, Trouble};
 
 const RTSP_PORT: u16 = 554;
 /// The answers of a camera are a few kilobytes.
@@ -29,8 +30,20 @@ pub(crate) enum Broken {
     Refused,
     #[error("the camera stopped sending, or never began")]
     Silent,
+    /// Somebody else may be posing as the camera.
+    #[error("{0}")]
+    Doubtful(Trouble),
     #[error("{0}")]
     Ended(String),
+}
+
+impl From<Trouble> for Broken {
+    fn from(trouble: Trouble) -> Self {
+        match trouble {
+            Trouble::Stranger | Trouble::Unencrypted => Self::Doubtful(trouble),
+            _ => Self::Ended(trouble.to_string()),
+        }
+    }
 }
 
 /// Where one camera's video is.
@@ -41,6 +54,7 @@ pub struct VideoStream {
     port: u16,
     user: String,
     password: String,
+    known: Option<KnownKey>,
 }
 
 impl std::fmt::Debug for VideoStream {
@@ -63,6 +77,15 @@ impl VideoStream {
             port: RTSP_PORT,
             user: user.to_owned(),
             password: password.to_owned(),
+            known: None,
+        }
+    }
+
+    /// Only talks to the camera that `known` remembers.
+    pub fn with_key(self, known: KnownKey) -> Self {
+        Self {
+            known: Some(known),
+            ..self
         }
     }
 
@@ -81,7 +104,7 @@ impl VideoStream {
         subtype: u8,
         patience: Duration,
     ) -> Result<Video, Broken> {
-        let relay = Relay::open(format!("{}:{}", self.host, self.port))
+        let relay = Relay::open(format!("{}:{}", self.host, self.port), self.known.clone())
             .await
             .map_err(|err| Broken::Ended(format!("no port for the relay: {err}")))?;
         // Dahua's address.
@@ -120,7 +143,7 @@ impl VideoStream {
         };
         // The relay knows better than what its hanging up looked like.
         let (playing, stream, sound) =
-            begun.map_err(|broken| relay.trouble().map_or(broken, Broken::Ended))?;
+            begun.map_err(|broken| relay.trouble().map_or(broken, Broken::from))?;
         Ok(Video {
             playing: Box::new(playing),
             stream,
@@ -178,7 +201,7 @@ impl Video {
             };
             let frame = match timeout(self.patience, wait).await {
                 Ok(Ok(frame)) => frame,
-                Ok(Err(broken)) => return Err(self.relay.trouble().map_or(broken, Broken::Ended)),
+                Ok(Err(broken)) => return Err(self.relay.trouble().map_or(broken, Broken::from)),
                 Err(_) => return Err(Broken::Silent),
             };
             // Some cameras name the format only with a key frame.

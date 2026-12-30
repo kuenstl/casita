@@ -1,4 +1,6 @@
 /target
+# A built program next to deploy/, as in a release.
+/casita
 /casita.toml
 .env
 *.db
@@ -9,3 +11,5 @@
 # Captures of --record: they say where you live.
 /recorded/
 /casita-data/
+/web-tests/node_modules/
+/web-tests/test-results/

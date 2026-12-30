@@ -687,7 +687,8 @@ button.device:hover:not([aria-disabled="true"], [aria-readonly="true"]) .toggle 
 }
 
 .cover .controls,
-.cover .slider {
+.cover .slider,
+.lock .controls {
   grid-column: 1 / -1;
 }
 
@@ -826,6 +827,19 @@ button:disabled {
 
 .setting .slider {
   margin-top: 0;
+}
+
+/* A thermostat: what it heats up to, and the steps at the right. */
+.setting:has(> .what + .controls) {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 1rem;
+}
+
+.setting > .what + .controls button {
+  min-width: 3rem;
+  font-size: 1.25rem;
 }
 
 .choice button[aria-pressed="true"] {

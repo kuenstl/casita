@@ -42,8 +42,8 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
 
       # The runner image ships shellcheck, too.
-      - name: Install script
-        run: shellcheck deploy/install.sh
+      - name: Scripts
+        run: shellcheck deploy/*.sh
 
       - name: Format
         run: cargo fmt --all --check
@@ -53,3 +53,45 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+  dashboard:
+    name: dashboard, install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: dashboard-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: dashboard-${{ runner.os }}-
+
+      - name: Build
+        run: cargo build --locked --bin casita --example simulator
+
+      # Node and Chrome are the runner's own.
+      - name: Dashboard in a browser
+        working-directory: web-tests
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: |
+          npm ci --ignore-scripts
+          npx playwright test --reporter=github
+
+      - name: Install, start, back up
+        run: |
+          cp target/debug/casita casita
+          sudo ./deploy/install.sh
+          curl -sf localhost:8080/health
+          sudo systemctl start casita-backup
+          grep '^ok ' /var/lib/casita-backup/status

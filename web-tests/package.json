@@ -1,0 +1,7 @@
+{
+  "name": "casita-web-tests",
+  "private": true,
+  "description": "The dashboard in a real browser, against the hub and pretend devices",
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "@playwright/test": "1.63.0" }
+}

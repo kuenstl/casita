@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use hub_core::command::{Action, ActionKind, ActionParts, Command, Source};
+use hub_core::command::{Action, ActionKind, ActionParts, Celsius, Command, Source};
 use hub_core::entity::{CoverMotion, EntityId, EntityKind, EntityState, SensorValue};
 use jiff::civil::Weekday;
 use serde::Deserialize;
@@ -98,6 +98,8 @@ pub fn word(state: &EntityState) -> Option<String> {
             CoverMotion::Closing => "closing",
             CoverMotion::Stopped => "stopped",
         },
+        EntityState::Lock { locked: true } => "locked",
+        EntityState::Lock { locked: false } => "unlocked",
         EntityState::Sensor {
             value: SensorValue::Text(text),
         } => return Some(text.to_ascii_lowercase()),
@@ -264,13 +266,21 @@ pub struct Rule {
 pub fn fits(kind: EntityKind, action: ActionKind) -> bool {
     match kind {
         EntityKind::Switch => ActionKind::SWITCH.contains(&action) || action == ActionKind::Play,
-        EntityKind::Light => ActionKind::SWITCH.contains(&action),
+        EntityKind::Light => {
+            ActionKind::SWITCH.contains(&action) || action == ActionKind::SetBrightness
+        }
+        // Not `Unlock`, see `step`.
+        EntityKind::Lock => action == ActionKind::Lock,
         EntityKind::Cover => matches!(
             action,
             ActionKind::Open | ActionKind::Close | ActionKind::Stop | ActionKind::SetPosition
         ),
-        // A radio's volume and source: readings that can also be set.
-        EntityKind::Sensor => matches!(action, ActionKind::SetVolume | ActionKind::SetSource),
+        // A radio's volume and source, what a thermostat heats up to:
+        // readings that can also be set.
+        EntityKind::Sensor => matches!(
+            action,
+            ActionKind::SetVolume | ActionKind::SetSource | ActionKind::SetTemperature
+        ),
         EntityKind::BinarySensor => false,
     }
 }
@@ -347,6 +357,8 @@ struct RawStep {
     preset: Option<u8>,
     volume: Option<u8>,
     input: Option<Source>,
+    brightness: Option<u8>,
+    temperature: Option<Celsius>,
     notify: Option<String>,
     title: Option<String>,
     delay: Option<String>,
@@ -490,8 +502,10 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
                 || raw.preset.is_some()
                 || raw.volume.is_some()
                 || raw.input.is_some()
+                || raw.brightness.is_some()
+                || raw.temperature.is_some()
             {
-                return Err("a notify action has no position, preset, volume or input".into());
+                return Err("a notify action has notify, title and delay, but no position, volume and so on".into());
             }
             let title = raw.title.unwrap_or_else(|| DEFAULT_TITLE.to_owned());
             if message.trim().is_empty() || title.trim().is_empty() {
@@ -505,6 +519,10 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
             if raw.title.is_some() {
                 return Err("title belongs to a notify action".into());
             }
+            // Whoever can pose as a sensor could otherwise open the door.
+            if kind == ActionKind::Unlock {
+                return Err("a rule cannot unlock a door; that takes a person".into());
+            }
             StepAction::Command(Command {
                 entity: entity(&target)?,
                 action: Action::from_parts(
@@ -514,6 +532,8 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
                         preset: raw.preset,
                         volume: raw.volume,
                         input: raw.input,
+                        brightness: raw.brightness,
+                        temperature: raw.temperature,
                     },
                 )
                 .map_err(|err| err.to_string())?,
@@ -751,6 +771,16 @@ mod tests {
             ),
             (
                 ok_trigger,
+                r#"{ entity = "a.b.c", do = "unlock" }"#,
+                "cannot unlock",
+            ),
+            (
+                ok_trigger,
+                r#"{ entity = "a.b.c", do = "set_temperature", temperature = 90 }"#,
+                "out of range",
+            ),
+            (
+                ok_trigger,
                 r#"{ entity = "a.b.c", do = "set_position" }"#,
                 "needs a position",
             ),
@@ -863,6 +893,14 @@ mod tests {
         assert!(!fits(EntityKind::Cover, ActionKind::Play));
         assert!(fits(EntityKind::Sensor, ActionKind::SetVolume));
         assert!(!fits(EntityKind::Switch, ActionKind::SetSource));
+        assert!(fits(EntityKind::Light, ActionKind::SetBrightness));
+        assert!(fits(EntityKind::Sensor, ActionKind::SetTemperature));
+        assert!(fits(EntityKind::Lock, ActionKind::Lock));
+        assert!(!fits(EntityKind::Lock, ActionKind::Unlock));
+        assert_eq!(
+            word(&EntityState::Lock { locked: false }).as_deref(),
+            Some("unlocked")
+        );
     }
 
     #[test]

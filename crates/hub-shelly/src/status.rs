@@ -163,7 +163,9 @@ const METERS: [(&[&str], &str, &str, &str, &str); 5] = [
 /// to a position once it is calibrated (`pos_control`).
 fn commandable(read: &Read, status: &Map<String, Value>) -> (Option<Target>, Vec<ActionKind>) {
     let component = match read {
-        Read::Switch { component } | Read::Cover { component } => component,
+        Read::Switch { component } | Read::Light { component } | Read::Cover { component } => {
+            component
+        }
         _ => return (None, Vec::new()),
     };
     let Some(id) = component
@@ -174,6 +176,14 @@ fn commandable(read: &Read, status: &Map<String, Value>) -> (Option<Target>, Vec
     };
     match read {
         Read::Switch { .. } => (Some(Target::Switch { id }), ActionKind::SWITCH.to_vec()),
+        Read::Light { .. } => {
+            let mut commands = ActionKind::SWITCH.to_vec();
+            let light = status.get(component);
+            if light.is_some_and(|light| light.get("brightness").is_some()) {
+                commands.push(ActionKind::SetBrightness);
+            }
+            (Some(Target::Light { id }), commands)
+        }
         _ => {
             let mut commands = vec![ActionKind::Open, ActionKind::Close, ActionKind::Stop];
             let calibrated = status
