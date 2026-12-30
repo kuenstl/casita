@@ -259,6 +259,16 @@ Turn on Zigbee2MQTT's availability feature (`availability: {enabled: true}`
 in its `configuration.yaml`) so the hub learns when a single device drops off.
 Without it, devices count as reachable whenever the bridge is online.
 
+- **Thermostats** show the temperature, the mode and whether they heat, and
+  take a target temperature within their own limits. The mode is changed at
+  the thermostat or in Zigbee2MQTT.
+- **Locks** can be locked and unlocked. An automation may lock a door
+  (`do = "lock"`) but not unlock it, and the dashboard asks again before it
+  unlocks. **Whether a door is locked can be seen by everyone who can read
+  the hub**, as with all states; hide it from the dashboard with `[dashboard]`
+  if you like, but the API still shows it.
+- **Fans** are switched on and off; their mode and speed are only shown.
+
 ## Shelly
 
 Gen2, Gen3 and Gen4 devices are found via mDNS (`_shelly._tcp`) and followed
@@ -286,13 +296,14 @@ configured on the devices. Entities look like
   Restart the hub after fixing the password.
 - While read-only the hub only ever calls `Shelly.GetDeviceInfo`,
   `Shelly.GetConfig` and `Shelly.GetStatus`. Commands add `Switch.Set`,
-  `Switch.Toggle`, `Cover.Open`, `Cover.Close`, `Cover.Stop` and
+  `Switch.Toggle`, `Light.Set`, `Light.Toggle`, `Cover.Open`, `Cover.Close`, `Cover.Stop` and
   `Cover.GoToPosition`; nothing else can be sent.
 - A cover takes `set_position` once the device reports it as calibrated
   (`pos_control`); calibrating while the hub runs is picked up without a
   restart. Positions are percent open, as the device reports them
   (`current_pos`: 0 closed, 100 open).
-- Shelly lights are mirrored but cannot be commanded yet.
+- Lights (`light:0` and so on) are switched and dimmed with `Light.Set` and
+  `Light.Toggle`. Colour is not supported.
 
 Not supported yet: Gen1 devices and battery devices that sleep.
 
@@ -742,8 +753,11 @@ An entity that can be controlled lists what it accepts in `commands`:
 | --- | --- |
 | Shelly switch | `turn_on`, `turn_off`, `toggle` |
 | Shelly cover | `open`, `close`, `stop`, and `set_position` once calibrated |
-| Zigbee switch or light | `turn_on`, `turn_off`, `toggle` |
+| Zigbee switch or fan | `turn_on`, `turn_off`, `toggle` |
+| Light, Shelly or Zigbee | the same, and `set_brightness` with `brightness` in percent (1 to 100) if it can be dimmed |
 | Zigbee cover | `open`, `close`, `stop`, `set_position`, as far as the device allows |
+| Zigbee thermostat, its target temperature | `set_temperature` with `temperature` in °C |
+| Zigbee lock | `lock`, `unlock`; `unlock` not from an automation |
 | Internet radio | `turn_on`, `turn_off`, `toggle`, `play` with optional `preset` and `volume` |
 | Its volume | `set_volume` with `volume` in percent |
 | Its source | `set_source` with `input`: `internet_radio` or `spotify` |

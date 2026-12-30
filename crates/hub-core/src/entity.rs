@@ -134,6 +134,7 @@ pub enum EntityKind {
     Sensor,
     Cover,
     BinarySensor,
+    Lock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +188,9 @@ pub enum EntityState {
     BinarySensor {
         on: bool,
     },
+    Lock {
+        locked: bool,
+    },
 }
 
 impl EntityState {
@@ -197,6 +201,7 @@ impl EntityState {
             Self::Sensor { .. } => EntityKind::Sensor,
             Self::Cover { .. } => EntityKind::Cover,
             Self::BinarySensor { .. } => EntityKind::BinarySensor,
+            Self::Lock { .. } => EntityKind::Lock,
         }
     }
 }
@@ -324,6 +329,10 @@ mod tests {
             (
                 EntityState::BinarySensor { on: false },
                 json!({"kind": "binary_sensor", "on": false}),
+            ),
+            (
+                EntityState::Lock { locked: true },
+                json!({"kind": "lock", "locked": true}),
             ),
         ];
         for (state, expected) in cases {

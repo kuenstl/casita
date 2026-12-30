@@ -184,7 +184,7 @@ Short notes on design choices, newest last.
 55. **Loop guard: more than 20 firings a minute disables a rule** until
     restart. A feedback loop between two rules would otherwise wear out a
     relay.
-56. **Shelly lights and light brightness are not commandable yet**; they
+56. (They are now: 173.) **Shelly lights and light brightness are not commandable yet**; they
     were not asked for in Phase 2. The action type has room for them.
 57. **The dashboard is plain HTML, CSS and JavaScript inside the binary**
     (`include_bytes!`), no build step, no framework, no external file. It
@@ -225,7 +225,7 @@ Short notes on design choices, newest last.
 67. **One task stores and sends notifications.** Stored first, then sent
     without blocking the next one. Sends still in flight at shutdown are
     dropped; the notification is in the database either way.
-68. **Dashboard checks in a browser are run by hand** (Playwright against
+68. (Now in CI: 175.) **Dashboard checks in a browser are run by hand** (Playwright against
     the simulator), not in CI, to keep CI free of Node.
 69. **Matter is parked.** The Shelly devices here already speak a local
     WebSocket API with more detail than Matter gives, and nothing else in
@@ -641,3 +641,13 @@ Short notes on design choices, newest last.
     the port was open to the home network.
 172. **A new push key is written commented out.** The hub refuses to start with
     a key and without a contact address, and only the user knows that.
+173. **Lights are dimmed, thermostats set, locks locked, fans switched.** A
+    thermostat's target is a reading that takes a command, as a radio's
+    volume is (165); a fan is a switch. Only a lock is a new kind of entity:
+    as a yes/no sensor nobody would know which of the two is "on".
+174. **No automation can unlock a door.** States come from the network, and
+    whoever poses as a device could otherwise trigger the rule. Locking is
+    allowed. The dashboard asks before it unlocks.
+175. **The dashboard is tested in a real browser in CI** (`web-tests`), against
+    the hub and the simulator. That brings Node into CI, but nowhere else:
+    Playwright is the only package, and the browser is the runner's own.

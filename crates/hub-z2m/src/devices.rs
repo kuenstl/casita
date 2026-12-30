@@ -50,6 +50,7 @@ struct RawExpose {
     endpoint: Option<String>,
     value_on: Option<Value>,
     value_off: Option<Value>,
+    value_min: Option<f64>,
     value_max: Option<f64>,
     #[serde(default)]
     features: Vec<RawExpose>,
@@ -85,6 +86,11 @@ pub enum Extract {
         state: Option<String>,
         position: Option<String>,
     },
+    Lock {
+        property: String,
+        locked: Value,
+        unlocked: Value,
+    },
 }
 
 /// How to command one entity through the device's `/set` topic.
@@ -96,10 +102,23 @@ pub enum Write {
         off: Value,
         /// Zigbee2MQTT's switch and light exposes also take `TOGGLE`.
         toggle: bool,
+        /// Brightness property and the raw value that means 100 %.
+        brightness: Option<(String, f64)>,
     },
     Cover {
         state: Option<String>,
         position: Option<String>,
+    },
+    /// What a thermostat heats up to, within its limits.
+    Temperature {
+        property: String,
+        min: f64,
+        max: f64,
+    },
+    Lock {
+        property: String,
+        locked: Value,
+        unlocked: Value,
     },
 }
 
@@ -107,10 +126,15 @@ impl Write {
     /// The commands this entity accepts.
     pub fn commands(&self) -> Vec<ActionKind> {
         match self {
-            Self::OnOff { toggle, .. } => {
+            Self::OnOff {
+                toggle, brightness, ..
+            } => {
                 let mut commands = vec![ActionKind::TurnOn, ActionKind::TurnOff];
                 if *toggle {
                     commands.push(ActionKind::Toggle);
+                }
+                if brightness.is_some() {
+                    commands.push(ActionKind::SetBrightness);
                 }
                 commands
             }
@@ -124,11 +148,13 @@ impl Write {
                 }
                 commands
             }
+            Self::Temperature { .. } => vec![ActionKind::SetTemperature],
+            Self::Lock { .. } => vec![ActionKind::Lock, ActionKind::Unlock],
         }
     }
 
     /// The JSON to publish to `<device>/set`, or `None` if the entity has
-    /// no such command.
+    /// no such command or takes no such value.
     pub fn payload(&self, action: Action) -> Option<Value> {
         let (property, value) = match (self, action) {
             (Self::OnOff { property, on, .. }, Action::TurnOn) => (property, on.clone()),
@@ -161,6 +187,34 @@ impl Write {
                 },
                 Action::SetPosition { position: percent },
             ) => (position, json!(percent)),
+            (
+                Self::OnOff {
+                    brightness: Some((property, max)),
+                    ..
+                },
+                Action::SetBrightness { brightness },
+            ) => {
+                // Never 0, which would switch it off.
+                let raw = (f64::from(brightness) / 100.0 * max).round().max(1.0);
+                (property, json!(raw as u64))
+            }
+            (Self::Temperature { property, min, max }, Action::SetTemperature { temperature })
+                if (*min..=*max).contains(&temperature.degrees()) =>
+            {
+                (property, json!(temperature.degrees()))
+            }
+            (
+                Self::Lock {
+                    property, locked, ..
+                },
+                Action::Lock,
+            ) => (property, locked.clone()),
+            (
+                Self::Lock {
+                    property, unlocked, ..
+                },
+                Action::Unlock,
+            ) => (property, unlocked.clone()),
             _ => return None,
         };
         let mut payload = Map::new();
@@ -255,6 +309,14 @@ impl Extract {
                 };
                 Some(EntityState::Cover { motion, position })
             }
+            Self::Lock {
+                property,
+                locked,
+                unlocked,
+            } => {
+                let locked = binary(payload.get(property)?, locked, unlocked)?;
+                Some(EntityState::Lock { locked })
+            }
         }
     }
 }
@@ -314,7 +376,10 @@ impl Builder<'_> {
             "light" => self.switch_like(expose, EntityKind::Light),
             "cover" => self.cover(expose),
             "binary" | "numeric" | "enum" | "text" => self.generic(expose),
-            // climate, lock, fan, composite, list: not mirrored yet.
+            "climate" => self.climate(expose),
+            "lock" => self.lock(expose),
+            "fan" => self.fan(expose),
+            // composite, list: not mirrored.
             _ => {}
         }
     }
@@ -343,19 +408,21 @@ impl Builder<'_> {
         };
         let property = property.to_owned();
         let suffix = Self::suffix(expose);
+        let brightness = Self::feature(expose, "brightness")
+            .filter(|_| kind == EntityKind::Light)
+            .map(|(f, p)| {
+                let max = f.value_max.filter(|m| *m > 0.0).unwrap_or(254.0);
+                (f.access & ACCESS_SET != 0, (p.to_owned(), max))
+            });
         let write = (state.access & ACCESS_SET != 0).then(|| Write::OnOff {
             property: property.clone(),
             on: on.clone(),
             off: off.clone(),
             toggle: true,
+            brightness: brightness.clone().and_then(|(set, how)| set.then_some(how)),
         });
         if kind == EntityKind::Light {
-            let brightness = Self::feature(expose, "brightness").map(|(f, p)| {
-                (
-                    p.to_owned(),
-                    f.value_max.filter(|m| *m > 0.0).unwrap_or(254.0),
-                )
-            });
+            let brightness = brightness.map(|(_, how)| how);
             let extract = Extract::Light {
                 property: property.clone(),
                 on,
@@ -370,7 +437,12 @@ impl Builder<'_> {
                 on,
                 off,
             };
-            let label = format!("Switch{suffix}");
+            let name = if expose.kind == "fan" {
+                "Fan"
+            } else {
+                "Switch"
+            };
+            let label = format!("{name}{suffix}");
             self.push_writable(&property, kind, &label, None, None, extract, write);
         }
     }
@@ -400,6 +472,114 @@ impl Builder<'_> {
         self.push_writable(&key, EntityKind::Cover, &label, None, None, extract, write);
     }
 
+    /// A thermostat: what it measures, what it heats up to, and what it is
+    /// doing. The rest are settings, as with other devices.
+    fn climate(&mut self, expose: &RawExpose) {
+        let suffix = Self::suffix(expose);
+        if let Some((_, property)) = Self::feature(expose, "local_temperature") {
+            let extract = Extract::Number {
+                property: property.to_owned(),
+            };
+            let label = format!("Temperature{suffix}");
+            let (kind, class) = (EntityKind::Sensor, Some("temperature"));
+            self.push(property, kind, &label, class, Some("°C"), extract);
+        }
+        for (name, label) in [
+            ("occupied_heating_setpoint", "Target temperature"),
+            ("current_heating_setpoint", "Target temperature"),
+            ("occupied_cooling_setpoint", "Target cooling temperature"),
+        ] {
+            let Some((feature, property)) = Self::feature(expose, name) else {
+                continue;
+            };
+            let write = (feature.access & ACCESS_SET != 0).then(|| Write::Temperature {
+                property: property.to_owned(),
+                min: feature.value_min.unwrap_or(5.0),
+                max: feature.value_max.unwrap_or(30.0),
+            });
+            let extract = Extract::Number {
+                property: property.to_owned(),
+            };
+            self.push_writable(
+                property,
+                EntityKind::Sensor,
+                &format!("{label}{suffix}"),
+                Some("target_temperature"),
+                Some("°C"),
+                extract,
+                write,
+            );
+        }
+        self.words(expose, "system_mode", "Mode");
+        self.words(expose, "running_state", "Heating");
+    }
+
+    fn lock(&mut self, expose: &RawExpose) {
+        if let Some((state, property)) = Self::feature(expose, "state")
+            && let (Some(locked), Some(unlocked)) =
+                (state.value_on.clone(), state.value_off.clone())
+        {
+            let write = (state.access & ACCESS_SET != 0).then(|| Write::Lock {
+                property: property.to_owned(),
+                locked: locked.clone(),
+                unlocked: unlocked.clone(),
+            });
+            let extract = Extract::Lock {
+                property: property.to_owned(),
+                locked,
+                unlocked,
+            };
+            let key = match &expose.endpoint {
+                Some(endpoint) => format!("lock_{endpoint}"),
+                None => "lock".to_owned(),
+            };
+            let label = format!("Lock{}", Self::suffix(expose));
+            self.push_writable(&key, EntityKind::Lock, &label, None, None, extract, write);
+        }
+        // Tells a bolt that is stuck halfway from one that is out.
+        self.words(expose, "lock_state", "Bolt");
+    }
+
+    /// On and off as a switch. Its mode and speed are shown.
+    fn fan(&mut self, expose: &RawExpose) {
+        self.switch_like(expose, EntityKind::Switch);
+        self.words(expose, "mode", "Mode");
+        if let Some((_, property)) = Self::feature(expose, "speed") {
+            let extract = Extract::Number {
+                property: property.to_owned(),
+            };
+            let label = format!("Speed{}", Self::suffix(expose));
+            self.push(
+                property,
+                EntityKind::Sensor,
+                &label,
+                Some("speed"),
+                None,
+                extract,
+            );
+        }
+    }
+
+    /// A feature that reports one of a few words, if it does.
+    fn words(&mut self, expose: &RawExpose, name: &str, label: &str) {
+        if let Some((feature, property)) = Self::feature(expose, name)
+            && feature.access & ACCESS_STATE != 0
+        {
+            let extract = Extract::Text {
+                property: property.to_owned(),
+            };
+            let label = format!("{label}{}", Self::suffix(expose));
+            self.push(
+                property,
+                EntityKind::Sensor,
+                &label,
+                Some(name),
+                None,
+                extract,
+            );
+        }
+    }
+
     fn generic(&mut self, expose: &RawExpose) {
         let (Some(name), Some(property)) = (expose.name.as_deref(), expose.property.as_deref())
         else {
@@ -424,6 +604,7 @@ impl Builder<'_> {
                         on: on.clone(),
                         off: off.clone(),
                         toggle: false,
+                        brightness: None,
                     };
                     let extract = Extract::Switch {
                         property: property.clone(),
@@ -629,6 +810,104 @@ mod tests {
         );
         assert_eq!(state_of(&plug, "state", json!({"state": "TOGGLE"})), None);
         assert_eq!(plug.entities[1].info.unit.as_deref(), Some("W"));
+    }
+
+    fn sent(device: &Device, key: &str, action: Action) -> Option<Value> {
+        let spec = device.entities.iter().find(|e| e.info.id.key() == key);
+        spec.unwrap().write.as_ref()?.payload(action)
+    }
+
+    #[test]
+    fn a_bulb_is_dimmed_on_its_own_scale() {
+        let bulb = device("hall bulb");
+        let dim = |brightness| sent(&bulb, "state", Action::SetBrightness { brightness });
+        assert_eq!(dim(100), Some(json!({"brightness": 254})));
+        assert_eq!(dim(50), Some(json!({"brightness": 127})));
+        assert_eq!(dim(1), Some(json!({"brightness": 3})));
+        assert_eq!(
+            bulb.entities[0].info.commands,
+            [
+                ActionKind::TurnOn,
+                ActionKind::TurnOff,
+                ActionKind::Toggle,
+                ActionKind::SetBrightness
+            ]
+        );
+    }
+
+    /// A thermostat, a lock and a fan, in the shape zigbee-herdsman-converters
+    /// gives them.
+    fn more(name: &str) -> Device {
+        let more = include_bytes!("../tests/fixtures/more_devices.json");
+        let devices = parse_devices(more).unwrap();
+        devices
+            .into_iter()
+            .find(|d| d.friendly_name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_thermostat_is_read_and_set_within_its_limits() {
+        let radiator = more("bedroom radiator");
+        assert_eq!(
+            keys(&radiator),
+            [
+                "local_temperature",
+                "occupied_heating_setpoint",
+                "system_mode",
+                "running_state",
+                "battery"
+            ]
+        );
+        let setpoint = &radiator.entities[1].info;
+        assert_eq!(setpoint.commands, [ActionKind::SetTemperature]);
+        assert_eq!(setpoint.name, "bedroom radiator Target temperature");
+        let payload = json!({"occupied_heating_setpoint": 21.5, "running_state": "heat"});
+        let key = "occupied_heating_setpoint";
+        assert_eq!(state_of(&radiator, key, payload.clone()), number(21.5));
+        assert_eq!(
+            state_of(&radiator, "running_state", payload),
+            Some(EntityState::Sensor {
+                value: SensorValue::Text("heat".into())
+            })
+        );
+        let set = |degrees: f64| {
+            let temperature = degrees.try_into().unwrap();
+            sent(&radiator, key, Action::SetTemperature { temperature })
+        };
+        assert_eq!(set(19.5), Some(json!({"occupied_heating_setpoint": 19.5})));
+        assert_eq!((set(3.5), set(35.5)), (None, None));
+    }
+
+    #[test]
+    fn a_lock_says_what_it_is_and_takes_both_commands() {
+        let door = more("house door");
+        assert_eq!(keys(&door), ["lock", "lock_state"]);
+        let lock = |state| state_of(&door, "lock", json!({ "state": state }));
+        assert_eq!(lock("LOCK"), Some(EntityState::Lock { locked: true }));
+        assert_eq!(lock("UNLOCK"), Some(EntityState::Lock { locked: false }));
+        assert_eq!(lock("JAMMED"), None);
+        assert_eq!(
+            sent(&door, "lock", Action::Lock),
+            Some(json!({"state": "LOCK"}))
+        );
+        assert_eq!(
+            sent(&door, "lock", Action::Unlock),
+            Some(json!({"state": "UNLOCK"}))
+        );
+        assert_eq!(sent(&door, "lock", Action::TurnOn), None);
+    }
+
+    #[test]
+    fn a_fan_is_a_switch_with_a_mode() {
+        let fan = more("attic fan");
+        assert_eq!(keys(&fan), ["fan_state", "fan_mode"]);
+        assert_eq!(fan.entities[0].info.name, "attic fan Fan");
+        assert_eq!(
+            sent(&fan, "fan_state", Action::TurnOn),
+            Some(json!({"fan_state": "ON"}))
+        );
+        assert!(fan.entities[1].info.commands.is_empty());
     }
 
     #[test]

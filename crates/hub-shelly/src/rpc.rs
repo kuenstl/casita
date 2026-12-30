@@ -27,6 +27,7 @@ impl Method {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Switch { id: u64 },
+    Light { id: u64 },
     Cover { id: u64 },
 }
 
@@ -61,6 +62,15 @@ impl Call {
                 ("Switch.Set", json!({"id": id, "on": false}))
             }
             (Target::Switch { id }, Action::Toggle) => ("Switch.Toggle", json!({"id": id})),
+            (Target::Light { id }, Action::TurnOn) => ("Light.Set", json!({"id": id, "on": true})),
+            (Target::Light { id }, Action::TurnOff) => {
+                ("Light.Set", json!({"id": id, "on": false}))
+            }
+            (Target::Light { id }, Action::Toggle) => ("Light.Toggle", json!({"id": id})),
+            (Target::Light { id }, Action::SetBrightness { brightness }) => (
+                "Light.Set",
+                json!({"id": id, "on": true, "brightness": brightness}),
+            ),
             (Target::Cover { id }, Action::Open) => ("Cover.Open", json!({"id": id})),
             (Target::Cover { id }, Action::Close) => ("Cover.Close", json!({"id": id})),
             (Target::Cover { id }, Action::Stop) => ("Cover.Stop", json!({"id": id})),

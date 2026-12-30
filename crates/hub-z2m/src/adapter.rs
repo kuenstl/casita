@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::devices::{Device, parse_devices};
+use crate::devices::{Device, Write, parse_devices};
 
 /// Adapter name; the first part of every entity id it owns.
 pub const ADAPTER: &str = "z2m";
@@ -106,8 +106,15 @@ impl Z2mAdapter {
             .iter()
             .find(|spec| spec.info.id == command.entity)
             .and_then(|spec| spec.write.as_ref())
-            .and_then(|write| write.payload(command.action))
             .ok_or_else(|| format!("{} cannot do that", command.entity))?;
+        let payload = payload
+            .payload(command.action)
+            .ok_or_else(|| match payload {
+                Write::Temperature { min, max, .. } => {
+                    format!("this thermostat takes {min} to {max} °C")
+                }
+                _ => format!("{} cannot do that", command.entity),
+            })?;
         let topic = format!("{}/{}/set", self.base_topic, device.friendly_name);
         Ok((topic, payload.to_string().into_bytes()))
     }

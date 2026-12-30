@@ -9,3 +9,5 @@
 # Captures of --record: they say where you live.
 /recorded/
 /casita-data/
+/web-tests/node_modules/
+/web-tests/test-results/

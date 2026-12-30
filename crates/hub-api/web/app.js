@@ -140,6 +140,26 @@ const ACTION_WORDS = {
   play: "Radio einschalten",
   set_volume: "Lautstärke setzen",
   set_source: "Quelle wählen",
+  set_brightness: "Helligkeit setzen",
+  set_temperature: "Solltemperatur setzen",
+  lock: "Verriegeln",
+  unlock: "Entriegeln",
+};
+
+// What thermostats, locks and fans report, where it is one of a few words.
+const STATE_WORDS = {
+  off: "Aus",
+  on: "Ein",
+  auto: "Automatik",
+  heat: "Heizen",
+  cool: "Kühlen",
+  idle: "Ruht",
+  low: "Niedrig",
+  medium: "Mittel",
+  high: "Hoch",
+  locked: "Verriegelt",
+  unlocked: "Entriegelt",
+  not_fully_locked: "Nicht ganz verriegelt",
 };
 
 /** What an entity's state reads as: { value, unit } */
@@ -148,8 +168,11 @@ function reading(entity) {
   if (!s) return { value: "Noch kein Messwert" };
   switch (s.kind) {
     case "switch":
-    case "light":
       return { value: s.on ? "Ein" : "Aus" };
+    case "light":
+      return { value: s.on ? (s.brightness == null ? "Ein" : `Ein, ${s.brightness} %`) : "Aus" };
+    case "lock":
+      return { value: s.locked ? "Verriegelt" : "Entriegelt" };
     case "binary_sensor":
       if (ALARMS.has(classOf(entity))) return { value: s.on ? "Alarm" : "Kein Alarm" };
       return { value: s.on ? "Ja" : "Nein" };
@@ -162,7 +185,7 @@ function reading(entity) {
     case "sensor":
       return typeof s.value === "number"
         ? { value: number(s.value), unit: entity.unit }
-        : { value: String(s.value) };
+        : { value: STATE_WORDS[s.value] || String(s.value) };
     default:
       return { value: "?" };
   }
@@ -226,6 +249,8 @@ async function commandAll(entities, body) {
 
 let positionTimer;
 let positionSend = null;
+/** Whose command is waiting. */
+let positionFor = null;
 
 function sendPositionNow() {
   clearTimeout(positionTimer);
@@ -235,6 +260,9 @@ function sendPositionNow() {
 }
 
 function sendSoon(entity, body) {
+  // Another device's command is not replaced by this one.
+  if (positionFor !== entity.id) sendPositionNow();
+  positionFor = entity.id;
   clearTimeout(positionTimer);
   positionSend = () => {
     state.dragging = null;
@@ -262,6 +290,14 @@ function label(entity) {
 const WORDS = {
   action: "Aktion",
   battery: "Batterie",
+  bolt: "Riegel",
+  fan: "Ventilator",
+  heating: "Heizung",
+  lock: "Schloss",
+  mode: "Modus",
+  speed: "Stufe",
+  "target temperature": "Solltemperatur",
+  "target cooling temperature": "Solltemperatur Kühlen",
   "battery low": "Batterie schwach",
   "carbon monoxide": "Kohlenmonoxid",
   fault: "Störung",
@@ -335,7 +371,7 @@ function partOf(entity) {
   const alone = (state.controls.get(deviceOf(entity.id)) || []).length < 2;
   // "Schalter Test Name 0" on the device "Test Name" says nothing new.
   const rest = what.toLowerCase().replace(device.toLowerCase(), "").replace(/\s+/g, " ").trim();
-  return alone && /^(schalter|licht|rollladen)( 0)?$/.test(rest) ? "" : what;
+  return alone && /^(schalter|licht|rollladen|ventilator|schloss)( 0)?$/.test(rest) ? "" : what;
 }
 
 function heading(entity, tag) {
@@ -386,11 +422,11 @@ function tile(entity) {
       text: pending ? "Warte auf das Gerät" : entity.available || silent ? value : `${value}, nicht verfügbar`,
     });
 
-  if (entity.kind === "switch" && can(entity, "toggle")) {
-    return h(
+  if (isTap(entity)) {
+    const button = (own) => h(
       "button",
       {
-        ...attrs("device"),
+        ...own,
         type: "button",
         role: "switch",
         "aria-label": nameOf(entity),
@@ -407,6 +443,33 @@ function tile(entity) {
       heading(entity, "span"),
       doing(),
       h("span", { class: "toggle" }),
+    );
+    if (!can(entity, "set_brightness")) return button(attrs("device"));
+    const { class: classes, ...rest } = attrs("dimmer");
+    return h("div", { class: classes, ...rest }, button({ class: classes.replace("dimmer", "device") }), brightnessSlider(entity));
+  }
+
+  if (entity.kind === "lock") {
+    const button = (action, text) =>
+      can(entity, action)
+        ? h("button", {
+            type: "button",
+            text,
+            "aria-label": `${nameOf(entity)}: ${text}`,
+            disabled: !entity.available || readOnly(),
+            onclick: () => {
+              // A slip of the finger must not open the door.
+              if (action === "unlock" && !confirm(`${nameOf(entity)} wirklich entriegeln?`)) return;
+              command(entity, { action });
+            },
+          })
+        : null;
+    return h(
+      "div",
+      attrs("device"),
+      heading(entity, "h3"),
+      doing(),
+      h("div", { class: "controls" }, button("lock", "Verriegeln"), button("unlock", "Entriegeln")),
     );
   }
 
@@ -466,6 +529,7 @@ function tile(entity) {
 
   if (can(entity, "set_source")) return sourceChoice(entity, attrs("setting"));
   if (can(entity, "set_volume")) return volumeSlider(entity, attrs("setting"));
+  if (can(entity, "set_temperature")) return temperatureSteps(entity, attrs("setting"));
 
   // Everything else is only read. A number opens its history.
   const numeric = isNumeric(entity);
@@ -547,13 +611,68 @@ function volumeSlider(entity, attrs) {
   );
 }
 
-/** Volume and source: they have a control of their own under the device's. */
-const isSetting = (entity) => can(entity, "set_source") || can(entity, "set_volume");
+function brightnessSlider(entity) {
+  const brightness = (entity.state && entity.state.brightness) ?? 0;
+  const input = h("input", {
+    type: "range",
+    min: 1,
+    max: 100,
+    step: 1,
+    value: brightness,
+    disabled: !entity.available || readOnly(),
+    "aria-label": `${nameOf(entity)}: Helligkeit`,
+    "aria-valuetext": `${brightness} %`,
+    onpointerdown: () => (state.dragging = entity.id),
+    onpointercancel: () => (state.dragging = null),
+    oninput: (event) => {
+      state.dragging = entity.id;
+      event.target.closest(".dimmer").querySelector(".doing").textContent = `Helligkeit: ${event.target.value} %`;
+      event.target.style.setProperty("--fill", `${event.target.value}%`);
+    },
+    onchange: (event) => sendSoon(entity, { action: "set_brightness", brightness: Number(event.target.value) }),
+    onblur: () => sendPositionNow(),
+  });
+  input.style.setProperty("--fill", `${brightness}%`);
+  return h("div", { class: "slider" }, input);
+}
+
+/** Half a degree at a time. The thermostat knows its limits and says so. */
+function temperatureSteps(entity, attrs) {
+  const now = entity.state && entity.state.value;
+  const shown = (degrees) => `${measured(entity)} ${number(degrees)} °C`;
+  let wanted = now;
+  const step = (by, text) =>
+    h("button", {
+      type: "button",
+      text: by < 0 ? "−" : "+",
+      "aria-label": `${nameOf(entity)}: ${text}`,
+      disabled: !entity.available || readOnly() || typeof now !== "number",
+      onclick: (event) => {
+        // Several taps are one command, for where they end up.
+        state.dragging = entity.id;
+        wanted = Math.round(wanted * 2 + by) / 2;
+        event.target.closest(".setting").querySelector(".what").textContent = shown(wanted);
+        sendSoon(entity, { action: "set_temperature", temperature: wanted });
+      },
+    });
+  return h(
+    "div",
+    attrs,
+    h("span", { class: "what", role: "status", text: typeof now === "number" ? shown(now) : `${measured(entity)} unbekannt` }),
+    h("div", { class: "controls" }, step(-1, "kälter"), step(1, "wärmer")),
+  );
+}
+
+/** They have a control of their own under the device's. */
+const isSetting = (entity) => ["set_source", "set_volume", "set_temperature"].some((action) => can(entity, action));
+
+/** Switched by a tap. */
+const isTap = (entity) => (entity.kind === "switch" || entity.kind === "light") && can(entity, "toggle");
 
 /** What a room shows: each control with its own readings under
     it, then the readings that belong to no control, by device. */
 function units(entities) {
-  const isControl = (entity) => entity.kind === "cover" || (entity.kind === "switch" && can(entity, "toggle"));
+  const isControl = (entity) => entity.kind === "cover" || entity.kind === "lock" || isTap(entity);
   const blocks = new Map();
   for (const entity of entities) {
     const control = isControl(entity) ? entity : controlOf(entity);
@@ -746,7 +865,7 @@ function markHere() {
   });
 }
 
-const ORDER = { switch: 0, light: 0, cover: 1, binary_sensor: 2, sensor: 3 };
+const ORDER = { switch: 0, light: 0, cover: 1, lock: 1, binary_sensor: 2, sensor: 3 };
 
 /** Controls first, each followed by its own readings; then plain sensors. */
 function byDevice(a, b) {
@@ -1523,6 +1642,8 @@ async function loadLog() {
     let action = ACTION_WORDS[record.action] || record.action;
     if (record.action === "set_position") action = `Position ${record.position} %`;
     if (record.action === "set_volume") action = `Lautstärke ${record.volume} %`;
+    if (record.action === "set_brightness") action = `Helligkeit ${record.brightness} %`;
+    if (record.action === "set_temperature") action = `Solltemperatur ${number(record.temperature)} °C`;
     if (record.action === "set_source") action = `Quelle ${SOURCES[record.input] || ""}`.trim();
     if (record.action === "play") {
       if (record.preset != null) action += `, Sender ${record.preset}`;
