@@ -278,6 +278,9 @@ configured on the devices. Entities look like
   belongs to the address in the config file. So if its address changes, the
   config file has to change too. The hub follows at most 128 announced
   devices.
+- A `name` under `[[shelly.device]]` is shown instead of the one stored on
+  the device, and of `shelly2pmg4-aabbccddeeff` where none is stored. The
+  device itself is not changed, and entity ids stay the same.
 - A device that refuses the password is retried only every 10 minutes,
   because newer firmware throttles all clients after repeated failed logins.
   Restart the hub after fixing the password.
@@ -396,7 +399,11 @@ action = [
   is a warning in the log, not in the command log.
 - **The radio must stay on the network in standby**: switch on "Keep
   network connected" in its network settings, or it cannot be woken.
-- The tile shows on/off only. Station, volume and source stay on the radio.
+- Under the switch are the **source**, internet radio or Spotify, and the
+  **volume** (`radio.kueche.source`, `radio.kueche.volume`). Choosing a
+  source also switches the radio on. If it plays from elsewhere (DAB, a
+  cable), that is shown but cannot be chosen here. The station stays on the
+  radio. Spotify may stay silent until a Spotify app has picked the radio.
 - The interface has no official description; this is built from the
   community's notes and checked against a pretend radio. The PIN travels
   unencrypted on the home network, as it does with the app.
@@ -738,6 +745,8 @@ An entity that can be controlled lists what it accepts in `commands`:
 | Zigbee switch or light | `turn_on`, `turn_off`, `toggle` |
 | Zigbee cover | `open`, `close`, `stop`, `set_position`, as far as the device allows |
 | Internet radio | `turn_on`, `turn_off`, `toggle`, `play` with optional `preset` and `volume` |
+| Its volume | `set_volume` with `volume` in percent |
+| Its source | `set_source` with `input`: `internet_radio` or `spotify` |
 
 ```sh
 # on the Pi; from elsewhere use the https address of `tailscale serve`

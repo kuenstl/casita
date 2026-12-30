@@ -599,6 +599,15 @@ Short notes on design choices, newest last.
 163. (Now systemd does it: 170.) **The casita container runs without privileges and on a read-only file
     system**; only `/data` and `/tmp` can be written. Mosquitto and
     Zigbee2MQTT are left as their images want them.
+164. **A Shelly can be named in the config file** instead of on the device,
+    because a read-only hub must not write to it. If the device has just one
+    switch or cover, the device's own name for that is dropped too, so the
+    dashboard says "Schlafzimmer Rollladen" once.
+165. **A radio's source is a choice of two**, internet radio and Spotify.
+    User's wish; the radio has seven, and the others are named but not
+    offered. Source and volume are sensors that take a command, not new kinds
+    of entity: volume keeps its history that way. The radio is asked which
+    number means which source, because that differs between models.
 166. **Video comes over RTSP through the `retina` crate, no longer through
     `ffmpeg`.** User's wish. `ffmpeg` is a large C program that read what
     comes from the network, ran all the time once per lens, and had the
