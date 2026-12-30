@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hub_core::notify::{EndpointPolicy, Notification, PushSubscription, base64url};
 use hub_core::shutdown::Shutdown;
+use hub_core::status::Reporter;
 use hub_history::History;
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
@@ -157,11 +158,12 @@ impl Push {
     }
 
     /// Sends one notification to every subscribed browser.
-    async fn deliver(&self, history: &History, notification: &Notification) {
+    async fn deliver(&self, history: &History, notification: &Notification, status: &Reporter) {
         let subscriptions = match history.push_subscriptions().await {
             Ok(subscriptions) => subscriptions,
             Err(err) => {
                 error!("push: cannot read subscriptions: {err}");
+                status.down(err.to_string());
                 return;
             }
         };
@@ -184,6 +186,7 @@ impl Push {
             });
         }
         let (mut delivered, mut failed) = (0u32, 0u32);
+        let mut problem = None;
         while let Some(Ok((subscription, outcome))) = sends.join_next().await {
             let service = subscription.origin().unwrap_or_else(|| "?".into());
             match outcome {
@@ -200,8 +203,14 @@ impl Push {
                 Outcome::Failed(reason) | Outcome::Retry(reason) => {
                     failed += 1;
                     warn!(%service, "push: not delivered: {reason}");
+                    problem = Some(format!("{service}: {reason}"));
                 }
             }
+        }
+        match problem {
+            Some(problem) => status.down(problem),
+            None if delivered > 0 => status.up(),
+            None => {}
         }
         debug!(delivered, failed, title = %notification.title, "push: done");
     }
@@ -209,11 +218,13 @@ impl Push {
 
 /// Starts the task that stores every notification and, with `push`, sends
 /// it to the subscribed browsers. On shutdown it stores what is still
-/// queued; sends in flight are dropped.
+/// queued; sends in flight are dropped. `status` tells whether the last
+/// notification was sent to every browser.
 pub fn spawn(
     history: History,
     mut notifications: broadcast::Receiver<Notification>,
     push: Option<Push>,
+    status: Reporter,
     shutdown: Shutdown,
 ) -> JoinHandle<()> {
     /// Stores the notification and its picture; returns it as stored,
@@ -254,13 +265,16 @@ pub fn spawn(
                     Ok(notification) => {
                         let notification = store(&history, notification).await;
                         if let Some(push) = push.clone() {
-                            let history = history.clone();
+                            let (history, status) = (history.clone(), status.clone());
                             deliveries.spawn(async move {
-                                push.deliver(&history, &notification).await;
+                                push.deliver(&history, &notification, &status).await;
                             });
                         }
                     }
-                    Err(RecvError::Lagged(missed)) => warn!(missed, "notifications were dropped"),
+                    Err(RecvError::Lagged(missed)) => {
+                        warn!(missed, "notifications were dropped");
+                        status.lost(missed);
+                    }
                     Err(RecvError::Closed) => return,
                 },
                 Some(_) = deliveries.join_next(), if !deliveries.is_empty() => {}

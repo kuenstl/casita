@@ -12,7 +12,10 @@ const SVG = "http://www.w3.org/2000/svg";
 const state = {
   entities: new Map(),
   rooms: [],
+  // covers that are moved together: { name, entities }
+  groups: [],
   health: null,
+  runs: [],
   online: false,
   // entity id -> timer, while a command waits for the device to report
   pending: new Map(),
@@ -194,20 +197,31 @@ function setPending(id, on) {
   renderTile(id);
 }
 
-async function command(entity, body) {
+const command = (entity, body) => commandAll([entity], body);
+
+/** The same command to several devices at once. Each answers for itself. */
+async function commandAll(entities, body) {
   if (!state.health) return problem("Der Hub ist noch nicht verbunden.");
   if (!token()) {
     problem("Zum Steuern der Geräte das API-Token unter „Mehr“ in den Einstellungen eintragen.");
     return;
   }
-  setPending(entity.id, true);
-  try {
-    await api(`/entities/${entity.id}/command`, { method: "POST", body, auth: true });
-    if ($("toast").classList.contains("problem")) hideToast();
-  } catch (error) {
-    setPending(entity.id, false);
-    problem(`${nameOf(entity)}: ${explain(error)}`);
-  }
+  // What went wrong -> the names of the devices where it did
+  const failed = new Map();
+  await Promise.all(
+    entities.map(async (entity) => {
+      setPending(entity.id, true);
+      try {
+        await api(`/entities/${entity.id}/command`, { method: "POST", body, auth: true });
+      } catch (error) {
+        setPending(entity.id, false);
+        const reason = explain(error);
+        failed.set(reason, [...(failed.get(reason) || []), nameOf(entity)]);
+      }
+    }),
+  );
+  if (failed.size) problem([...failed].map(([reason, names]) => `${names.join(", ")}: ${reason}`).join(" "));
+  else if ($("toast").classList.contains("problem")) hideToast();
 }
 
 let positionTimer;
@@ -568,6 +582,7 @@ function units(entities) {
 }
 
 function renderTile(id) {
+  if (state.groups.some((group) => group.entities.includes(id))) renderGroups();
   const old = document.querySelector(`[data-id="${CSS.escape(id)}"]`);
   const entity = state.entities.get(id);
   if (!old || !entity) return false;
@@ -591,6 +606,64 @@ function showAlarms() {
   // Only touch it on a change, so a screen reader announces it once.
   if ($("alarm").textContent !== text) $("alarm").textContent = text;
   $("alarm").hidden = !names;
+}
+
+// ---------- groups of covers ----------
+
+/** What the covers of a group do, as far as they have reported. */
+function groupReading(covers) {
+  const all = (is) => covers.every((entity) => entity.state && is(entity.state));
+  const some = (motion) => covers.some((entity) => entity.available && entity.state && entity.state.motion === motion);
+  const isClosed = (s) => s.motion === "closed" || s.position === 0;
+  const away = covers.filter((entity) => !entity.available).length;
+  const [opening, closing] = [some("opening"), some("closing")];
+  let words;
+  if (opening || closing) words = opening && closing ? "In Bewegung" : opening ? "Öffnet" : "Schließt";
+  // Only while nothing moves: one that is there already never reports.
+  else if (covers.some((entity) => state.pending.has(entity.id))) return "Warte auf die Geräte";
+  else if (all(isClosed)) words = "Alle geschlossen";
+  else if (all((s) => s.position === 100 || (s.motion === "open" && s.position == null))) words = "Alle offen";
+  else words = `${covers.filter((entity) => entity.state && isClosed(entity.state)).length} von ${covers.length} geschlossen`;
+  return away ? `${words}, ${away} nicht verfügbar` : words;
+}
+
+function groupTile(group) {
+  const covers = group.entities.map((id) => state.entities.get(id)).filter(Boolean);
+  const button = (action, label) => {
+    const able = covers.filter((entity) => can(entity, action));
+    return able.length
+      ? h("button", {
+          type: "button",
+          text: label,
+          "aria-label": `${group.name}, alle: ${label}`,
+          disabled: readOnly() || !able.some((entity) => entity.available),
+          // Also to those that are away: the answer names them.
+          onclick: () => commandAll(able, { action }),
+        })
+      : null;
+  };
+  return h(
+    "div",
+    { class: "device cover group" },
+    h("h2", { class: "name", text: group.name }),
+    h("span", {
+      class: "doing",
+      text: covers.length ? groupReading(covers) : "Hier ist noch kein Rollladen. Die Gruppe in casita.toml prüfen.",
+    }),
+    covers.length
+      ? h("div", { class: "controls" }, button("open", "Öffnen"), button("stop", "Stopp"), button("close", "Schließen"))
+      : null,
+  );
+}
+
+function renderGroups() {
+  const container = $("groups");
+  container.hidden = !state.groups.length;
+  // Keep keyboard focus on the same button across the redraw.
+  const buttons = () => [...container.querySelectorAll("button")];
+  const focused = buttons().indexOf(document.activeElement);
+  container.replaceChildren(...state.groups.map(groupTile));
+  if (focused >= 0) buttons()[focused]?.focus();
 }
 
 // ---------- the bar of rooms ----------
@@ -686,6 +759,7 @@ function byDevice(a, b) {
 
 function renderRooms() {
   showAlarms();
+  renderGroups();
   const container = $("rooms");
   renderRoomBar();
   if (!state.rooms.length) {
@@ -727,7 +801,7 @@ function loadRoomsSoon() {
   clearTimeout(roomsTimer);
   roomsTimer = setTimeout(async () => {
     try {
-      state.rooms = (await api("/rooms")).rooms;
+      ({ rooms: state.rooms, groups: state.groups } = await api("/rooms"));
       renderRooms();
     } catch {
       /* the next change tries again */
@@ -812,6 +886,7 @@ async function loadHealth() {
   const tokenBefore = token();
   try {
     state.health = await api("/health");
+    if (state.view === "settings") state.runs = (await api("/status")).runs;
   } catch {
     return;
   }
@@ -823,6 +898,7 @@ async function loadHealth() {
   if (token() !== tokenBefore) {
     loadNotifications();
     refreshPush();
+    if (state.view === "cameras") loadRecordings();
   }
 }
 
@@ -1010,8 +1086,8 @@ class LivePicture {
   }
 }
 
-const TOKEN_MISSING = "Livebilder gibt es nur mit API-Token. Bitte unter „Mehr“ in den Einstellungen eintragen.";
-const TAILSCALE_ONLY = "Livebilder gibt es nur über die Tailscale-Adresse des Hubs.";
+const TOKEN_MISSING = "Livebilder und Aufnahmen gibt es nur mit API-Token. Bitte unter „Mehr“ in den Einstellungen eintragen.";
+const TAILSCALE_ONLY = "Livebilder und Aufnahmen gibt es nur über die Tailscale-Adresse des Hubs.";
 const TOKEN_WRONG = "Das API-Token fehlt oder ist falsch. Bitte unter „Mehr“ in den Einstellungen prüfen.";
 const livePictures = [];
 
@@ -1073,7 +1149,8 @@ async function loadCameras() {
 
 /** Live pictures run only while somebody can see them. */
 function playCameras() {
-  const seen = state.view === "cameras" && document.visibilityState === "visible";
+  // One picture is enough while a recording is being watched.
+  const seen = state.view === "cameras" && document.visibilityState === "visible" && !$("clip").open;
   if (seen) {
     const missing = onlyShows() ? TAILSCALE_ONLY : state.health ? TOKEN_MISSING : "";
     cameraNotice(!state.cameras.length ? "Keine Kamera mit Livebild eingerichtet." : token() ? "" : missing);
@@ -1083,6 +1160,115 @@ function playCameras() {
     else picture.stop();
   }
 }
+
+// ---------- recordings ----------
+
+const RECORDINGS_STEP = 20;
+// How many are shown, and what was last drawn.
+const recorded = { limit: RECORDINGS_STEP, drawn: "" };
+
+function clipLength(seconds) {
+  if (seconds < 60) return `${seconds}\u00a0Sek.`;
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}\u00a0Min.`;
+}
+
+async function loadRecordings() {
+  // Only for the token, like all pictures; the live ones say what is missing.
+  if (!token()) {
+    $("recorded").hidden = true;
+    return;
+  }
+  let data;
+  try {
+    data = await api(`/recordings?limit=${recorded.limit}`, { auth: true });
+  } catch {
+    return;
+  }
+  $("recorded").hidden = false;
+  const drawn = JSON.stringify(data);
+  // Drawing the same again would only take the focus away.
+  if (drawn === recorded.drawn) return;
+  recorded.drawn = drawn;
+  $("recordings-more").hidden = data.recordings.length >= data.total;
+  const items = data.recordings.map((recording) =>
+    h(
+      "li",
+      {},
+      h(
+        "button",
+        { type: "button", "data-recording": recording.id, onclick: () => openClip(recording) },
+        h("strong", { text: dayTimeFormat.format(recording.at) }),
+        h("span", { text: `${recording.name}, ${clipLength(recording.seconds)}` }),
+      ),
+    ),
+  );
+  keepFocus($("recordings"), items.length ? items : [h("li", { class: "empty", text: "Noch keine Aufnahmen." })]);
+}
+
+/** Replaces a list, and leaves the focus on the recording it was on. */
+function keepFocus(list, items) {
+  const focused = list.contains(document.activeElement) && document.activeElement.dataset.recording;
+  list.replaceChildren(...items);
+  if (!focused) return;
+  const again = [...list.querySelectorAll("[data-recording]")].find((button) => button.dataset.recording === focused);
+  if (again) again.focus({ preventScroll: true });
+}
+
+function openClip(recording) {
+  $("clip-title").textContent = recording.name;
+  $("clip-when").textContent = `${dayTimeFormat.format(recording.at)}, ${clipLength(recording.seconds)}`;
+  $("clip-lenses").hidden = recording.lenses.length < 2;
+  $("clip-lenses").replaceChildren(
+    ...recording.lenses.map((lens) =>
+      h("button", { type: "button", "data-lens": lens, text: `Linse ${lens}`, onclick: () => playClip(recording, lens) }),
+    ),
+  );
+  $("clip").showModal();
+  playCameras();
+  playClip(recording, recording.lenses[0]);
+}
+
+function playClip(recording, lens) {
+  const video = $("clip-video");
+  for (const button of $("clip-lenses").children) {
+    button.setAttribute("aria-pressed", String(button.dataset.lens === String(lens)));
+  }
+  // The other lens goes on at the same moment.
+  const at = video.getAttribute("src") && !video.ended ? video.currentTime : 0;
+  const path = `/recordings/${recording.id}/${lens}.mp4`;
+  const day = new Date(recording.at);
+  const two = (n) => String(n).padStart(2, "0");
+  const when = `${day.getFullYear()}-${two(day.getMonth() + 1)}-${two(day.getDate())} ${two(day.getHours())}-${two(day.getMinutes())}`;
+  $("clip-save").href = path;
+  $("clip-save").download = `${recording.name} ${when}${recording.lenses.length > 1 ? ` Linse ${lens}` : ""}.mp4`;
+  $("clip-note").hidden = true;
+  video.src = at ? `${path}#t=${at.toFixed(1)}` : path;
+  // If the browser does not let it start, there is still the button.
+  video.play().catch(() => {});
+}
+
+$("clip-video").addEventListener("error", () => {
+  const { error } = $("clip-video");
+  if (!error || !$("clip-video").getAttribute("src")) return;
+  $("clip-note").textContent =
+    error.code === MediaError.MEDIA_ERR_NETWORK
+      ? "Die Aufnahme konnte nicht geladen werden."
+      : "Dieser Browser kann die Aufnahme nicht abspielen, vermutlich wegen des Formats (H.265). Heruntergeladen lässt sie sich zum Beispiel mit VLC ansehen.";
+  $("clip-note").hidden = false;
+});
+$("clip").addEventListener("close", () => {
+  $("clip-video").removeAttribute("src");
+  $("clip-video").load();
+  playCameras();
+});
+$("clip").addEventListener("click", (event) => {
+  if (event.target === $("clip")) $("clip").close();
+});
+$("clip-close").addEventListener("click", () => $("clip").close());
+$("recordings-more").addEventListener("click", () => {
+  recorded.limit += RECORDINGS_STEP;
+  loadRecordings();
+});
 
 // ---------- history chart ----------
 
@@ -1396,7 +1582,7 @@ function installHint() {
  */
 function renewWhenIdle() {
   const idle = document.visibilityState !== "visible" || performance.now() - app.touched >= IDLE_MS;
-  if (!idle || $("token").value) return;
+  if (!idle || $("token").value || $("clip").open) return;
   if (app.outdated) location.reload();
   else if (push.registration && push.registration.waiting) push.registration.waiting.postMessage("activate");
 }
@@ -1547,12 +1733,46 @@ async function loadNotifications() {
             decoding: "async",
           })
         : null,
+      note.recording
+        ? h("button", {
+            type: "button",
+            text: "Aufnahme ansehen",
+            "data-recording": note.recording.id,
+            "aria-label": `Aufnahme ansehen: ${note.recording.name}, ${dayTimeFormat.format(note.recording.at)}`,
+            onclick: () => openClip(note.recording),
+          })
+        : null,
       h("time", { datetime: new Date(note.at).toISOString(), text: ago(note.at) }),
     ),
   );
-  $("notifications").replaceChildren(
-    ...(items.length ? items : [h("li", { class: "empty", text: "Noch keine Meldungen. Hier steht, was der Hub gemeldet hat." })]),
+  keepFocus(
+    $("notifications"),
+    items.length ? items : [h("li", { class: "empty", text: "Noch keine Meldungen. Hier steht, was der Hub gemeldet hat." })],
   );
+}
+
+// What the hub depends on, by its name in /health.
+const PARTS = {
+  history: "Datenbank",
+  mqtt: "MQTT-Broker",
+  recordings: "Aufnahmen",
+  somfy: "Somfy-Bridge",
+  weather: "Wettervorhersage",
+  z2m: "Zigbee2MQTT",
+};
+
+function troubles(problems) {
+  if (!problems.length) return "Keine";
+  return problems.map(({ name, since }) => `${PARTS[name] ?? name} seit ${dayTimeFormat.format(since)}`).join("; ");
+}
+
+/** How often the hub ended without being asked to, as far as it remembers. */
+function breakdowns(runs) {
+  if (!runs.length) return "Unbekannt";
+  const broken = runs.filter(({ outcome }) => outcome === "failed" || outcome === "lost");
+  const starts = runs.length === 1 ? "beim letzten Start" : `bei den letzten ${runs.length} Starts`;
+  if (!broken.length) return `Keine ${starts}`;
+  return `${broken.length} ${starts}, zuletzt ${dayTimeFormat.format(broken[0].last_alive)}`;
 }
 
 function renderSettings() {
@@ -1561,7 +1781,7 @@ function renderSettings() {
     ? "Im Heimnetz zeigt das Dashboard nur an. Zum Steuern und für Kamerabilder die Tailscale-Adresse des Hubs (https) öffnen." +
       (storedToken() ? " In diesem Browser ist noch ein Token gespeichert, das hier nicht gebraucht wird." : "")
     : storedToken()
-      ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Livebilder ansehen und Benachrichtigungen verwalten."
+      ? "In diesem Browser ist ein Token gespeichert. Damit lassen sich Geräte steuern, Kamerabilder und Aufnahmen ansehen und Benachrichtigungen verwalten."
       : "Ohne Token zeigt das Dashboard nur an, und Kamerabilder fehlen. Das Token wird nur in diesem Browser gespeichert.";
   $("token-entry").hidden = elsewhere;
   $("token-save").hidden = elsewhere;
@@ -1576,6 +1796,9 @@ function renderSettings() {
         ["Modus", health.read_only ? "Nur lesen" : elsewhere ? "Befehle nur über Tailscale" : "Befehle erlaubt"],
         ["Geräte", `${health.available} von ${health.entities} Werten verfügbar`],
         ["Automatisierungen", String(health.automations)],
+        ["Läuft seit", dayTimeFormat.format(health.started)],
+        ["Störungen", troubles(health.problems)],
+        ["Abbrüche", breakdowns(state.runs)],
         ["Verbindung", state.online ? "Verbunden" : "Verbinde neu"],
       ]
     : [["Verbindung", "Verbinde neu"]];
@@ -1631,6 +1854,7 @@ function showView() {
 function refreshView() {
   if (state.view === "automations") loadAutomations();
   if (state.view === "log") loadLog();
+  if (state.view === "cameras") loadRecordings();
   // In every view: the tab says how many are new.
   loadNotifications();
 }
@@ -1695,7 +1919,7 @@ $("push-test").addEventListener("click", async () => {
 $("chart-close").addEventListener("click", () => $("chart").close());
 $("toast-close").addEventListener("click", hideToast);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !$("toast").hidden && !$("chart").open) hideToast();
+  if (event.key === "Escape" && !$("toast").hidden && !$("chart").open && !$("clip").open) hideToast();
 });
 $("chart").addEventListener("click", (event) => {
   if (event.target === $("chart")) $("chart").close();

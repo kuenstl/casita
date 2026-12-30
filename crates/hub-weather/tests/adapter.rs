@@ -7,6 +7,7 @@ use std::time::Duration;
 use hub_core::config::WeatherConfig;
 use hub_core::entity::{EntityId, EntityState, SensorValue};
 use hub_core::shutdown;
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
 use hub_weather::WeatherAdapter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -180,6 +181,24 @@ async fn goes_unavailable_when_answers_stop_and_recovers() {
     })
     .await;
 
+    trigger.trigger();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_is_reported_without_saying_where_the_house_is() {
+    let board = StatusBoard::default();
+    let (trigger, shutdown) = shutdown::channel();
+    // Nothing listens there.
+    let adapter = WeatherAdapter::new(StateStore::new(64), &config(), None)
+        .unwrap()
+        .for_test("http://127.0.0.1:1/nowcast", 48.21, 16.37)
+        .with_status(board.part("weather"));
+    let task = tokio::spawn(adapter.run(shutdown));
+    until("the failure", || !board.problems().is_empty()).await;
+    let problem = board.problems().remove(0).last_problem.unwrap();
+    assert!(problem.message.contains("cannot be reached"));
+    assert!(!problem.message.contains("48.21"), "{}", problem.message);
     trigger.trigger();
     task.await.unwrap();
 }

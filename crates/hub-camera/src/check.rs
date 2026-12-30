@@ -12,11 +12,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use crate::dhip::{self, DhipError};
-use crate::still::{StillError, VideoStream};
+use crate::still::{StillError, VideoStream, ffmpeg};
 
 /// The two lenses of a P5D-5F-PV. A camera with one refuses the second.
 const CHANNELS: [u32; 2] = [1, 2];
@@ -338,7 +337,7 @@ async fn follow(
         .await
         .map_err(|err| (Broken::Start(err.kind()), VecDeque::new()))?;
     let url = video.url(relay.port(), channel, quality.subtype());
-    let mut child = Command::new(video.program())
+    let mut child = ffmpeg(video.program())
         .args(["-nostdin", "-hide_banner", "-loglevel", "level+debug"])
         .args(["-rtsp_transport", "tcp", "-i", &url])
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"])

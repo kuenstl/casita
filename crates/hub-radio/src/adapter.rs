@@ -9,6 +9,7 @@ use hub_core::entity::{
     DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, SensorValue, Timestamp,
 };
 use hub_core::shutdown::Shutdown;
+use hub_core::status::{Reporter, StatusBoard};
 use hub_core::store::StateStore;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -53,6 +54,7 @@ struct Device {
     misses: u8,
     /// Whether the last poll failed, so that it is logged once.
     silent: bool,
+    status: Reporter,
 }
 
 impl Device {
@@ -94,6 +96,7 @@ impl RadioAdapter {
                     steps: None,
                     misses: 0,
                     silent: false,
+                    status: Reporter::default(),
                 })
             })
             .collect::<Result<_, FsError>>()?;
@@ -116,6 +119,14 @@ impl RadioAdapter {
     /// their state.
     pub fn with_commands(mut self, router: &CommandRouter) -> Self {
         self.commands = Some(router.register(ADAPTER));
+        self
+    }
+
+    /// Reports for each radio whether it answers.
+    pub fn with_status(mut self, board: &StatusBoard) -> Self {
+        for device in &mut self.devices {
+            device.status = board.minor(&format!("{ADAPTER}.{}", device.id.device()));
+        }
         self
     }
 
@@ -147,6 +158,7 @@ impl RadioAdapter {
                 }
                 device.silent = false;
                 device.misses = 0;
+                device.status.up();
                 device.on = Some(power != 0);
                 let state = EntityState::Switch { on: power != 0 };
                 if let Err(err) = store.set_state(&device.id, state, now) {
@@ -164,6 +176,7 @@ impl RadioAdapter {
                     warn!(radio = %device.name, %err, "radio does not answer");
                 }
                 device.silent = true;
+                device.status.down(err.to_string());
                 for id in [&device.id, &device.source_id, &device.volume_id] {
                     let _ = store.set_available(id, false, now);
                 }

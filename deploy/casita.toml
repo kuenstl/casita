@@ -44,6 +44,11 @@ enabled = false
 # notify = true
 # protocol = "app"   # for cameras that only answer to the DMSS app (port 37777); pictures need ffmpeg
 # lenses = 2         # with "app": how many lenses the camera has
+# record = true      # with "app": record video while a person is seen
+#
+# [recordings]
+# keep_days = 14     # older ones are deleted
+# max_gb = 10        # beyond this, the oldest are deleted
 
 [shelly]
 enabled = true
@@ -87,6 +92,14 @@ listen = "0.0.0.0:8080"
 # [[room]]
 # name = "Bathroom"
 # members = ["z2m.0x00124b00aabbccdd", "shelly.shelly1pmg4-aabbccddeeff"]
+
+# Covers that move together, with one control at the top of the dashboard.
+# A member is a single cover or a device (all its covers); a cover may be in
+# several groups and stays in its room.
+#
+# [[group]]
+# name = "1. Stock"
+# members = ["shelly.shelly2pmg4-aabbccddeeff", "somfy.somfy.shade_1"]
 
 # Values you never want to see on the dashboard: a device, an entity, or
 # *.<key> for one value on every device.

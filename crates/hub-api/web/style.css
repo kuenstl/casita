@@ -487,6 +487,16 @@ main {
   padding: 0 1.25rem 2rem;
 }
 
+/* Covers moved together, above the rooms they are in. */
+.groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(20rem, 100%), 1fr));
+  gap: 1.5rem 3rem;
+  margin: 0 1.25rem;
+  padding: 1.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
 .room {
   min-width: 0;
   padding: 1.5rem 0 1.25rem;
@@ -522,6 +532,10 @@ main {
 @media (min-width: 46rem) {
   .rooms {
     padding: 0.5rem 2rem 3rem;
+  }
+
+  .groups {
+    margin: 0 2rem;
   }
 
   /* Side by side, only the space keeps them apart. */
@@ -691,6 +705,7 @@ button.device:hover:not([aria-disabled="true"], [aria-readonly="true"]) .toggle 
 .ranges button,
 .row button,
 .camera button,
+.notes button,
 dialog header button,
 .toast button {
   min-height: 2.75rem;
@@ -732,6 +747,7 @@ dialog header button,
 .ranges button:hover:not([aria-pressed="true"]),
 .row button:hover:not(.primary),
 .camera button:hover,
+.notes button:hover,
 dialog header button:hover {
   background: var(--touch);
 }
@@ -961,6 +977,22 @@ button.reading:hover .figure {
   margin: 0.35rem 0 0;
 }
 
+#recorded .row {
+  margin-top: 1rem;
+}
+
+#clip video {
+  display: block;
+  width: 100%;
+  margin-top: 1rem;
+  aspect-ratio: 16 / 9;
+  background: #000;
+}
+
+#clip .hint {
+  margin: 0.5rem 0 0;
+}
+
 /* ---------- automations and lists ---------- */
 
 .rules,
@@ -1004,6 +1036,11 @@ button.reading:hover .figure {
   background: var(--line);
 }
 
+.notes button {
+  justify-self: start;
+  margin: 0.35rem 0;
+}
+
 .scroll {
   overflow-x: auto;
 }
@@ -1037,14 +1074,20 @@ button.reading:hover .figure {
   max-width: 46rem;
 }
 
-.menu a {
+.menu a,
+.menu button {
   position: relative;
   display: grid;
   gap: 0.1rem;
+  width: 100%;
   padding: 0.85rem 2rem 0.85rem 0;
+  background: none;
+  border: 0;
   border-bottom: 1px solid var(--line);
   color: inherit;
+  text-align: left;
   text-decoration: none;
+  cursor: pointer;
 }
 
 .menu strong {
@@ -1056,13 +1099,15 @@ button.reading:hover .figure {
   color: var(--soft);
 }
 
-.menu a:hover strong {
+.menu a:hover strong,
+.menu button:hover strong {
   text-decoration: underline;
   text-underline-offset: 0.22em;
 }
 
 /* An arrow: on to a page, or back from it. */
 .menu a::after,
+.menu button::after,
 .back::before {
   content: "";
   width: 0.55rem;
@@ -1072,7 +1117,8 @@ button.reading:hover .figure {
   transform: rotate(45deg);
 }
 
-.menu a::after {
+.menu a::after,
+.menu button::after {
   position: absolute;
   top: calc(50% - 0.3rem);
   right: 0.35rem;

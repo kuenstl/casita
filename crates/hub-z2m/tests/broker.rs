@@ -6,6 +6,7 @@ use std::time::Duration;
 use hub_core::command::{Action, Command, CommandGate, CommandRouter};
 use hub_core::entity::{EntityId, EntityState, SensorValue};
 use hub_core::shutdown;
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
 use hub_mqtt::mock_broker::MockBroker;
 use hub_mqtt::{Backoff, MqttClient, MqttOptions};
@@ -24,6 +25,7 @@ fn options(port: u16) -> MqttOptions {
         keepalive: Duration::from_secs(1),
         connect_timeout: Duration::from_secs(1),
         backoff: Backoff::new(Duration::from_millis(50), Duration::from_millis(200)),
+        status: Default::default(),
     }
 }
 
@@ -65,8 +67,13 @@ async fn mirrors_state_and_survives_a_broker_restart_without_publishing() {
 
     let store = StateStore::default();
     let (trigger, shutdown) = shutdown::channel();
-    let (client, mqtt_task) = MqttClient::spawn(options(broker.port()), shutdown.clone());
-    let adapter = Z2mAdapter::new(store.clone(), "zigbee2mqtt", None);
+    let board = StatusBoard::default();
+    let mut mqtt_options = options(broker.port());
+    mqtt_options.status = board.part("mqtt");
+    let (client, mqtt_task) = MqttClient::spawn(mqtt_options, shutdown.clone());
+    let adapter =
+        Z2mAdapter::new(store.clone(), "zigbee2mqtt", None).with_status(board.part("z2m"));
+    let down = || -> Vec<String> { board.problems().into_iter().map(|p| p.name).collect() };
     let adapter_task = tokio::spawn({
         let shutdown = shutdown.clone();
         async move { adapter.run(&client, shutdown).await }
@@ -94,6 +101,7 @@ async fn mirrors_state_and_survives_a_broker_restart_without_publishing() {
     })
     .await;
     assert!(store.list().iter().all(|e| !e.available));
+    assert_eq!(down(), ["mqtt", "z2m"]);
 
     // Broker comes back with retained bridge topics: the adapter resyncs by
     // itself and picks up new values.
@@ -112,6 +120,7 @@ async fn mirrors_state_and_survives_a_broker_restart_without_publishing() {
         humidity(&store) == Some((57.0, true))
     })
     .await;
+    assert!(down().is_empty());
 
     // Zigbee2MQTT itself stops.
     broker.publish("zigbee2mqtt/bridge/state", r#"{"state":"offline"}"#, true);
@@ -119,6 +128,9 @@ async fn mirrors_state_and_survives_a_broker_restart_without_publishing() {
         humidity(&store) == Some((57.0, false))
     })
     .await;
+    assert_eq!(down(), ["z2m"], "the broker is not to blame");
+    let interruptions: Vec<_> = board.list().iter().map(|p| p.interruptions).collect();
+    assert_eq!(interruptions, [1, 2]);
 
     // A read-only mirror never publishes anything.
     assert!(broker.received().is_empty());

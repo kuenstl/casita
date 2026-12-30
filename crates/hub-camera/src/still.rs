@@ -29,6 +29,18 @@ pub enum StillError {
     Failed(String),
 }
 
+/// `ffmpeg`, or the program in its place. It reads what comes from the
+/// network, so it does not get the hub's environment, where all the
+/// passwords are; only what is needed to find it.
+pub(crate) fn ffmpeg(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command
+}
+
 /// Where one camera's video is.
 #[derive(Clone)]
 pub struct VideoStream {
@@ -126,7 +138,7 @@ impl VideoStream {
             .relay()
             .await
             .map_err(|err| StillError::Start(err.kind()))?;
-        let mut command = Command::new(&self.program);
+        let mut command = ffmpeg(&self.program);
         command
             // UDP loses packets on Wi-Fi, and a damaged frame is a grey one.
             .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
@@ -147,7 +159,7 @@ impl VideoStream {
         frames: u32,
     ) -> Result<Vec<u8>, StillError> {
         let last = format!("select='gte(n,{})',", frames.saturating_sub(1));
-        let mut command = Command::new(&self.program);
+        let mut command = ffmpeg(&self.program);
         command
             .args(["-hide_banner", "-loglevel", "error"])
             .args(["-f", "mp4", "-i", "pipe:0"])
@@ -227,6 +239,16 @@ mod tests {
             "{clean}"
         );
         assert!(!format!("{stream:?}").contains("p@ss"));
+    }
+
+    #[tokio::test]
+    async fn the_hubs_environment_stays_with_the_hub() {
+        // Cargo sets this one for tests.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let output = ffmpeg("env").output().await.unwrap();
+        let given = String::from_utf8(output.stdout).unwrap();
+        assert!(!given.contains("CARGO_MANIFEST_DIR"), "{given}");
+        assert!(given.contains("PATH="), "{given}");
     }
 
     #[tokio::test]

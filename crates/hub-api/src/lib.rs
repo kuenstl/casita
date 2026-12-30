@@ -1,18 +1,23 @@
 //! HTTP + WebSocket API.
 //!
-//! - `GET /health`
+//! - `GET /health` — whether everything the hub depends on works
+//! - `GET /status` — each part of the hub in detail, and the latest runs
 //! - `GET /entities`
 //! - `GET /entities/{id}`
 //! - `GET /entities/{id}/history?from=<ms>&to=<ms>&limit=<n>`
 //! - `GET /commands?limit=<n>` — the audit log, newest first
 //! - `GET /automations` — each rule and when it last fired
-//! - `GET /rooms` — entities grouped the way the dashboard shows them
-//! - `GET /notifications?limit=<n>` — newest first; the ids of pictures only
-//!   with the bearer token
+//! - `GET /rooms` — entities grouped the way the dashboard shows them,
+//!   and the groups of covers it moves with one control
+//! - `GET /notifications?limit=<n>` — newest first; the ids of pictures
+//!   and recordings only with the bearer token
 //! - `GET /push/key` — whether Web Push is on, and the key to subscribe with
 //! - `GET /cameras` — those with live video, and how many lenses each has
 //! - `GET /cameras/{id}/{lens}/live?size=small` — live video over a
 //!   WebSocket, see the `video` module; needs the token
+//! - `GET /recordings?limit=<n>` — recorded video, newest first; needs the
+//!   token
+//! - `GET /recordings/{id}/{lens}.mp4` — one of them
 //! - `GET /ws` — a snapshot, then every change as it happens
 //! - `GET /` and a few static files — the dashboard
 //! - `POST /entities/{id}/command` — the one route that reaches a device.
@@ -25,6 +30,7 @@
 //! otherwise; see `guard::Access`.
 
 mod guard;
+mod recordings;
 mod video;
 mod web;
 
@@ -44,9 +50,12 @@ use hub_core::automation::AutomationBoard;
 use hub_core::command::{Action, Command, CommandError, CommandRouter};
 use hub_core::config::ControlFrom;
 use hub_core::entity::{Entity, EntityId, Timestamp};
+use hub_core::groups::Groups;
 use hub_core::notify::{EndpointPolicy, Notifier, PushSubscription};
+use hub_core::recordings::Recordings;
 use hub_core::rooms::Rooms;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::StatusBoard;
 use hub_core::store::{Event, StateStore};
 use hub_core::video::CameraFeeds;
 use hub_history::{History, HistoryQuery};
@@ -68,6 +77,9 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// task and a buffer, and opening one needs no token.
 const MAX_WS_CLIENTS: usize = 64;
 
+/// How many of the hub's latest runs `/status` lists.
+const RUNS: u32 = 20;
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: StateStore,
@@ -75,9 +87,11 @@ pub struct AppState {
     pub commands: CommandRouter,
     pub automations: AutomationBoard,
     pub rooms: Arc<Rooms>,
+    pub groups: Arc<Groups>,
     pub notifier: Notifier,
     /// Cameras with live video.
     pub cameras: Arc<[CameraFeeds]>,
+    pub recordings: Recordings,
     /// Set when Web Push is configured.
     pub push: Option<PushInfo>,
     /// The bearer token that authorizes commands. Without one, no command
@@ -87,6 +101,7 @@ pub struct AppState {
     pub allowed_hosts: Arc<[String]>,
     /// From where the token is accepted.
     pub control_from: ControlFrom,
+    pub status: StatusBoard,
     pub shutdown: Shutdown,
 }
 
@@ -100,6 +115,7 @@ pub struct PushInfo {
 pub fn router(state: AppState) -> Router {
     web::routes(Router::new())
         .route("/health", get(health))
+        .route("/status", get(status))
         .route("/entities", get(list_entities))
         .route("/entities/{id}", get(get_entity))
         .route("/entities/{id}/history", get(get_history))
@@ -117,6 +133,8 @@ pub fn router(state: AppState) -> Router {
         .route("/push/test", post(push_test))
         .route("/cameras", get(video::list))
         .route("/cameras/{id}/{lens}/live", get(video::live))
+        .route("/recordings", get(recordings::list))
+        .route("/recordings/{id}/{file}", get(recordings::video))
         .route("/ws", get(websocket))
         .fallback(|| async { ApiError::NotFound("no such route".into()) })
         .layer(Extension(Arc::new(Semaphore::new(MAX_WS_CLIENTS))))
@@ -187,10 +205,20 @@ fn parse_id(raw: &str) -> Result<EntityId, ApiError> {
     EntityId::parse(raw).map_err(|err| ApiError::BadRequest(err.to_string()))
 }
 
+/// "degraded" is still a 200: the hub answers and does what it can, and a
+/// restart would not bring back a broker that is away.
 async fn health(State(app): State<AppState>, access: Access) -> Json<Value> {
     let entities = app.store.list();
+    let problems = app.status.problems();
     Json(json!({
-        "status": "ok",
+        "status": if problems.is_empty() { "ok" } else { "degraded" },
+        "problems": problems.iter().map(|part| json!({
+            "name": part.name,
+            "since": part.since,
+            "message": part.last_problem.as_ref().map(|problem| &problem.message),
+        })).collect::<Vec<_>>(),
+        "started": app.status.started(),
+        "uptime_secs": app.status.uptime().as_secs(),
         "version": env!("CARGO_PKG_VERSION"),
         "read_only": app.commands.is_read_only(),
         // Whether the token is accepted from where this request came.
@@ -199,6 +227,37 @@ async fn health(State(app): State<AppState>, access: Access) -> Json<Value> {
         "entities": entities.len(),
         "available": entities.iter().filter(|e| e.available).count(),
     }))
+}
+
+async fn status(State(app): State<AppState>) -> Json<Value> {
+    // The rest is worth having above all when the database is in trouble.
+    let runs = app.history.runs(RUNS).await.unwrap_or_else(|err| {
+        warn!("runs query failed: {err}");
+        Vec::new()
+    });
+    Json(json!({
+        "started": app.status.started(),
+        "uptime_secs": app.status.uptime().as_secs(),
+        "memory_bytes": memory_bytes(),
+        "open_files": open_files(),
+        "parts": app.status.list(),
+        "runs": runs,
+    }))
+}
+
+/// The memory the hub itself occupies, without `ffmpeg`. Linux only.
+fn memory_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// Open files and connections. Linux only.
+fn open_files() -> Option<usize> {
+    Some(std::fs::read_dir("/proc/self/fd").ok()?.count())
 }
 
 async fn list_entities(State(app): State<AppState>) -> Json<Vec<Arc<Entity>>> {
@@ -353,8 +412,11 @@ async fn list_automations(State(app): State<AppState>) -> Json<Value> {
 
 async fn list_rooms(State(app): State<AppState>) -> Json<Value> {
     let entities = app.store.list();
-    let rooms = app.rooms.arrange(entities.iter().map(|e| e.as_ref()));
-    Json(json!({ "rooms": rooms }))
+    let entities = entities.iter().map(|e| e.as_ref());
+    Json(json!({
+        "rooms": app.rooms.arrange(entities.clone()),
+        "groups": app.groups.arrange(entities),
+    }))
 }
 
 async fn list_notifications(
@@ -364,7 +426,7 @@ async fn list_notifications(
     params: Result<Query<CommandsParams>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Query(params) = params.map_err(|err| ApiError::BadRequest(err.body_text()))?;
-    let mut notifications = app
+    let notifications = app
         .history
         .notifications(params.limit)
         .await
@@ -372,12 +434,31 @@ async fn list_notifications(
             warn!("notifications query failed: {err}");
             ApiError::Internal
         })?;
-    // Whoever has a picture's id can fetch it, so only the token gets ids.
-    if authorize(&app, access, &headers, Purpose::Notifications).is_err() {
-        for notification in &mut notifications {
-            notification.picture = None;
-        }
-    }
+    // Whoever has the id of a picture or recording can fetch it, so only
+    // the token gets ids.
+    let with_ids = authorize(&app, access, &headers, Purpose::Notifications).is_ok();
+    let wanted = with_ids && notifications.iter().any(|note| note.recording.is_some());
+    let finished = if wanted {
+        recordings::all(&app).await
+    } else {
+        Vec::new()
+    };
+    let notifications: Vec<Value> = notifications
+        .into_iter()
+        .map(|mut notification| {
+            if !with_ids {
+                notification.picture = None;
+            }
+            // All about it instead of the id, once it can be watched.
+            let id = notification.recording.take();
+            let recording = finished.iter().find(|r| Some(&r.id) == id.as_ref());
+            let mut shown = json!(notification);
+            if let Some(recording) = recording {
+                shown["recording"] = recordings::describe(&app, recording);
+            }
+            shown
+        })
+        .collect();
     Ok(Json(json!({ "notifications": notifications })))
 }
 

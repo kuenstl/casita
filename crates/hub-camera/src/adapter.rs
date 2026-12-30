@@ -1,6 +1,6 @@
 //! Follows each camera's event stream, mirrors "person" and "motion" as
-//! binary sensors, and raises a notification with a still picture when a
-//! person appears.
+//! binary sensors, and when a person appears, raises a notification with a
+//! still picture and has the video recorded.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,8 +10,11 @@ use hub_core::body::LimitedBody;
 use hub_core::entity::{DeviceInfo, EntityId, EntityInfo, EntityKind, EntityState, Timestamp};
 use hub_core::notify::{MAX_PICTURE_BYTES, Notifier};
 use hub_core::record::Recorder;
+use hub_core::recordings::Recordings;
 use hub_core::shutdown::Shutdown;
+use hub_core::status::{Reporter, StatusBoard};
 use hub_core::store::StateStore;
+use hub_core::tasks;
 use hub_core::video::{CameraFeeds, LensFeeds};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use tokio::sync::watch;
@@ -22,6 +25,7 @@ use crate::dhip::{self, DhipError, Session, Step};
 use crate::digest::Challenge;
 use crate::events::{Event, EventParser};
 use crate::live::{self, Lens};
+use crate::recording::{self, CameraRecorder, Visits};
 use crate::still::{StillError, VideoStream};
 
 const ADAPTER: &str = "camera";
@@ -190,6 +194,8 @@ pub struct CameraOptions {
     pub password: String,
     /// The program that cuts a picture from video; `ffmpeg` when empty.
     pub ffmpeg: String,
+    /// Where video goes; nothing is recorded without.
+    pub recordings: Option<Recordings>,
     /// Shortens every wait; for tests.
     #[doc(hidden)]
     pub fast: bool,
@@ -207,6 +213,8 @@ pub struct CameraSpec {
     /// How many lenses' video runs all the time; only over the app
     /// protocol.
     pub lenses: u32,
+    /// Whether their video is recorded while a person is seen.
+    pub record: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -328,6 +336,8 @@ struct Follower {
     lenses: Vec<Lens>,
     /// The same lenses' small pictures, for viewers.
     small: Vec<Lens>,
+    /// Set if video is recorded.
+    visits: Option<Visits>,
     /// Tells the lenses whether the camera is there and takes the password.
     logged_in: watch::Sender<bool>,
     /// Whether the missing ffmpeg has been mentioned.
@@ -342,6 +352,7 @@ struct Follower {
     last_notified: Option<Instant>,
     /// Whether the last attempt failed, so that it is logged once.
     silent: bool,
+    status: Reporter,
 }
 
 impl Follower {
@@ -353,6 +364,12 @@ impl Follower {
             sensor.off_at = None;
             let _ = self.store.set_available(&sensor.id, false, now);
         }
+        self.tell_recorder();
+    }
+
+    /// Whether a person is there. Returns the id of the recording being made.
+    fn tell_recorder(&self) -> Option<String> {
+        self.visits.as_ref()?.present(self.person.on)
     }
 
     fn handle(&mut self, text: &str, events: Vec<Event>) {
@@ -365,15 +382,19 @@ impl Follower {
             let hold = self.timing.pulse_hold;
             if event.is_motion() {
                 self.motion.apply(&self.store, &event.action, hold);
-            } else if event.is_person() && self.person.apply(&self.store, &event.action, hold) {
-                self.notify(event.index);
+            } else if event.is_person() {
+                let appeared = self.person.apply(&self.store, &event.action, hold);
+                let recording = self.tell_recorder();
+                if appeared {
+                    self.notify(event.index, recording);
+                }
             }
         }
     }
 
     /// Fetches a picture and raises the notification, without holding up
     /// the event stream.
-    fn notify(&mut self, index: u32) {
+    fn notify(&mut self, index: u32, recording: Option<String>) {
         if !self.spec.notify {
             return;
         }
@@ -399,11 +420,8 @@ impl Follower {
                     Some(lens) => lens.picture().await,
                     None => video.still(index.saturating_add(1)).await,
                 };
-                match picture {
-                    Ok(jpeg) => {
-                        notifier.send_with_picture(ADAPTER, "Person erkannt", &name, jpeg);
-                        return;
-                    }
+                match &picture {
+                    Ok(_) => {}
                     Err(StillError::NotInstalled) => {
                         use std::sync::atomic::Ordering;
                         if !said.swap(true, Ordering::Relaxed) {
@@ -412,7 +430,7 @@ impl Follower {
                     }
                     Err(err) => warn!(camera = %name, %err, "person detected, but no picture"),
                 }
-                notifier.send(ADAPTER, "Person erkannt", &name);
+                notifier.send_with(ADAPTER, "Person erkannt", &name, picture.ok(), recording);
             });
             return;
         }
@@ -424,7 +442,7 @@ impl Follower {
         tokio::spawn(async move {
             match camera.snapshot(index.saturating_add(1)).await {
                 Ok(jpeg) => {
-                    notifier.send_with_picture(ADAPTER, "Person erkannt", &name, jpeg);
+                    notifier.send_with(ADAPTER, "Person erkannt", &name, Some(jpeg), None);
                 }
                 Err(err) => {
                     warn!(camera = %name, %err, "person detected, but no picture could be fetched");
@@ -474,6 +492,7 @@ impl Follower {
             info!(camera = %self.spec.name, "following the camera's events");
         }
         self.silent = false;
+        self.status.up();
         self.logged_in.send_replace(true);
         // The camera reports what is going on right now as it connects;
         // until then nothing is.
@@ -505,6 +524,7 @@ impl Follower {
                             sensor.set(&self.store, false);
                         }
                     }
+                    self.tell_recorder();
                 }
             }
         }
@@ -521,6 +541,7 @@ impl Follower {
             }
             let pause = match outcome {
                 Ok(()) => {
+                    self.status.down("the event stream ended");
                     if !self.silent {
                         warn!(camera = %self.spec.name, "lost the camera's event stream");
                     }
@@ -532,6 +553,7 @@ impl Follower {
                     backoff.next_delay()
                 }
                 Err(err) => {
+                    self.status.down(err.to_string());
                     if !self.silent {
                         warn!(camera = %self.spec.name, %err, "cannot follow the camera");
                     }
@@ -553,6 +575,7 @@ impl Follower {
 
 pub struct CameraAdapter {
     followers: Vec<Follower>,
+    recorders: Vec<CameraRecorder>,
 }
 
 impl CameraAdapter {
@@ -588,6 +611,17 @@ impl CameraAdapter {
         } else {
             live::Timing::default()
         };
+        let record_timing = if options.fast {
+            recording::Timing {
+                before: Duration::from_millis(500),
+                after: Duration::from_millis(300),
+                longest: Duration::from_secs(2),
+                tick: Duration::from_millis(50),
+            }
+        } else {
+            recording::Timing::default()
+        };
+        let mut recorders = Vec::new();
         let followers = options
             .cameras
             .iter()
@@ -607,10 +641,30 @@ impl CameraAdapter {
                     Lens::new(name, video.clone(), channel, live_timing)
                 };
                 let lenses: Vec<Lens> = (1..=lenses).map(lens).collect();
+                let person = Sensor::new(&spec.id, "person");
+                let recordings = options
+                    .recordings
+                    .as_ref()
+                    .filter(|_| spec.record && !lenses.is_empty());
+                let visits = recordings.map(|recordings| {
+                    let visits = Visits::default();
+                    recorders.push(CameraRecorder {
+                        name: spec.name.clone(),
+                        camera: person.id.device().to_owned(),
+                        program: ffmpeg.to_owned(),
+                        lenses: lenses.clone(),
+                        visits: visits.clone(),
+                        recordings: recordings.clone(),
+                        timing: record_timing,
+                        status: Reporter::default(),
+                    });
+                    visits
+                });
                 Ok(Follower {
                     password: options.password.clone(),
                     small: lenses.iter().map(Lens::small).collect(),
                     lenses,
+                    visits,
                     logged_in: watch::Sender::new(false),
                     video,
                     no_ffmpeg_said: Arc::default(),
@@ -620,7 +674,7 @@ impl CameraAdapter {
                         &options.password,
                         timing.silence_limit,
                     )?,
-                    person: Sensor::new(&spec.id, "person"),
+                    person,
                     motion: Sensor::new(&spec.id, "motion"),
                     spec: spec.clone(),
                     store: store.clone(),
@@ -629,10 +683,32 @@ impl CameraAdapter {
                     timing,
                     last_notified: None,
                     silent: false,
+                    status: Reporter::default(),
                 })
             })
             .collect::<Result<_, CameraError>>()?;
-        Ok(Self { followers })
+        Ok(Self {
+            followers,
+            recorders,
+        })
+    }
+
+    /// Reports for each camera whether its events can be followed, and for
+    /// each lens whether its video runs; for all together, whether
+    /// recordings can be stored.
+    pub fn with_status(mut self, board: &StatusBoard) -> Self {
+        for follower in &mut self.followers {
+            let name = format!("{ADAPTER}.{}", follower.spec.id);
+            follower.status = board.minor(&name);
+            for (index, lens) in follower.lenses.iter_mut().enumerate() {
+                lens.report_to(board.minor(&format!("{name}.video_{}", index + 1)));
+            }
+        }
+        for recorder in &mut self.recorders {
+            // Not of one device: the disk is full, say.
+            recorder.status = board.part("recordings");
+        }
+        self
     }
 
     /// The cameras whose video can be watched.
@@ -681,14 +757,19 @@ impl CameraAdapter {
 
     pub async fn run(self, shutdown: Shutdown) {
         self.register();
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut running = tokio::task::JoinSet::new();
+        for recorder in self.recorders {
+            running.spawn(recorder.run(shutdown.clone()));
+        }
         for follower in self.followers {
             for lens in follower.lenses.iter().chain(&follower.small) {
                 let logged_in = follower.logged_in.subscribe();
-                tasks.spawn(lens.clone().run(logged_in, shutdown.clone()));
+                running.spawn(lens.clone().run(logged_in, shutdown.clone()));
             }
-            tasks.spawn(follower.run(shutdown.clone()));
+            running.spawn(follower.run(shutdown.clone()));
         }
-        while tasks.join_next().await.is_some() {}
+        while let Some(finished) = running.join_next().await {
+            tasks::propagate(finished);
+        }
     }
 }

@@ -199,8 +199,8 @@ impl Rig {
                 ..CameraSpec::default()
             }],
             password: password.into(),
-            ffmpeg: String::new(),
             fast: true,
+            ..CameraOptions::default()
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None).unwrap();
         let (trigger, shutdown) = shutdown::channel();

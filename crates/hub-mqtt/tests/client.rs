@@ -22,6 +22,7 @@ fn options(port: u16) -> MqttOptions {
         keepalive: Duration::from_secs(1),
         connect_timeout: Duration::from_secs(1),
         backoff: Backoff::new(Duration::from_millis(50), Duration::from_millis(200)),
+        status: Default::default(),
     }
 }
 

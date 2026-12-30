@@ -371,9 +371,9 @@ Short notes on design choices, newest last.
     after 12 seconds at the latest. No Rust dependency is added (tokio's
     `process` feature only). Without `ffmpeg` the text still goes.
 107. **The Docker image takes a static `ffmpeg` from
-    `mwader/static-ffmpeg:7.1.1`.** The runtime image is distroless, so
+    `mwader/static-ffmpeg`.** The runtime image is distroless, so
     there is no package manager to install one with. This is a third
-    party's build, pinned by version; it makes the image larger.
+    party's build, pinned by digest (162); it makes the image larger.
 108. **The RTSP password is in `ffmpeg`'s command line.** `ffmpeg` takes
     the login only as part of the address. Inside the container nobody
     else can list processes; on a shared machine it could be read while
@@ -442,7 +442,7 @@ Short notes on design choices, newest last.
     When the camera does not speak TLS, the relay goes on in plain RTSP.
 122. **The camera's certificate is not checked.** It is signed by the camera
     itself. Someone in the home network could pose as the camera, as with
-    plain RTSP; the password is sent only as a digest.
+    plain RTSP; the password is sent only as a digest (161).
 123. **Each lens's video runs all the time**, in pieces of half a second that
     `ffmpeg` copies without decoding. The picture for a notification then
     shows the moment of the event and does not wait for a connection. Live
@@ -533,11 +533,78 @@ Short notes on design choices, newest last.
     (read in its source, v1.106.8). Funnel and most other proxies are told
     apart by the same header. Requests straight to the Pi's 100.x address do
     not count: the sender's address alone does not prove which way it came.
-146. **A Shelly can be named in the config file** instead of on the device,
+146. **`/health` stays a 200 while something is `degraded`.** Docker and the
+    dashboard ask it whether the hub answers, and a restart brings no
+    broker back. What is wrong is in the body.
+147. **A single device never makes the hub `degraded`.** Otherwise a plug
+    put away for the winter would hide every real problem behind it.
+148. **Every start is a row in the database, with a sign of life each
+    minute.** A process that is killed, or a Pi without power, cannot
+    report its own end; the next start can tell from the missing
+    goodbye. Without this, restarts by Docker went unnoticed.
+149. **A panic in a device's own task ends the hub.** Until now that device
+    kept its last state on the dashboard and never came back. The same goes
+    for the task that writes the history. A restart takes a second. The
+    price: a device whose messages always cause the panic would restart the
+    hub again and again, visibly, until it is taken out of the config.
+150. **No metrics format and no metrics crate.** `/status` is JSON like the
+    rest. Nothing in the house collects Prometheus metrics; the numbers are
+    in one place should that change.
+151. **Error texts in `/status` name no secrets**, because reading needs no
+    token. The weather service's address carries the home's coordinates and
+    is cut out, from the log too.
+152. **All lenses are recorded, whichever saw the person.** The other one may
+    show where they came from, and it costs half a megabit per second. They
+    share one id and are one entry in the list.
+153. **Recordings are files whose names say everything**, without a table in
+    the database. Such a table would have to be kept in step with the disk;
+    this way files can be copied or deleted by hand. The hub deletes only
+    files named the way it names them.
+154. **What is recorded comes from the video kept in memory**, fetched once a
+    second. So it begins before the person appeared, needs no second
+    connection to the camera, and a slow disk does not hold up live video.
+155. **`ffmpeg` copies each finished recording once more**, without decoding.
+    The pieces carry the time since the camera connected, so a player would
+    show hours of nothing first. If that fails, the pieces are kept as they
+    are.
+156. **Recordings are served through `tower-http`'s file service.** Players
+    fetch video in parts and iPhones insist on it. reqwest brings the crate
+    anyway; its file part adds three small ones.
+157. **A browser that cannot play H.265 offers the download**, instead of the
+    hub recording the small picture as well. That one runs only while it is
+    watched and would lack the seconds before the person.
+158. **A group of covers is a list in the config, moved by the dashboard.** It
+    sends each cover the command its own tile would send, so checks, the
+    audit log and error messages stay the same and the API needs no second
+    way to reach a device. Groups are separate from rooms because a floor
+    spans several rooms, and a cover may be in more than one group.
+159. **A listed Shelly owns its id.** An announcement can carry any id, so an
+    impostor could take the place of a real device and get its commands. A
+    listed device now takes its id from an announced one, also while that is
+    connected, and keeps it while it is away. The price: one whose address
+    changes is no longer found by its announcement. Ids are compared as they
+    stand in entity ids; before, another spelling passed for another device.
+    Devices that are not listed can still be impersonated.
+160. **At most 128 announced Shellys are followed.** Announcing costs nothing
+    and each one costs the hub a task. When there are more, one that has
+    never answered makes room; those that have answered stay. Announced
+    names are not shown in `/status` until a device answers.
+161. **The relay refuses readable logins.** `ffmpeg` sends the password as it
+    is to any camera that asks for HTTP "Basic", and has no option against
+    it. The relay looks at what `ffmpeg` sends, not at what the camera asks:
+    `ffmpeg` is on our side and writes it one way only.
+162. **`ffmpeg` is pinned by digest and gets no secrets.** It reads what comes
+    from the network. Its environment is empty but for `PATH`. That keeps
+    the secrets out of its hands, not out of reach of somebody who has taken
+    it over: it runs as the same user as the hub.
+163. **The casita container runs without privileges and on a read-only file
+    system**; only `/data` and `/tmp` can be written. Mosquitto and
+    Zigbee2MQTT are left as their images want them.
+164. **A Shelly can be named in the config file** instead of on the device,
     because a read-only hub must not write to it. If the device has just one
     switch or cover, the device's own name for that is dropped too, so the
     dashboard says "Schlafzimmer Rollladen" once.
-147. **A radio's source is a choice of two**, internet radio and Spotify.
+165. **A radio's source is a choice of two**, internet radio and Spotify.
     User's wish; the radio has seven, and the others are named but not
     offered. Source and volume are sensors that take a command, not new kinds
     of entity: volume keeps its history that way. The radio is asked which

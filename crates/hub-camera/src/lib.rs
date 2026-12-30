@@ -1,5 +1,5 @@
 //! Dahua cameras over their local HTTP interface: the event stream
-//! (motion, person detected) and still pictures. The hub only ever reads
+//! (motion, person detected), still pictures and video. The hub only ever reads
 //! from a camera; it changes nothing on it.
 
 mod adapter;
@@ -10,6 +10,7 @@ mod events;
 mod live;
 mod md5;
 mod mp4;
+mod recording;
 pub mod relay;
 pub mod still;
 

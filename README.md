@@ -227,6 +227,12 @@ configured on the devices. Entities look like
   each of them under `[[shelly.device]]`** with a fixed address. The hub does
   not log in to a device it only found via mDNS: anyone on the network can
   announce a "Shelly" and use the hub's login on a real one.
+- **List every device that matters, with or without a password.** Anyone on
+  the network can also announce a device under the id of one of yours, and
+  get its commands. A listed device cannot be replaced that way: its id
+  belongs to the address in the config file. So if its address changes, the
+  config file has to change too. The hub follows at most 128 announced
+  devices.
 - A `name` under `[[shelly.device]]` is shown instead of the one stored on
   the device, and of `shelly2pmg4-aabbccddeeff` where none is stored. The
   device itself is not changed, and entity ids stay the same.
@@ -365,8 +371,8 @@ The hub can follow a Dahua camera on the home network and tell you, with a
 picture, when the camera sees a person. The camera does the recognising
 (its "smart motion detection" for humans, or a tripwire or area rule set
 off by a human); the hub listens to the camera's event stream and fetches
-a still picture when it happens. It does not show live video and does not
-record.
+a still picture when it happens. Live video and recordings are only for
+[cameras without a web page](#cameras-without-a-web-page).
 
 **This has not met a real camera.** Dahua's own description of the
 interface was not reachable while this was written; it follows what the
@@ -446,16 +452,21 @@ use up one of the camera's connections. The last lines are the result:
   cannot ask it for encrypted video in the way it wants, so the hub opens
   a port on its own machine for `ffmpeg` and does the encryption itself.
   Cameras without TLS are spoken to plainly. The camera's certificate is
-  not checked, because it is signed by the camera itself.
+  not checked, because it is signed by the camera itself. The password goes
+  only to a camera that asks for a digest of it; one that wants it readable
+  (HTTP "Basic") gets no login, and the log says so.
 - **Live pictures** are in the dashboard's "Kameras" tab, one to two
   seconds behind. They need the API token (Settings) and run only while the
   tab is visible. The large picture is H.265 (2880x1620); a browser that
   does not play it gets the small one (640x360), and the tab says so. The
   small one is fetched from the camera only while someone watches. iPhones
   need iOS 17.1 or later.
+- **Recordings.** While a person is seen, the video of all lenses is
+  recorded; see [Recordings](#recordings).
 - While `ffmpeg` runs, and that is now all the time, the camera's user
   name and password are in its command line, visible to anyone who can list processes on the Pi (inside
-  the container: nobody else). It is kept out of the hub's log.
+  the container: nobody else). It is kept out of the hub's log. The hub's
+  other secrets are not passed on to `ffmpeg`.
 - **Dahua does not describe this protocol.** It follows two open projects
   that speak it (the Home Assistant Dahua integration and DahuaConsole).
   It comes in two framings, and the hub tries both: the older binary
@@ -469,6 +480,45 @@ use up one of the camera's connections. The last lines are the result:
 - Everything else is as with the web interface: the two sensors, one
   notification a minute, a wrong password retried every 10 minutes, and a
   camera that is silent for 20 seconds counts as unreachable.
+
+### Recordings
+
+With `protocol = "app"` and at least one lens, the hub records from about 10
+seconds before a person appears until 10 seconds after they were last seen.
+If they stay, a new recording begins every 2 minutes, with a second or two in
+both. The list is in the dashboard's "Kameras" tab, below the live pictures,
+and a "Person erkannt" message has a button that opens its recording. Both
+appear once the recording is finished.
+
+```toml
+[recordings]
+keep_days = 14           # older ones are deleted
+max_gb = 10              # beyond this, the oldest are deleted
+# path = "/data/recordings"   # by default next to the history database
+
+[[camera]]
+# ...
+record = false           # this camera records nothing
+```
+
+- **Space.** The P5D-5F-PV's two lenses take about 10 MB a minute. If the
+  history is on the same disk (as in the Docker setup), leave it some room:
+  `max_gb` counts the recordings only and does not look at what is free.
+- **Whether the video plays depends on the browser.** It is the camera's large
+  picture as it comes, H.265 on the P5D-5F-PV. Where the browser does not play
+  it, the dashboard says so, and the recording can be downloaded and watched
+  with a player such as VLC.
+- **The list needs the token**, like the live pictures. The video itself is
+  served at `/recordings/<id>/<lens>.mp4` to whoever knows the id, as with
+  the pictures below.
+- **They are plain MP4 files.** You can copy or delete them by hand; the list
+  shows what is there. Whoever can read the directory can watch them: they
+  are not encrypted.
+- When the hub is stopped or loses power while recording, the file so far
+  is finished at the next start.
+- A person in front of the camera is recorded without being asked. Whether
+  you may point it at a street, a neighbour or a shared entrance is a matter
+  of law, not of settings.
 
 ### Password and behaviour
 
@@ -561,18 +611,21 @@ Default address `0.0.0.0:8080`.
 
 | Route | Returns |
 | --- | --- |
-| `GET /health` | status, version, `read_only`, entity and automation counts |
+| `GET /health` | `ok` or `degraded` and why, uptime, version, `read_only`, entity and automation counts |
+| `GET /status` | every connection and the database in detail, memory, the latest starts; see [Is it running well?](#is-it-running-well) |
 | `GET /entities` | all entities, sorted by id |
 | `GET /entities/{id}` | one entity |
 | `GET /entities/{id}/history?from=&to=&limit=` | state changes, oldest first |
 | `GET /commands?limit=` | audit log of command attempts, newest first |
 | `GET /automations` | each automation, how often and when it last fired |
-| `GET /rooms` | entities grouped into rooms, as the dashboard shows them |
+| `GET /rooms` | entities grouped into rooms, as the dashboard shows them, and `groups` of covers it moves together |
 | `GET /notifications?limit=` | notifications, newest first; `picture` ids only with the token |
 | `GET /pictures/{id}` | the JPEG that came with a notification; no token, the id is the secret |
 | `GET /push/key` | whether Web Push is on, and the public key to subscribe with |
 | `GET /cameras` | cameras with live video, and how many lenses each has |
 | `GET /cameras/<id>/<lens>/live` | live video over a WebSocket (H.265 or H.264 in MP4); `?size=small` for the small picture. The first message must be `{"token": "..."}` |
+| `GET /recordings?limit=<n>` | recorded video, newest first; needs the token |
+| `GET /recordings/<id>/<lens>.mp4` | one of them, also in parts (`Range`) |
 | `GET /ws` | WebSocket: a snapshot, then every change |
 | `GET /` | the dashboard |
 | `POST /entities/{id}/command` | sends a command; needs the bearer token |
@@ -774,10 +827,11 @@ internet is down.
   was merely requested: after a tap it says "Warte auf das Gerät" until the
   report arrives. On phones and tablets a bar at the top jumps to a room; a
   green dot marks the rooms where something is on.
-- **Cameras** ("Kameras") shows live pictures; the tab is only there if a
-  camera has them. See the section on cameras above.
+- **Cameras** ("Kameras") shows live pictures and, below them, what was
+  recorded while a person was there; the tab is only there if a camera has
+  live pictures. See the section on cameras above.
 - **Messages** ("Meldungen") lists what the hub has notified about, with
-  pictures. The tab counts what is new since this browser last showed them.
+  pictures and recordings. The tab counts what is new since this browser last showed them.
 - **More** ("Mehr") leads to the automations with their last run, the command
   log and the settings (API token, app, notifications on this device), and shows
   the hub's state.
@@ -810,6 +864,25 @@ entity; naming an entity wins over naming its device. Rooms appear in file
 order, everything unassigned under "Other". `hidden` takes a device, an
 entity or `*.<key>` for one value on every device. Ids are shown by
 `GET /entities`.
+
+**One control for several shutters**, for example a whole floor:
+
+```toml
+[[group]]
+name = "1. Stock"
+members = ["shelly.shelly2pmg4-aabbccddeeff", "somfy.somfy.shade_1", "somfy.somfy.shade_2"]
+```
+
+Each group appears at the top of the dashboard with open, stop and close, and
+says how many of its covers are closed. A member is a single cover or a device
+(all its covers; `somfy.somfy` would be every shade of the bridge, awnings
+included). A cover may be in several groups and keeps its own tile in its room.
+Every cover gets its own command, so one that cannot be reached does not hold
+up the others; the dashboard names it. This lists the covers the hub knows:
+
+```sh
+curl -s localhost:8080/entities | jq -r '.[] | select(.kind == "cover") | "\(.id)  \(.name)"'
+```
 
 ### As an app
 
@@ -931,6 +1004,39 @@ State and availability changes go to a SQLite file (`history.path`) in WAL
 mode. Rows older than `history.retention_days` are deleted hourly. After a
 restart, entities come back with their last known value, marked unavailable
 until their device is heard from again.
+
+## Is it running well?
+
+The dashboard's settings show since when the hub runs, what is not working
+right now, and how often it ended without being asked to. More detail:
+
+```sh
+curl localhost:8080/health   # one answer: ok or degraded
+curl localhost:8080/status   # everything
+```
+
+`/health` says `degraded`, with the reason under `problems`, while the
+database or a recording cannot be written or the MQTT broker, Zigbee2MQTT,
+the Somfy bridge or the weather service is away. It still answers `200`, so Docker calls the
+container healthy: a restart would not help. A single device that is away
+does not count; [device-offline alerts](#device-offline-alerts) are for that.
+
+`/status` lists under `parts` what the hub is connected to, including each
+Shelly, radio and camera:
+
+| Field | Meaning |
+| --- | --- |
+| `state`, `since` | `up`, `down` or `starting` (nothing heard yet), and since when |
+| `interruptions` | how often it went from up to down since the hub started |
+| `last_problem` | the last error and its time, also after it has recovered |
+| `lost` | changes, log entries or notifications that could not be stored |
+| `minor` | true if it does not make the hub `degraded` |
+
+`runs` lists the latest 20 starts, which survive a restart. `outcome` is
+`running`, `stopped` (on request), `failed` (with the error in `failure`) or
+`lost`: killed, crashed or without power, and `last_alive` says when, to the
+minute. `memory_bytes` and `open_files` should settle within a day; if they
+keep growing for days, that is a bug.
 
 ## Try it without devices
 

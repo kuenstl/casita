@@ -6,6 +6,7 @@ use hub_core::backoff::Backoff;
 use hub_core::command::{Action, Command, CommandGate, CommandRouter};
 use hub_core::entity::{CoverMotion, EntityId, EntityState};
 use hub_core::shutdown::{self, ShutdownTrigger};
+use hub_core::status::StatusBoard;
 use hub_core::store::StateStore;
 use hub_somfy::fake_bridge::FakeBridge;
 use hub_somfy::{SomfyAdapter, SomfyOptions, Timing};
@@ -35,6 +36,7 @@ fn timing() -> Timing {
 struct Hub {
     store: StateStore,
     router: CommandRouter,
+    board: StatusBoard,
     trigger: ShutdownTrigger,
     task: JoinHandle<()>,
 }
@@ -42,6 +44,7 @@ struct Hub {
 impl Hub {
     fn start(bridge: &FakeBridge, read_only: bool, timing: Timing) -> Self {
         let store = StateStore::default();
+        let board = StatusBoard::default();
         let router = CommandRouter::new(store.clone(), CommandGate::new(read_only));
         let options = SomfyOptions {
             id: "somfy".into(),
@@ -50,7 +53,9 @@ impl Hub {
             ws_port: bridge.ws_port(),
             timing,
         };
-        let mut adapter = SomfyAdapter::new(store.clone(), options, None).unwrap();
+        let mut adapter = SomfyAdapter::new(store.clone(), options, None)
+            .unwrap()
+            .with_status(board.part("somfy"));
         if !read_only {
             adapter = adapter.with_commands(&router);
         }
@@ -58,6 +63,7 @@ impl Hub {
         Self {
             store,
             router,
+            board,
             trigger,
             task: tokio::spawn(adapter.run(shutdown)),
         }
@@ -195,6 +201,8 @@ async fn a_bridge_that_loses_power_is_noticed_and_found_again() {
         Err("unavailable".into())
     );
 
+    assert_eq!(hub.board.problems()[0].name, "somfy");
+
     // Back again. Meanwhile one shade was moved and one deleted.
     let mut changed = shades();
     changed[0]["position"] = json!(100);
@@ -203,6 +211,10 @@ async fn a_bridge_that_loses_power_is_noticed_and_found_again() {
     hub.until_cover(LIVING, (CoverMotion::Closed, Some(0), true))
         .await;
     assert_eq!(hub.store.list().len(), 1);
+    until("the bridge is reported up", || {
+        hub.board.problems().is_empty()
+    })
+    .await;
     // The command refused while it was away was not kept for later.
     assert!(bridge.commands().is_empty());
     hub.stop().await;
