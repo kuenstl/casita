@@ -7,7 +7,8 @@
 //!
 //! It also keeps the password from being sent readably: `retina` does that
 //! for any camera that asks (HTTP "Basic"), and whoever poses as the camera
-//! would ask.
+//! would ask. And it notices when somebody else answers in the camera's
+//! place, see [`crate::certificates`].
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -28,6 +29,8 @@ use tokio_rustls::rustls::crypto::{
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
 
+use crate::certificates::KnownKey;
+
 /// For connecting, and again for the TLS handshake.
 const PATIENCE: Duration = Duration::from_secs(4);
 /// Many times what a camera sends. Nobody who poses as one gets to fill the
@@ -40,12 +43,13 @@ const MAX_BYTES_PER_SECOND: usize = 8 * 1024 * 1024;
 pub struct Relay {
     port: u16,
     task: JoinHandle<()>,
-    trouble: Arc<Mutex<Option<String>>>,
+    trouble: Arc<Mutex<Option<Trouble>>>,
 }
 
 impl Relay {
-    /// `address` is the camera's, with port.
-    pub async fn open(address: String) -> io::Result<Self> {
+    /// `address` is the camera's, with port. With `known`, it has to be the
+    /// same camera each time.
+    pub async fn open(address: String, known: Option<KnownKey>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let trouble = Arc::new(Mutex::new(None));
@@ -53,9 +57,8 @@ impl Relay {
         let task = tokio::spawn(async move {
             // One at a time: each connection has its own relay.
             while let Ok((mut client, _)) = listener.accept().await {
-                if let Err(trouble) = pass_on(&mut client, &address).await {
-                    *report.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(trouble.to_string());
+                if let Err(trouble) = pass_on(&mut client, &address, known.as_ref()).await {
+                    *report.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
                 }
                 // Not before the trouble is there to be read.
                 drop(client);
@@ -75,7 +78,7 @@ impl Relay {
     /// Why the camera could not be reached or was not given the password.
     /// The client does not know: it only sees its connection to the relay
     /// close.
-    pub fn trouble(&self) -> Option<String> {
+    pub fn trouble(&self) -> Option<Trouble> {
         self.trouble
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -95,15 +98,33 @@ async fn connect(address: &str) -> io::Result<TcpStream> {
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-#[derive(Debug, thiserror::Error)]
-enum Trouble {
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Trouble {
     #[error("the camera's video port cannot be reached: {0}")]
-    Unreachable(#[from] io::Error),
+    Unreachable(String),
+    /// Somebody else, or a camera that was reset or replaced.
+    #[error(
+        "the camera's video port shows another key than before; nothing was sent to it \
+         (if you replaced or reset the camera, remove its line from camera-keys and restart)"
+    )]
+    Stranger,
+    /// What somebody would do who has no key to show.
+    #[error(
+        "the camera's video port used to encrypt and does not now; nothing was sent to it \
+         (if you switched that off, remove its line from camera-keys and restart)"
+    )]
+    Unencrypted,
     #[error(
         "the camera's video port asks for the password in readable form; \
          it was not sent (switch the camera to digest login)"
     )]
     Readable,
+}
+
+impl From<io::Error> for Trouble {
+    fn from(err: io::Error) -> Self {
+        Self::Unreachable(err.to_string())
+    }
 }
 
 /// Looks for a login other than digest in what `retina` sends. That is
@@ -184,18 +205,30 @@ async fn exchange(
         Ok(())
     };
     match tokio::try_join!(up, down) {
-        Err(Trouble::Readable) => Err(Trouble::Readable),
         Ok(_) | Err(Trouble::Unreachable(_)) => Ok(()),
+        Err(trouble) => Err(trouble),
     }
 }
 
-/// Fails when the camera cannot be reached or wants a readable password.
-async fn pass_on(client: &mut TcpStream, address: &str) -> Result<(), Trouble> {
+/// Fails when the camera cannot be reached, is another one or wants a
+/// readable password.
+async fn pass_on(
+    client: &mut TcpStream,
+    address: &str,
+    known: Option<&KnownKey>,
+) -> Result<(), Trouble> {
     let camera = connect(address).await?;
     let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
     let handshake = TlsConnector::from(tls_config()?).connect(name, camera);
     if let Ok(Ok(camera)) = timeout(PATIENCE, handshake).await {
+        let shown = camera.get_ref().1.peer_certificates();
+        let shown = shown.and_then(|chain| chain.first());
+        if known.is_some_and(|known| !shown.is_some_and(|shown| known.matches(shown))) {
+            return Err(Trouble::Stranger);
+        }
         exchange(client, camera).await
+    } else if known.is_some_and(KnownKey::exists) {
+        Err(Trouble::Unencrypted)
     } else {
         // No TLS there: an ordinary RTSP port, which needs a new connection.
         exchange(client, connect(address).await?).await
@@ -216,7 +249,7 @@ fn tls_config() -> io::Result<Arc<ClientConfig>> {
 }
 
 /// Cameras sign their own certificates, so there is nobody to vouch for
-/// them. This is no worse than plain RTSP, the only alternative: the
+/// them; whether it is the one from last time is checked after the handshake. This is no worse than plain RTSP, the only alternative: the
 /// password itself is never sent, only a digest of it (see [`LoginGuard`]).
 #[derive(Debug)]
 struct AnyCertificate(Arc<CryptoProvider>);

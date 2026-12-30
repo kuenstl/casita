@@ -220,6 +220,10 @@ pub struct CameraConfig {
     /// runs all the time: `protocol = "app"` and at least one lens.
     #[serde(default = "default_true")]
     pub record: bool,
+    /// Whether the hub only takes video from the camera it saw first, by
+    /// the key it encrypts with.
+    #[serde(default = "default_true")]
+    pub check_key: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

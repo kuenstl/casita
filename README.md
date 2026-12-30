@@ -505,7 +505,15 @@ use up one of the camera's connections. The last lines are the result:
 - **Video over TLS.** The P5D-5F-PV refuses unencrypted video. The hub
   encrypts it where the camera can, and speaks plainly to cameras without
   TLS. The camera's certificate is not checked, because it is signed by the
-  camera itself. The password goes only to a camera that asks for a digest
+  camera itself. **But the hub remembers its key** (in `camera-keys`, next to
+  the history) and takes video only from the camera it saw first. If another
+  one answers there, or one that does not encrypt any more, there is no video,
+  and you get a message. After you replaced or reset a camera, remove its
+  line from that file and restart. For a camera that makes itself a new key
+  again and again, `check_key = false` under `[[camera]]` turns this off.
+  Events come over a protocol without certificates; there, somebody posing
+  as the camera can still catch the hash of the password, so choose a long
+  one. The password itself goes only to a camera that asks for a digest
   of it; one that wants it readable (HTTP "Basic") gets no login, and the
   log says so.
 - **Live pictures** are in the dashboard's "Kameras" tab, one to two

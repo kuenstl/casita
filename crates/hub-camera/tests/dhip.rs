@@ -7,6 +7,7 @@ mod pretend;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hub_camera::certificates::KnownKeys;
 use hub_camera::check::{Plan, Verdict, check};
 use hub_camera::dhip::{Frames, dvrip_hash, encode, encode_dvrip, password_hash};
 use hub_camera::video::VideoStream;
@@ -54,6 +55,8 @@ struct Fake {
     /// The program to cut pictures with; none is installed otherwise.
     ffmpeg: Option<String>,
     recordings: Option<Recordings>,
+    /// The key it used to encrypt with.
+    keys: Option<KnownKeys>,
     /// How its video port behaves.
     video: Manner,
     /// Lenses whose video runs all the time.
@@ -299,6 +302,7 @@ impl Rig {
             .clone()
             .unwrap_or_else(|| "/nonexistent/ffmpeg".into());
         let (lenses, recordings) = (fake.lenses, fake.recordings.clone());
+        let keys = fake.keys.clone();
         let video = VideoPort::open(Manner {
             password: PASSWORD.into(),
             ..fake.video.clone()
@@ -328,11 +332,13 @@ impl Rig {
                 notify: true,
                 lenses,
                 record: true,
+                check_key: true,
             }],
             password: password.into(),
             ffmpeg,
             recordings,
             video_port: Some(video.port),
+            keys,
             fast: true,
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None)
@@ -591,6 +597,27 @@ async fn the_password_is_not_sent_in_readable_form() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rig.video.seen.lock().unwrap().logins.is_empty());
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn the_household_hears_of_a_camera_that_is_another_one() {
+    let file = std::env::temp_dir().join(format!("casita-door-{}", std::process::id()));
+    std::fs::write(&file, format!("door {}\n", "ab".repeat(32))).unwrap();
+    let mut rig = Rig::connected(Fake {
+        lenses: 2,
+        keys: Some(KnownKeys::open(&file).unwrap()),
+        ..Fake::default()
+    })
+    .await;
+    let note = rig.note().await;
+    assert_eq!(note.title, "Kamera prüfen");
+    assert!(note.body.starts_with("Haustür: "), "{}", note.body);
+    // Once, for both lenses and however often they try.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(rig.notes.try_recv().is_err());
+    assert!(rig.video.seen.lock().unwrap().logins.is_empty());
+    rig.stop().await;
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[tokio::test]

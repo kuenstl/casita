@@ -21,10 +21,11 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use crate::certificates::KnownKeys;
 use crate::dhip::{self, DhipError, Session, Step};
 use crate::digest::Challenge;
 use crate::events::{Event, EventParser};
-use crate::live::{self, Lens};
+use crate::live::{self, Alarm, Lens};
 use crate::recording::{self, CameraRecorder, Visits};
 use crate::still::{self, StillError};
 use crate::video::VideoStream;
@@ -195,6 +196,8 @@ pub struct CameraOptions {
     pub password: String,
     /// The program that cuts a picture from video; `ffmpeg` when empty.
     pub ffmpeg: String,
+    /// The key each camera encrypts its video with; not checked without.
+    pub keys: Option<KnownKeys>,
     /// Where the pretend camera of the tests has its video.
     #[doc(hidden)]
     pub video_port: Option<u16>,
@@ -219,6 +222,8 @@ pub struct CameraSpec {
     pub lenses: u32,
     /// Whether their video is recorded while a person is seen.
     pub record: bool,
+    /// Whether video only comes from the camera seen first.
+    pub check_key: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -642,16 +647,31 @@ impl CameraAdapter {
                 if let Some(port) = options.video_port {
                     video = video.with_port(port);
                 }
+                let person = Sensor::new(&spec.id, "person");
+                if let Some(keys) = options.keys.as_ref().filter(|_| spec.check_key) {
+                    video = video.with_key(keys.of(person.id.device()));
+                }
+                let alarm = Alarm {
+                    notifier: notifier.clone(),
+                    name: spec.name.clone(),
+                    raised: Arc::default(),
+                };
                 let lenses = match spec.protocol {
                     Protocol::Http => 0,
                     Protocol::Dhip => spec.lenses,
                 };
                 let lens = |channel| {
                     let name = format!("{} {channel}", spec.name);
-                    Lens::new(name, video.clone(), ffmpeg, channel, live_timing)
+                    Lens::new(
+                        name,
+                        video.clone(),
+                        ffmpeg,
+                        channel,
+                        live_timing,
+                        alarm.clone(),
+                    )
                 };
                 let lenses: Vec<Lens> = (1..=lenses).map(lens).collect();
-                let person = Sensor::new(&spec.id, "person");
                 let recordings = options
                     .recordings
                     .as_ref()

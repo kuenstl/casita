@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use hub_api::{AppState, PushInfo};
 use hub_automation::{Engine, OfflineAlerts, SystemClock, parse_rules};
+use hub_camera::certificates::KnownKeys;
 use hub_camera::check;
 use hub_camera::video::VideoStream;
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
@@ -356,7 +357,11 @@ async fn run_hub(
     let camera_adapter = if config.cameras.is_empty() {
         None
     } else {
+        let keys = config.history.path.with_file_name("camera-keys");
+        let keys = KnownKeys::open(&keys)
+            .with_context(|| format!("read the cameras' keys in {}", keys.display()))?;
         let options = CameraOptions {
+            keys: Some(keys),
             cameras: config
                 .cameras
                 .iter()
@@ -372,6 +377,7 @@ async fn run_hub(
                     notify: camera.notify,
                     lenses: camera.lenses,
                     record: camera.record,
+                    check_key: camera.check_key,
                 })
                 .collect(),
             password: config

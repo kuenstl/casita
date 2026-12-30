@@ -3,11 +3,13 @@
 //! Nothing is decoded until a picture is asked for.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use hub_core::backoff::Backoff;
+use hub_core::notify::Notifier;
 use hub_core::shutdown::Shutdown;
 use hub_core::status::Reporter;
 use hub_core::video::{Feed, Packet};
@@ -185,6 +187,35 @@ pub(crate) struct Lens {
     feed: Feed,
     kept: Arc<Mutex<Kept>>,
     status: Reporter,
+    alarm: Alarm,
+}
+
+/// Tells the household when somebody else may be posing as the camera; once,
+/// until its video runs again. Shared by all streams of a camera.
+#[derive(Debug, Clone)]
+pub(crate) struct Alarm {
+    pub notifier: Notifier,
+    /// The camera, as shown.
+    pub name: String,
+    pub raised: Arc<AtomicBool>,
+}
+
+impl Alarm {
+    fn raise(&self) {
+        if !self.raised.swap(true, Ordering::Relaxed) {
+            let text = format!(
+                "{}: Es meldet sich ein anderes Gerät als bisher. Wurde die Kamera nicht \
+                 getauscht oder zurückgesetzt, gibt sich vielleicht jemand als sie aus. \
+                 Bis das geklärt ist, gibt es kein Video.",
+                self.name
+            );
+            self.notifier.send("camera", "Kamera prüfen", &text);
+        }
+    }
+
+    fn clear(&self) {
+        self.raised.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Lens {
@@ -195,6 +226,7 @@ impl Lens {
         program: &str,
         channel: u32,
         timing: Timing,
+        alarm: Alarm,
     ) -> Self {
         Self {
             name,
@@ -206,6 +238,7 @@ impl Lens {
             feed: Feed::default(),
             kept: Arc::default(),
             status: Reporter::default(),
+            alarm,
         }
     }
 
@@ -288,6 +321,9 @@ impl Lens {
                     continue;
                 };
                 self.status.down(broken.to_string());
+                if matches!(broken, Broken::Doubtful(_)) {
+                    self.alarm.raise();
+                }
                 if said {
                     debug!(lens = %self.name, %broken, "still no video");
                 } else {
@@ -339,6 +375,7 @@ impl Lens {
                 running = true;
                 *said = false;
                 self.status.up();
+                self.alarm.clear();
                 info!(lens = %self.name, "video is running");
             }
             self.feed.send(Packet {

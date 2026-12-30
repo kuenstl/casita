@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hub_camera::relay::Relay;
+use hub_camera::certificates::KnownKeys;
+use hub_camera::relay::{Relay, Trouble};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -60,25 +61,30 @@ async fn ask(relay: &Relay) -> String {
     said
 }
 
-#[tokio::test]
-async fn a_camera_that_wants_tls_gets_it() {
+/// As a camera with this certificate.
+fn acceptor(certificate: Vec<u8>, key: Vec<u8>) -> TlsAcceptor {
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         // As the P5D-5F-PV: nothing newer.
         .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS12])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(bytes(CERTIFICATE))],
-            PrivatePkcs8KeyDer::from(bytes(KEY)).into(),
+            vec![CertificateDer::from(certificate)],
+            PrivatePkcs8KeyDer::from(key).into(),
         )
         .unwrap();
+    TlsAcceptor::from(Arc::new(config))
+}
+
+#[tokio::test]
+async fn a_camera_that_wants_tls_gets_it() {
     let camera = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay = Relay::open(camera.local_addr().unwrap().to_string())
+    let relay = Relay::open(camera.local_addr().unwrap().to_string(), None)
         .await
         .unwrap();
     let serve = async {
         let (stream, _) = camera.accept().await.unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let acceptor = acceptor(bytes(CERTIFICATE), bytes(KEY));
         answer(acceptor.accept(stream).await.unwrap()).await;
     };
     let ((), said) = tokio::join!(serve, ask(&relay));
@@ -89,7 +95,7 @@ async fn a_camera_that_wants_tls_gets_it() {
 #[tokio::test]
 async fn a_camera_without_tls_is_spoken_to_plainly() {
     let camera = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay = Relay::open(camera.local_addr().unwrap().to_string())
+    let relay = Relay::open(camera.local_addr().unwrap().to_string(), None)
         .await
         .unwrap();
     let serve = async {
@@ -110,9 +116,9 @@ async fn a_camera_that_is_away_is_reported() {
     let camera = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = camera.local_addr().unwrap().to_string();
     drop(camera);
-    let relay = Relay::open(address).await.unwrap();
+    let relay = Relay::open(address, None).await.unwrap();
     assert_eq!(ask(&relay).await, "");
-    let trouble = relay.trouble().expect("a reason");
+    let trouble = relay.trouble().expect("a reason").to_string();
     assert!(trouble.contains("cannot be reached"), "{trouble}");
 }
 
@@ -120,7 +126,7 @@ async fn a_camera_that_is_away_is_reported() {
 #[tokio::test]
 async fn a_readable_password_is_not_passed_on() {
     let camera = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay = Relay::open(camera.local_addr().unwrap().to_string())
+    let relay = Relay::open(camera.local_addr().unwrap().to_string(), None)
         .await
         .unwrap();
     let serve = async {
@@ -158,6 +164,65 @@ async fn a_readable_password_is_not_passed_on() {
         .await
         .expect("the relay does not hang");
     assert!(!heard.contains("YWRt"), "{heard}");
-    let trouble = relay.trouble().expect("a reason");
+    let trouble = relay.trouble().expect("a reason").to_string();
     assert!(trouble.contains("readable"), "{trouble}");
+}
+
+/// Reads whatever comes until the relay hangs up.
+async fn hear(mut stream: impl AsyncRead + Unpin) -> Vec<u8> {
+    let mut heard = Vec::new();
+    let _ = stream.read_to_end(&mut heard).await;
+    heard
+}
+
+/// Somebody who took over the camera's address has neither its key nor,
+/// maybe, any at all. Neither gets to hear a word.
+#[tokio::test]
+async fn only_the_camera_seen_first_is_spoken_to() {
+    let file = std::env::temp_dir().join(format!("casita-relay-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let keys = KnownKeys::open(&file).unwrap();
+    let camera = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = camera.local_addr().unwrap().to_string();
+    let relay = async || {
+        let relay = Relay::open(address.clone(), Some(keys.of("door"))).await;
+        relay.unwrap()
+    };
+    let real = acceptor(bytes(CERTIFICATE), bytes(KEY));
+    for _ in 0..2 {
+        let relay = relay().await;
+        let serve = async {
+            let (stream, _) = camera.accept().await.unwrap();
+            answer(real.accept(stream).await.unwrap()).await;
+        };
+        let ((), said) = tokio::join!(serve, ask(&relay));
+        assert_eq!(said, "RTSP/1.0 200 OK");
+        assert_eq!(relay.trouble(), None);
+    }
+
+    let other = acceptor(
+        include_bytes!("fixtures/other.der").to_vec(),
+        include_bytes!("fixtures/other.key.der").to_vec(),
+    );
+    let stranger = relay().await;
+    let serve = async {
+        let (stream, _) = camera.accept().await.unwrap();
+        hear(other.accept(stream).await.unwrap()).await
+    };
+    let (heard, said) = tokio::join!(serve, ask(&stranger));
+    assert_eq!((heard, said.as_str()), (Vec::new(), ""));
+    assert_eq!(stranger.trouble(), Some(Trouble::Stranger));
+
+    let plain = relay().await;
+    let serve = async {
+        // Hangs up on TLS, as if it knew none.
+        let (stream, _) = camera.accept().await.unwrap();
+        drop(stream);
+        let again = tokio::time::timeout(Duration::from_millis(300), camera.accept());
+        assert!(again.await.is_err(), "tried without encryption");
+    };
+    let ((), said) = tokio::join!(serve, ask(&plain));
+    assert_eq!(said, "");
+    assert_eq!(plain.trouble(), Some(Trouble::Unencrypted));
+    let _ = std::fs::remove_file(&file);
 }

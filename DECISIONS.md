@@ -439,7 +439,7 @@ Short notes on design choices, newest last.
     one per run of `ffmpeg`, avoids a patched `ffmpeg` and changing the
     camera's settings. It uses `tokio-rustls`, which reqwest already brings.
     When the camera does not speak TLS, the relay goes on in plain RTSP.
-122. **The camera's certificate is not checked.** It is signed by the camera
+122. (But its key is remembered: 176.) **The camera's certificate is not checked.** It is signed by the camera
     itself. Someone in the home network could pose as the camera, as with
     plain RTSP; the password is sent only as a digest (161).
 123. **Each lens's video runs all the time**, in pieces of half a second that
@@ -651,3 +651,10 @@ Short notes on design choices, newest last.
 175. **The dashboard is tested in a real browser in CI** (`web-tests`), against
     the hub and the simulator. That brings Node into CI, but nowhere else:
     Playwright is the only package, and the browser is the runner's own.
+176. **A camera's key is believed the first time and then remembered**, as SSH
+    does. Whoever takes over its address later gets neither the login nor
+    the chance to show other pictures. The key, not the certificate: a
+    renewed certificate would otherwise look like an attack. A camera that
+    encrypted once is not spoken to without. The keys are in a text file, so
+    that one can be removed by hand after a camera was replaced. The event
+    protocol has nothing of the kind.
