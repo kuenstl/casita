@@ -12,7 +12,8 @@ mod md5;
 mod mp4;
 mod recording;
 pub mod relay;
-pub mod still;
+mod still;
+pub mod video;
 
 pub use adapter::{Camera, CameraAdapter, CameraError, CameraOptions, CameraSpec, Protocol};
 pub use events::{Event, EventParser};

@@ -1,12 +1,11 @@
-//! Puts TLS between `ffmpeg` and the camera's video port.
+//! Puts TLS between the hub's RTSP client and the camera's video port.
 //!
 //! Dahua cameras with "RTSP over TLS" switched on (the P5D-5F-PV) reset
-//! every plain connection to port 554. `ffmpeg` speaks TLS, but then asks
-//! for `rtsps://...`, and such a request the camera never answers: inside
-//! the TLS connection it wants plain `rtsp://`. So `ffmpeg` talks plain
+//! every plain connection to port 554. Inside the TLS connection they want
+//! plain `rtsp://` requests, and `retina` speaks no TLS. So it talks plain
 //! RTSP to a port on this machine, and the relay passes it on.
 //!
-//! It also keeps the password from being sent readably: `ffmpeg` does that
+//! It also keeps the password from being sent readably: `retina` does that
 //! for any camera that asks (HTTP "Basic"), and whoever poses as the camera
 //! would ask.
 
@@ -15,10 +14,10 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -31,6 +30,9 @@ use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureS
 
 /// For connecting, and again for the TLS handshake.
 const PATIENCE: Duration = Duration::from_secs(4);
+/// Many times what a camera sends. Nobody who poses as one gets to fill the
+/// memory with a frame that never ends before the hub gives up on it.
+const MAX_BYTES_PER_SECOND: usize = 8 * 1024 * 1024;
 
 /// A port on this machine that leads to a camera's video port, until it is
 /// dropped.
@@ -49,12 +51,14 @@ impl Relay {
         let trouble = Arc::new(Mutex::new(None));
         let report = Arc::clone(&trouble);
         let task = tokio::spawn(async move {
-            // One at a time: each run of ffmpeg has its own relay.
-            while let Ok((client, _)) = listener.accept().await {
-                if let Err(trouble) = pass_on(client, &address).await {
+            // One at a time: each connection has its own relay.
+            while let Ok((mut client, _)) = listener.accept().await {
+                if let Err(trouble) = pass_on(&mut client, &address).await {
                     *report.lock().unwrap_or_else(PoisonError::into_inner) =
                         Some(trouble.to_string());
                 }
+                // Not before the trouble is there to be read.
+                drop(client);
             }
         });
         Ok(Self {
@@ -69,7 +73,8 @@ impl Relay {
     }
 
     /// Why the camera could not be reached or was not given the password.
-    /// `ffmpeg` does not know: it only sees its connection to the relay close.
+    /// The client does not know: it only sees its connection to the relay
+    /// close.
     pub fn trouble(&self) -> Option<String> {
         self.trouble
             .lock()
@@ -101,9 +106,9 @@ enum Trouble {
     Readable,
 }
 
-/// Looks for a login other than digest in what `ffmpeg` sends. `ffmpeg`
-/// writes `Authorization: Basic ...` or `Authorization: Digest ...`; it is
-/// on our side, so there is no need to expect tricks in the spelling.
+/// Looks for a login other than digest in what `retina` sends. That is
+/// `Authorization: Basic ...` or `Authorization: Digest ...`; it is on our
+/// side, so there is no need to expect tricks in the spelling.
 #[derive(Debug, Default)]
 struct LoginGuard {
     /// How much of [`Self::NAME`] the last bytes were.
@@ -134,10 +139,13 @@ impl LoginGuard {
 }
 
 /// Passes on both directions until both have ended or one breaks. How a
-/// connection ends is for `ffmpeg` to judge; only a readable password is
+/// connection ends is for the client to judge; only a readable password is
 /// an error.
-async fn exchange(client: TcpStream, camera: impl AsyncRead + AsyncWrite) -> Result<(), Trouble> {
-    let (mut from_client, mut to_client) = client.into_split();
+async fn exchange(
+    client: &mut TcpStream,
+    camera: impl AsyncRead + AsyncWrite,
+) -> Result<(), Trouble> {
+    let (mut from_client, mut to_client) = client.split();
     let (mut from_camera, mut to_camera) = split(camera);
     let up = async {
         let mut guard = LoginGuard::default();
@@ -156,7 +164,22 @@ async fn exchange(client: TcpStream, camera: impl AsyncRead + AsyncWrite) -> Res
         }
     };
     let down = async {
-        copy(&mut from_camera, &mut to_client).await?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        let (mut second, mut passed) = (Instant::now(), 0);
+        loop {
+            let read = from_camera.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            to_client.write_all(&buffer[..read]).await?;
+            passed += read;
+            if passed >= MAX_BYTES_PER_SECOND {
+                sleep_until(second + Duration::from_secs(1)).await;
+            }
+            if second.elapsed() >= Duration::from_secs(1) {
+                (second, passed) = (Instant::now(), 0);
+            }
+        }
         to_client.shutdown().await?;
         Ok(())
     };
@@ -167,7 +190,7 @@ async fn exchange(client: TcpStream, camera: impl AsyncRead + AsyncWrite) -> Res
 }
 
 /// Fails when the camera cannot be reached or wants a readable password.
-async fn pass_on(client: TcpStream, address: &str) -> Result<(), Trouble> {
+async fn pass_on(client: &mut TcpStream, address: &str) -> Result<(), Trouble> {
     let camera = connect(address).await?;
     let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
     let handshake = TlsConnector::from(tls_config()?).connect(name, camera);

@@ -1,7 +1,10 @@
-# Config used by the casita container (see compose.yaml).
+# Copied to /etc/casita/casita.toml by deploy/install.sh. After a change:
+# sudo systemctl restart casita
 read_only = true
-# The container gets its time zone from TZ in .env.
+# Time zone for times of day in automations. Default: the system's.
+# timezone = "Europe/Vienna"
 
+# --- Zigbee ---
 [mqtt]
 host = "127.0.0.1"
 port = 1883
@@ -10,6 +13,7 @@ username = "casita"
 [z2m]
 enabled = true
 base_topic = "zigbee2mqtt"
+# --- end ---
 
 # Somfy RTS shades through an ESPSomfy-RTS bridge (ESP32 + CC1101). Give the
 # bridge a fixed address in your router. id is the middle part of the entity
@@ -57,7 +61,7 @@ mdns = true
 # host = "192.168.1.50"
 
 [history]
-path = "/data/casita.db"
+path = "/var/lib/casita/casita.db"
 retention_days = 30
 
 [api]

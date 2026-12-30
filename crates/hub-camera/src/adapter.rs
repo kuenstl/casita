@@ -26,7 +26,8 @@ use crate::digest::Challenge;
 use crate::events::{Event, EventParser};
 use crate::live::{self, Lens};
 use crate::recording::{self, CameraRecorder, Visits};
-use crate::still::{StillError, VideoStream};
+use crate::still::{self, StillError};
+use crate::video::VideoStream;
 
 const ADAPTER: &str = "camera";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -194,6 +195,9 @@ pub struct CameraOptions {
     pub password: String,
     /// The program that cuts a picture from video; `ffmpeg` when empty.
     pub ffmpeg: String,
+    /// Where the pretend camera of the tests has its video.
+    #[doc(hidden)]
+    pub video_port: Option<u16>,
     /// Where video goes; nothing is recorded without.
     pub recordings: Option<Recordings>,
     /// Shortens every wait; for tests.
@@ -333,6 +337,8 @@ struct Follower {
     spec: CameraSpec,
     password: String,
     video: VideoStream,
+    /// `ffmpeg`, for pictures.
+    program: String,
     lenses: Vec<Lens>,
     /// The same lenses' small pictures, for viewers.
     small: Vec<Lens>,
@@ -408,8 +414,9 @@ impl Follower {
         self.last_notified = Some(now);
         if self.spec.protocol == Protocol::Dhip {
             // The app protocol hands out no pictures; the video does.
-            let (video, lens, notifier, name) = (
+            let (video, program, lens, notifier, name) = (
                 self.video.clone(),
+                self.program.clone(),
                 self.lenses.get(index as usize).cloned(),
                 self.notifier.clone(),
                 self.spec.name.clone(),
@@ -418,7 +425,7 @@ impl Follower {
             tokio::spawn(async move {
                 let picture = match lens {
                     Some(lens) => lens.picture().await,
-                    None => video.still(index.saturating_add(1)).await,
+                    None => still::still(&program, &video, index.saturating_add(1)).await,
                 };
                 match &picture {
                     Ok(_) => {}
@@ -631,14 +638,17 @@ impl CameraAdapter {
                 } else {
                     &options.ffmpeg
                 };
-                let video = VideoStream::new(ffmpeg, &spec.host, &spec.user, &options.password);
+                let mut video = VideoStream::new(&spec.host, &spec.user, &options.password);
+                if let Some(port) = options.video_port {
+                    video = video.with_port(port);
+                }
                 let lenses = match spec.protocol {
                     Protocol::Http => 0,
                     Protocol::Dhip => spec.lenses,
                 };
                 let lens = |channel| {
                     let name = format!("{} {channel}", spec.name);
-                    Lens::new(name, video.clone(), channel, live_timing)
+                    Lens::new(name, video.clone(), ffmpeg, channel, live_timing)
                 };
                 let lenses: Vec<Lens> = (1..=lenses).map(lens).collect();
                 let person = Sensor::new(&spec.id, "person");
@@ -651,7 +661,6 @@ impl CameraAdapter {
                     recorders.push(CameraRecorder {
                         name: spec.name.clone(),
                         camera: person.id.device().to_owned(),
-                        program: ffmpeg.to_owned(),
                         lenses: lenses.clone(),
                         visits: visits.clone(),
                         recordings: recordings.clone(),
@@ -667,6 +676,7 @@ impl CameraAdapter {
                     visits,
                     logged_in: watch::Sender::new(false),
                     video,
+                    program: ffmpeg.to_owned(),
                     no_ffmpeg_said: Arc::default(),
                     camera: Camera::with_silence_limit(
                         &spec.host,

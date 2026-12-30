@@ -41,6 +41,10 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
+      # The runner image ships shellcheck, too.
+      - name: Install script
+        run: shellcheck deploy/install.sh
+
       - name: Format
         run: cargo fmt --all --check
 

@@ -8,3 +8,4 @@
 /deploy/zigbee2mqtt/data/
 # Captures of --record: they say where you live.
 /recorded/
+/casita-data/

@@ -1,11 +1,10 @@
 //! Records video while a person is seen, from some seconds before until
 //! some seconds after. The video is what [`Lens`] keeps in memory anyway;
 //! every second, what is new there is written to a file. When it is
-//! complete, `ffmpeg` copies it into an MP4 with a proper beginning and
-//! length, without decoding it.
+//! complete, it is turned into an MP4 with one table of contents, in which
+//! a player can jump about.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use hub_core::entity::Timestamp;
@@ -17,14 +16,11 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
 use tracing::{info, warn};
 
 use crate::live::{Cursor, Lens};
-use crate::still::ffmpeg;
-
-/// `ffmpeg` only copies some megabytes.
-const FINISH_LIMIT: Duration = Duration::from_secs(120);
+use crate::mp4;
 
 /// How long things take; shortened by tests.
 #[derive(Debug, Clone, Copy)]
@@ -163,7 +159,6 @@ pub(crate) struct CameraRecorder {
     pub name: String,
     /// As in the entity ids.
     pub camera: String,
-    pub program: String,
     pub lenses: Vec<Lens>,
     pub visits: Visits,
     pub recordings: Recordings,
@@ -302,7 +297,7 @@ impl CameraRecorder {
 
     /// Makes the finished file in the background, then makes room.
     fn finish(&self, finishing: &mut JoinSet<()>, mut clip: Clip, path: PathBuf) {
-        let (program, camera) = (self.program.clone(), self.name.clone());
+        let camera = self.name.clone();
         let (recordings, status) = (self.recordings.clone(), self.status.clone());
         finishing.spawn(async move {
             let about = tokio::fs::metadata(&path).await;
@@ -320,14 +315,14 @@ impl CameraRecorder {
             // Not even one millisecond if the clock was set back.
             clip.length = Duration::from_millis(u64::try_from(length).unwrap_or(0));
             let done = path.with_file_name(clip.file_name(FINISHED));
-            match complete(&program, &path, &done).await {
+            match blocking(move || complete(&path, &done)).await {
                 Ok(None) => {
                     info!(%camera, lens = clip.lens, length = ?clip.length, "recorded");
                     status.up();
                 }
                 Ok(Some(problem)) => {
-                    warn!(%camera, lens = clip.lens, %problem, "ffmpeg could not finish a recording; it is kept as it is");
-                    status.down("ffmpeg could not finish a recording");
+                    warn!(%camera, lens = clip.lens, %problem, "a recording could not be finished; it is kept as it is");
+                    status.down("a recording could not be finished");
                 }
                 Err(err) => {
                     warn!(%camera, lens = clip.lens, %err, "recording not finished");
@@ -356,40 +351,22 @@ async fn append(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
     file.flush().await
 }
 
-/// Turns the pieces in `part` into the file `done`. If `ffmpeg` cannot, the
-/// pieces are kept as they are, because most players can make something of
-/// them, and what it said is returned.
-async fn complete(program: &str, part: &Path, done: &Path) -> std::io::Result<Option<String>> {
+/// Turns the pieces in `part` into the file `done`. If they are no use for
+/// that, they are kept as they are, because some players can make something
+/// of them, and the reason is returned.
+fn complete(part: &Path, done: &Path) -> std::io::Result<Option<String>> {
     let new = part.with_extension("new");
-    let copy = ffmpeg(program)
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "mp4", "-i"])
-        .arg(part)
-        .args(["-map", "0:v:0", "-c", "copy"])
-        // The table of contents first, so that playing starts at once.
-        .args(["-movflags", "+faststart", "-f", "mp4"])
-        .arg(&new)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    let problem = match timeout(FINISH_LIMIT, copy).await {
-        Ok(Ok(output)) if output.status.success() => None,
-        Ok(Ok(output)) => {
-            let said = String::from_utf8_lossy(&output.stderr);
-            let last = said.lines().last().unwrap_or("no reason given");
-            Some(last.chars().take(200).collect())
+    let pieces = std::fs::File::open(part)?;
+    if let Err(err) = mp4::finish(pieces, std::fs::File::create(&new)?) {
+        let _ = std::fs::remove_file(&new);
+        // Anything else may be over the next time.
+        if err.kind() != std::io::ErrorKind::InvalidData {
+            return Err(err);
         }
-        Ok(Err(err)) => Some(err.to_string()),
-        Err(_) => Some("it took too long".to_owned()),
-    };
-    if let Some(problem) = problem {
-        let _ = tokio::fs::remove_file(&new).await;
-        tokio::fs::rename(part, done).await?;
-        return Ok(Some(problem));
+        std::fs::rename(part, done)?;
+        return Ok(Some(err.to_string()));
     }
-    tokio::fs::rename(&new, done).await?;
-    tokio::fs::remove_file(part).await?;
+    std::fs::rename(&new, done)?;
+    std::fs::remove_file(part)?;
     Ok(None)
 }

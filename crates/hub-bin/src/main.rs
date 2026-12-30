@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use hub_api::{AppState, PushInfo};
 use hub_automation::{Engine, OfflineAlerts, SystemClock, parse_rules};
 use hub_camera::check;
-use hub_camera::still::VideoStream;
+use hub_camera::video::VideoStream;
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::automation::AutomationBoard;
 use hub_core::command::{CommandGate, CommandRouter};
@@ -47,8 +47,8 @@ Options:
                        Print a new key for CASITA_VAPID_PRIVATE_KEY and exit
       --check-camera [user@]host[:port]
                        Try a camera that speaks the app protocol: watch its
-                       events (port 37777) and video (port 554, needs
-                       ffmpeg) for about a minute and a half, say what was
+                       events (port 37777) and video (port 554) for
+                       about a minute and a half, say what was
                        seen and exit. Password from CASITA_CAMERA_PASSWORD
   -h, --help           Show this help
   -V, --version        Show version";
@@ -133,7 +133,8 @@ fn init_tracing(level: LogLevel) {
         .init();
 }
 
-/// Container health check: one plain HTTP request to our own API.
+/// Whether the hub is up: one plain HTTP request to our own API. The
+/// install script waits for it.
 fn healthcheck(config: &Config) -> Result<()> {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -157,7 +158,7 @@ fn healthcheck(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Resolves on SIGINT (Ctrl-C) or SIGTERM (`docker stop`).
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM (`systemctl stop`).
 async fn wait_for_signal() -> Result<&'static str> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
@@ -676,7 +677,7 @@ async fn main() -> ExitCode {
             };
             println!("Connecting to {host} as {user} ...");
             let say = |line: String| println!("{line}");
-            let video = VideoStream::new("ffmpeg", &host, &user, &password);
+            let video = VideoStream::new(&host, &user, &password);
             let plan = check::Plan::default();
             let verdict = check::check(&host, &video, &user, &password, plan, say).await;
             return if verdict.events && verdict.video {
