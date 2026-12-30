@@ -217,7 +217,8 @@ PASSWORDS
         rm -rf "$Z2M.new"
         install -d -o zigbee2mqtt -g zigbee2mqtt "$Z2M.new"
         # shellcheck disable=SC2016 # for the inner shell
-        runuser -u zigbee2mqtt -- env HOME="$Z2M.new/.home" PATH="$(dirname "$node"):$PATH" \
+        runuser -u zigbee2mqtt -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME \
+            -u XDG_STATE_HOME HOME="$Z2M.new/.home" PATH="$(dirname "$node"):$PATH" \
             COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=1 sh -euc '
                 # This account may not enter the folder the script was started in.
                 cd "$1"
