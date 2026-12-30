@@ -368,13 +368,12 @@ Short notes on design choices, newest last.
     over DHIP, and decoding H.264/H.265 in Rust would mean a large
     dependency. The user agreed to `ffmpeg` as an external program: the
     hub starts it once per detected person for one frame and stops it
-    after 12 seconds at the latest. No Rust dependency is added (tokio's
-    `process` feature only). Without `ffmpeg` the text still goes.
+    after 12 seconds at the latest. Without `ffmpeg` the text still goes.
 107. **The Docker image takes a static `ffmpeg` from
     `mwader/static-ffmpeg`.** The runtime image is distroless, so
     there is no package manager to install one with. This is a third
     party's build, pinned by digest (162); it makes the image larger.
-108. **The RTSP password is in `ffmpeg`'s command line.** `ffmpeg` takes
+108. (No longer: 166.) **The RTSP password is in `ffmpeg`'s command line.** `ffmpeg` takes
     the login only as part of the address. Inside the container nobody
     else can list processes; on a shared machine it could be read while
     the picture is taken. `ffmpeg`'s messages are stripped of it before
@@ -429,12 +428,12 @@ Short notes on design choices, newest last.
     it.** Port 554 of the real camera has failed once. `--check-camera`
     runs both main streams together, as a live view with recordings would,
     and says how long a stream stays away after a break.
-120. **The check reads the video through `ffmpeg`'s `framecrc` output.** One
+120. (No longer: 166.) **The check reads the video through `ffmpeg`'s `framecrc` output.** One
     line of text per frame gives codec, size, rate and key frames without
     decoding, and the Docker image has no `ffprobe`. A login the camera
     refuses is not tried again, on either port, because cameras lock
     accounts.
-121. **The hub puts TLS between `ffmpeg` and the camera itself.** The
+121. (Now for `retina`: 166.) **The hub puts TLS between `ffmpeg` and the camera itself.** The
     P5D-5F-PV takes video connections only over TLS but ignores requests for
     `rtsps://`, the only kind `ffmpeg` sends over TLS. A relay on 127.0.0.1,
     one per run of `ffmpeg`, avoids a patched `ffmpeg` and changing the
@@ -449,7 +448,7 @@ Short notes on design choices, newest last.
     view and recordings will use the same pieces. `lenses` says how many
     there are, rather than trying: a lens that does not exist looks like
     one that is broken.
-124. **The hub reads the MP4 pieces itself**, only as far as needed: where a
+124. (Now it writes them: 167.) **The hub reads the MP4 pieces itself**, only as far as needed: where a
     piece ends, whether it starts with a key frame, how many frames it has.
     A crate for that would be larger than the 50 lines.
 125. **Video connects only while the event connection is logged in.** That
@@ -465,7 +464,7 @@ Short notes on design choices, newest last.
 128. **The token for live video comes in the first message.** Browsers cannot
     set headers on a WebSocket, and addresses end up in logs. The hub does
     not connect to the camera for anyone before that.
-129. **`hev1` is relabelled `hvc1`** in the MP4's head, because Safari plays
+129. (No longer needed: 167.) **`hev1` is relabelled `hvc1`** in the MP4's head, because Safari plays
     only that. `ffmpeg` could do it, but not without knowing beforehand
     that the camera sends H.265.
 130. **The dashboard is light and quiet, without cards.** User's wish. One
@@ -563,7 +562,7 @@ Short notes on design choices, newest last.
 154. **What is recorded comes from the video kept in memory**, fetched once a
     second. So it begins before the person appeared, needs no second
     connection to the camera, and a slow disk does not hold up live video.
-155. **`ffmpeg` copies each finished recording once more**, without decoding.
+155. (Now the hub itself: 167.) **`ffmpeg` copies each finished recording once more**, without decoding.
     The pieces carry the time since the camera connected, so a player would
     show hours of nothing first. If that fails, the pieces are kept as they
     are.
@@ -589,7 +588,7 @@ Short notes on design choices, newest last.
     and each one costs the hub a task. When there are more, one that has
     never answered makes room; those that have answered stay. Announced
     names are not shown in `/status` until a device answers.
-161. **The relay refuses readable logins.** `ffmpeg` sends the password as it
+161. (Now for `retina`: 166.) **The relay refuses readable logins.** `ffmpeg` sends the password as it
     is to any camera that asks for HTTP "Basic", and has no option against
     it. The relay looks at what `ffmpeg` sends, not at what the camera asks:
     `ffmpeg` is on our side and writes it one way only.
@@ -600,3 +599,19 @@ Short notes on design choices, newest last.
 163. **The casita container runs without privileges and on a read-only file
     system**; only `/data` and `/tmp` can be written. Mosquitto and
     Zigbee2MQTT are left as their images want them.
+166. **Video comes over RTSP through the `retina` crate, no longer through
+    `ffmpeg`.** User's wish. `ffmpeg` is a large C program that read what
+    comes from the network, ran all the time once per lens, and had the
+    camera's password in its command line. Now it is only given one frame at
+    a time to make a picture of. `retina` is written for security cameras
+    and is maintained; it brings about 30 small crates. It speaks no TLS and
+    would answer "Basic" logins, so the relay stays, with its guard. The
+    relay also limits how much a camera may send, since the frames are now
+    put together in the hub's own memory.
+167. **The hub writes MP4 itself**: the pieces for live view and recordings,
+    and the finished recording with its table of contents. That is about 300
+    lines. The crates for it either cannot write pieces or do far more. A
+    finished recording is checked by reading it with `ffmpeg` by hand, and
+    in the tests by counting its frames.
+168. **A picture still needs `ffmpeg`.** It has to be decoded, and there is no
+    mature H.265 decoder in Rust.

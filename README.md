@@ -425,7 +425,7 @@ use up one of the camera's connections. The last lines are the result:
   a live view with recordings would need, then the small streams for 15
   seconds each. For each you get codec, size, how often a key frame comes
   and every interruption, with the camera's own words when it refuses. The
-  video is neither shown nor stored. This needs `ffmpeg`, see below.
+  video is neither shown nor stored.
 - Run it **once by day and once at night**: the picture changes with the
   light, and with it how much the camera has to send. To keep the output, add
   `| tee camera-night.txt`. It holds the camera's address and model, not
@@ -433,21 +433,19 @@ use up one of the camera's connections. The last lines are the result:
 
 - **The picture is cut from the video stream.** The app protocol hands
   out events, not stills. So the hub keeps each lens's video (port 554, the
-  main stream) running through `ffmpeg` and holds about the last 10 seconds
+  main stream) running and holds about the last 10 seconds
   in memory: 1 to 2 MB per lens with a P5D-5F-PV, never more than 32 MB,
-  nothing on disk. When a person is detected, `ffmpeg` turns the newest
-  frame into a picture 1280 wide. If the video is away at that moment, or
-  with `lenses = 0`, the camera is asked for a frame instead, which takes
-  two to three seconds. The Docker image brings `ffmpeg`
-  along; without Docker, install it (`sudo apt install ffmpeg`). Without
-  it the notification goes out as text.
-- **Video over TLS.** The P5D-5F-PV refuses unencrypted video. `ffmpeg`
-  cannot ask it for encrypted video in the way it wants, so the hub opens
-  a port on its own machine for `ffmpeg` and does the encryption itself.
-  Cameras without TLS are spoken to plainly. The camera's certificate is
-  not checked, because it is signed by the camera itself. The password goes
-  only to a camera that asks for a digest of it; one that wants it readable
-  (HTTP "Basic") gets no login, and the log says so.
+  nothing on disk. When a person is detected, the `ffmpeg` program turns the
+  newest frame into a picture 1280 wide. If the video is away at that moment,
+  or with `lenses = 0`, the camera is asked for a frame instead, which takes
+  two to three seconds. This picture is all `ffmpeg` is needed for: without
+  it the notification goes out as text, and live view and recordings work.
+- **Video over TLS.** The P5D-5F-PV refuses unencrypted video. The hub
+  encrypts it where the camera can, and speaks plainly to cameras without
+  TLS. The camera's certificate is not checked, because it is signed by the
+  camera itself. The password goes only to a camera that asks for a digest
+  of it; one that wants it readable (HTTP "Basic") gets no login, and the
+  log says so.
 - **Live pictures** are in the dashboard's "Kameras" tab, one to two
   seconds behind. They need the API token (Settings) and run only while the
   tab is visible. The large picture is H.265 (2880x1620); a browser that
@@ -456,10 +454,6 @@ use up one of the camera's connections. The last lines are the result:
   need iOS 17.1 or later.
 - **Recordings.** While a person is seen, the video of all lenses is
   recorded; see [Recordings](#recordings).
-- While `ffmpeg` runs, and that is now all the time, the camera's user
-  name and password are in its command line, visible to anyone who can list processes on the Pi (inside
-  the container: nobody else). It is kept out of the hub's log. The hub's
-  other secrets are not passed on to `ffmpeg`.
 - **Dahua does not describe this protocol.** It follows two open projects
   that speak it (the Home Assistant Dahua integration and DahuaConsole).
   It comes in two framings, and the hub tries both: the older binary

@@ -2,12 +2,14 @@
 //! in either framing (DHIP, or DVRIP with its binary login): login in two
 //! rounds, event subscription, keep-alive.
 
+mod pretend;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hub_camera::check::{Plan, Verdict, check};
 use hub_camera::dhip::{Frames, dvrip_hash, encode, encode_dvrip, password_hash};
-use hub_camera::still::VideoStream;
+use hub_camera::video::VideoStream;
 use hub_camera::{CameraAdapter, CameraOptions, CameraSpec, Protocol};
 use hub_core::entity::{EntityId, EntityState, Timestamp};
 use hub_core::notify::{Notification, Notifier};
@@ -16,6 +18,7 @@ use hub_core::shutdown::{self, ShutdownTrigger};
 use hub_core::status::{PartState, StatusBoard};
 use hub_core::store::StateStore;
 use hub_core::video::{CameraFeeds, Watched};
+use pretend::{Manner, VideoPort};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -51,6 +54,8 @@ struct Fake {
     /// The program to cut pictures with; none is installed otherwise.
     ffmpeg: Option<String>,
     recordings: Option<Recordings>,
+    /// How its video port behaves.
+    video: Manner,
     /// Lenses whose video runs all the time.
     lenses: u32,
     logins: u32,
@@ -273,6 +278,7 @@ async fn serve(mut socket: TcpStream, fake: Arc<Mutex<Fake>>, say: broadcast::Se
 
 struct Rig {
     host: String,
+    video: VideoPort,
     store: StateStore,
     board: StatusBoard,
     fake: Arc<Mutex<Fake>>,
@@ -293,6 +299,11 @@ impl Rig {
             .clone()
             .unwrap_or_else(|| "/nonexistent/ffmpeg".into());
         let (lenses, recordings) = (fake.lenses, fake.recordings.clone());
+        let video = VideoPort::open(Manner {
+            password: PASSWORD.into(),
+            ..fake.video.clone()
+        })
+        .await;
         let fake = Arc::new(Mutex::new(fake));
         let (say, _) = broadcast::channel(16);
         let server = {
@@ -321,6 +332,7 @@ impl Rig {
             password: password.into(),
             ffmpeg,
             recordings,
+            video_port: Some(video.port),
             fast: true,
         };
         let adapter = CameraAdapter::new(store.clone(), notifier, options, None)
@@ -331,6 +343,7 @@ impl Rig {
         let adapter = tokio::spawn(adapter.run(shutdown));
         Self {
             host,
+            video,
             store,
             board,
             fake,
@@ -421,65 +434,20 @@ async fn a_person_turns_the_sensor_on_and_notifies_without_a_picture() {
     rig.stop().await;
 }
 
-/// A stand-in for ffmpeg: notes how it was called and prints a JPEG.
+/// A stand-in for ffmpeg: keeps what it is given and prints a JPEG. Also the
+/// directory it is in.
 #[cfg(unix)]
-#[tokio::test]
-async fn the_picture_is_cut_from_the_video_stream() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!("casita-ffmpeg-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (program, called) = (dir.join("ffmpeg"), dir.join("called"));
-    std::fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\necho \"$@\" > '{}'\nprintf '\\377\\330\\377\\340pretend'\n",
-            called.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let fake = Fake {
-        ffmpeg: Some(program.display().to_string()),
-        ..Fake::default()
-    };
-    let mut rig = Rig::connected(fake).await;
-    // The second lens.
-    rig.events(json!([{ "Action": "Start", "Code": "SmartMotionHuman", "Index": 1 }]));
-    let note = rig.note().await;
-    assert_eq!(
-        note.picture_data.as_deref(),
-        Some(&b"\xff\xd8\xff\xe0pretend"[..])
-    );
-    let called = std::fs::read_to_string(&called).unwrap();
-    assert!(
-        called.contains("rtsp://admin:correct%20horse@127.0.0.1:")
-            && called.contains("/cam/realmonitor?channel=2&subtype=0"),
-        "{called}"
-    );
-    assert!(called.contains("-rtsp_transport tcp") && called.contains("-frames:v 1"));
-    rig.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A stand-in for ffmpeg that also copies video: it hands out `video.mp4`
-/// and goes on running, or cuts a picture from what it is given. Notes
-/// what it was asked for in `called`.
-#[cfg(unix)]
-fn pretend_ffmpeg(name: &str, video: &[u8]) -> (std::path::PathBuf, String) {
+fn pretend_ffmpeg(name: &str) -> (std::path::PathBuf, String) {
     let dir = std::env::temp_dir().join(format!("casita-live-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("video.mp4"), video).unwrap();
     let program = dir.join("ffmpeg");
     let script = format!(
-        "#!/bin/sh\ncd '{}'\ncase \"$*\" in\n\
-         *pipe:0*) echo \"cut $*\" >> called; cat > given.mp4; printf '\\377\\330\\377kept';;\n\
-         *frag_duration*) echo \"live $*\" >> called; cat video.mp4; exec sleep 5;;\n\
-         *) echo \"still $*\" >> called; printf '\\377\\330\\377asked';;\nesac",
+        "#!/bin/sh\ncd '{}'\necho \"$*\" >> called; cat > given; printf '\\377\\330\\377cut'",
         dir.display()
     );
-    // By another process, for the reason given at `run_check`.
+    // Written by another process: were this one to hold the file open while
+    // a test next to it starts a program, running it would fail as "busy".
     let written = std::process::Command::new("/bin/sh")
         .args([
             "-c",
@@ -494,59 +462,61 @@ fn pretend_ffmpeg(name: &str, video: &[u8]) -> (std::path::PathBuf, String) {
     (dir, program.display().to_string())
 }
 
-/// An MP4 as ffmpeg writes it to a pipe, with one piece of 7 frames.
 #[cfg(unix)]
-fn mp4() -> Vec<u8> {
-    let boxed = |name: &[u8; 4], content: &[u8]| {
-        [&(content.len() as u32 + 8).to_be_bytes()[..], name, content].concat()
-    };
-    let numbers = |all: &[u32]| -> Vec<u8> { all.iter().flat_map(|n| n.to_be_bytes()).collect() };
-    let settings = boxed(b"avcC", &[1, 0x4d, 0, 0x1e]);
-    let format = boxed(b"avc1", &[&[0; 78][..], &settings].concat());
-    let mut moov = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &format].concat();
-    for name in [b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
-        moov = boxed(name, &moov);
-    }
-    let track = [
-        boxed(b"tfhd", &numbers(&[0x2_0020, 1, 0x101_0000])),
-        boxed(b"trun", &numbers(&[0x5, 7, 0, 0x200_0000])),
-    ];
-    [
-        boxed(b"ftyp", b"iso5"),
-        moov,
-        boxed(b"moof", &boxed(b"traf", &track.concat())),
-        boxed(b"mdat", b"frames"),
-    ]
-    .concat()
+const JPEG: &[u8] = b"\xff\xd8\xffcut";
+
+/// How often `name` stands in an MP4.
+fn count(file: &[u8], name: &[u8; 4]) -> usize {
+    file.windows(4).filter(|bytes| bytes == name).count()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_camera_is_asked_for_a_picture_when_no_video_runs() {
+    let (dir, ffmpeg) = pretend_ffmpeg("asked");
+    let mut rig = Rig::connected(Fake {
+        ffmpeg: Some(ffmpeg),
+        ..Fake::default()
+    })
+    .await;
+    // The second lens.
+    rig.events(json!([{ "Action": "Start", "Code": "SmartMotionHuman", "Index": 1 }]));
+    assert_eq!(rig.note().await.picture_data.as_deref(), Some(JPEG));
+    assert_eq!(rig.video.asked("channel=2&subtype=0"), 1);
+    // One frame, and not a word about the camera or its password.
+    let called = std::fs::read_to_string(dir.join("called")).unwrap();
+    assert!(called.contains("select='gte(n,0)'"), "{called}");
+    assert!(
+        !called.contains("rtsp") && !called.contains("horse"),
+        "{called}"
+    );
+    let given = std::fs::read(dir.join("given")).unwrap();
+    assert_eq!((count(&given, b"moov"), count(&given, b"moof")), (1, 1));
+    rig.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn the_picture_is_cut_from_the_video_already_running() {
-    let (dir, ffmpeg) = pretend_ffmpeg("kept", &mp4());
+    let (dir, ffmpeg) = pretend_ffmpeg("kept");
     let mut rig = Rig::connected(Fake {
         ffmpeg: Some(ffmpeg),
         lenses: 2,
         ..Fake::default()
     })
     .await;
-    let calls = || std::fs::read_to_string(dir.join("called")).unwrap_or_default();
-    rig.until("both lenses", |_| calls().matches("live").count() >= 2)
-        .await;
-    // Until the video is through the pipe.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.until("both lenses", |rig| {
+        let up = |part: &hub_core::status::Part| part.state == PartState::Up;
+        rig.board.list().iter().filter(|part| up(part)).count() == 3
+    })
+    .await;
     rig.events(json!([{ "Action": "Start", "Code": "SmartMotionHuman", "Index": 1 }]));
-    let picture = rig.note().await.picture_data;
-    let calls = calls();
-    assert_eq!(
-        picture.as_deref(),
-        Some(&b"\xff\xd8\xffkept"[..]),
-        "{calls}"
-    );
-    assert!(calls.contains("channel=1&subtype=0") && calls.contains("channel=2&subtype=0"));
-    assert!(calls.contains("select='gte(n,6)'"), "{calls}");
-    assert!(!calls.contains("still"), "{calls}");
-    assert_eq!(std::fs::read(dir.join("given.mp4")).unwrap(), mp4());
+    assert_eq!(rig.note().await.picture_data.as_deref(), Some(JPEG));
+    // No connection but the two that ran anyway.
+    for lens in ["channel=1&subtype=0", "channel=2&subtype=0"] {
+        assert_eq!(rig.video.asked(lens), 1, "{lens}");
+    }
     let parts: Vec<_> = rig.board.list().into_iter().map(|p| p.name).collect();
     assert_eq!(
         parts,
@@ -556,43 +526,114 @@ async fn the_picture_is_cut_from_the_video_already_running() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `ffmpeg` that sends a piece of video ten times a second, and finishes a
-/// recording by copying it.
-#[cfg(unix)]
-fn recording_ffmpeg(name: &str) -> (std::path::PathBuf, String) {
-    let (dir, program) = pretend_ffmpeg(name, &mp4());
-    std::fs::write(dir.join("piece.mp4"), head_and_piece().1).unwrap();
-    let script = "#!/bin/sh\nd=$(dirname \"$0\")\ncase \"$*\" in\n\
-        *faststart*) for last; do :; done; while [ \"$1\" != -i ]; do shift; done; \
-            { printf finished; cat \"$2\"; } > \"$last\";;\n\
-        *pipe:0*) cat > /dev/null; printf '\\377\\330\\377kept';;\n\
-        *) cat \"$d/video.mp4\"; while [ ! -e \"$d/break\" ]; do sleep 0.1; cat \"$d/piece.mp4\"; done; rm \"$d/break\";;\n\
-        esac";
-    // In place, so that no other process can have it open for writing.
-    let written = std::process::Command::new("/bin/sh")
-        .args(["-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh"])
-        .args([script, &program])
-        .status()
-        .unwrap();
-    assert!(written.success());
-    (dir, program)
+/// And the hub joins in the middle, as with a camera that runs all the time.
+#[tokio::test]
+async fn a_format_that_comes_with_the_key_frame_is_waited_for() {
+    let rig = Rig::connected(Fake {
+        lenses: 1,
+        video: Manner {
+            format_in_frames: true,
+            ..Manner::default()
+        },
+        ..Fake::default()
+    })
+    .await;
+    let mut viewer = rig.feeds[0].lenses[0].large.watch();
+    let start = tokio::time::timeout(Duration::from_secs(3), viewer.next());
+    let Watched::Start { codec, .. } = start.await.expect("video") else {
+        panic!("a packet before the start");
+    };
+    assert_eq!(&*codec, "avc1.64001e");
+    assert_eq!(rig.video.asked("channel=1&subtype=0"), 1);
+    rig.stop().await;
 }
 
-/// [`mp4`] in two: what a player needs first, and the piece.
-#[cfg(unix)]
-fn head_and_piece() -> (Vec<u8>, Vec<u8>) {
-    let mut head = mp4();
-    let name = head.windows(4).position(|bytes| bytes == b"moof").unwrap();
-    let piece = head.split_off(name - 4);
-    (head, piece)
+#[tokio::test]
+async fn video_that_does_not_begin_is_tried_again() {
+    let rig = Rig::connected(Fake {
+        lenses: 1,
+        video: Manner {
+            silent: true,
+            ..Manner::default()
+        },
+        ..Fake::default()
+    })
+    .await;
+    rig.until("a second attempt", |rig| {
+        rig.video.asked("channel=1&subtype=0") >= 2
+    })
+    .await;
+    let problem = rig.board.list().remove(1).last_problem.unwrap();
+    assert!(
+        problem.message.contains("never began"),
+        "{}",
+        problem.message
+    );
+    rig.stop().await;
 }
 
-#[cfg(unix)]
+/// Whoever poses as the camera could simply ask for it.
+#[tokio::test]
+async fn the_password_is_not_sent_in_readable_form() {
+    let rig = Rig::connected(Fake {
+        lenses: 1,
+        video: Manner {
+            basic: true,
+            ..Manner::default()
+        },
+        ..Fake::default()
+    })
+    .await;
+    let problem = |rig: &Rig| rig.board.list().remove(1).last_problem;
+    rig.until("the refusal", |rig| problem(rig).is_some()).await;
+    let problem = problem(&rig).unwrap().message;
+    assert!(problem.contains("readable form"), "{problem}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rig.video.seen.lock().unwrap().logins.is_empty());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn video_is_not_tried_over_and_over_with_a_password_it_refuses() {
+    let rig = Rig::connected(Fake {
+        lenses: 1,
+        ..Fake::default()
+    })
+    .await;
+    rig.video.manner.lock().unwrap().password = "another".into();
+    rig.video.hang_up();
+    let refused = |rig: &Rig| rig.board.list().remove(1).last_problem;
+    rig.until("the refusal", |rig| {
+        refused(rig).is_some_and(|problem| problem.message.contains("refuses"))
+    })
+    .await;
+    let logins = || rig.video.seen.lock().unwrap().logins.len();
+    let before = logins();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(logins(), before);
+    rig.stop().await;
+}
+
+/// A directory for recordings, and the shelf in it.
+fn shelf(name: &str) -> (std::path::PathBuf, Recordings) {
+    let dir = std::env::temp_dir().join(format!("casita-shelf-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shelf = Recordings::new(&dir, Duration::from_secs(3600), 1 << 30);
+    (dir, shelf)
+}
+
+/// The number of frames a finished recording lists.
+fn frames(file: &[u8]) -> u32 {
+    assert_eq!((count(file, b"moov"), count(file, b"moof")), (1, 0));
+    let at = file.windows(4).position(|bytes| bytes == b"stsz").unwrap() + 12;
+    u32::from_be_bytes(file[at..at + 4].try_into().unwrap())
+}
+
 #[tokio::test]
 async fn video_is_recorded_while_a_person_is_there() {
-    let (dir, ffmpeg) = recording_ffmpeg("record");
-    let shelf = Recordings::new(&dir, Duration::from_secs(3600), 1 << 30);
-    // Left behind when the hub was stopped.
+    let (dir, shelf) = shelf("record");
+    // Left behind when the hub was stopped, and no video at all.
     let left = Clip {
         start: Timestamp(Timestamp::now().millis() - 60_000),
         length: Duration::ZERO,
@@ -608,7 +649,6 @@ async fn video_is_recorded_while_a_person_is_there() {
     };
     std::fs::write(dir.join(empty.file_name("part")), "").unwrap();
     let mut rig = Rig::connected(Fake {
-        ffmpeg: Some(ffmpeg),
         lenses: 2,
         recordings: Some(shelf.clone()),
         ..Fake::default()
@@ -620,10 +660,10 @@ async fn video_is_recorded_while_a_person_is_there() {
         let path = shelf.find(id, lens).unwrap().unwrap();
         std::fs::read(path).unwrap()
     };
-    assert_eq!(file(&left.id, 1), b"finishedcut short");
+    assert_eq!(file(&left.id, 1), b"cut short");
 
     // Some video from before.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(shelf.list().unwrap().len(), 1);
     rig.events(human("Start"));
     let id = rig.note().await.recording.expect("the recording's id");
@@ -647,14 +687,9 @@ async fn video_is_recorded_while_a_person_is_there() {
         (2, &id, "door")
     );
     for lens in [1, 2] {
-        let video = file(&id, lens);
-        let video = video.strip_prefix(b"finished").unwrap();
-        let (head, piece) = head_and_piece();
-        let pieces = video.strip_prefix(&head[..]).unwrap();
-        // From before, during and after, and nothing cut in half.
-        assert!(pieces.chunks(piece.len()).all(|bytes| bytes == piece));
-        let pieces = pieces.len() / piece.len();
-        assert!((7..=20).contains(&pieces), "{pieces}");
+        // From before, during and after: about 1.2 seconds, 20 a second.
+        let frames = frames(&file(&id, lens));
+        assert!((16..=44).contains(&frames), "{frames}");
     }
     assert!(shelf.unfinished("door").unwrap().is_empty());
 
@@ -669,16 +704,26 @@ async fn video_is_recorded_while_a_person_is_there() {
     let left = shelf.unfinished("door").unwrap();
     assert!(left.iter().all(|(clip, _)| clip.id == next));
     assert_eq!((left.len(), shelf.list().unwrap().len()), (2, 2));
+    let rig = Rig::connected(Fake {
+        lenses: 1,
+        recordings: Some(shelf.clone()),
+        ..Fake::default()
+    })
+    .await;
+    rig.until("the next start", |_| shelf.list().unwrap().len() == 3)
+        .await;
+    rig.until("both lenses", |_| shelf.find(&next, 2).unwrap().is_some())
+        .await;
+    assert!(frames(&file(&next, 1)) > 4);
+    rig.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn trouble_with_recording_is_reported_and_nothing_else_suffers() {
-    let (dir, ffmpeg) = recording_ffmpeg("trouble");
+    let (dir, _) = shelf("trouble");
     let shelf = Recordings::new(&dir.join("shelf"), Duration::from_secs(3600), 1 << 30);
     let mut rig = Rig::connected(Fake {
-        ffmpeg: Some(ffmpeg),
         lenses: 1,
         recordings: Some(shelf.clone()),
         ..Fake::default()
@@ -689,12 +734,12 @@ async fn trouble_with_recording_is_reported_and_nothing_else_suffers() {
         let part = parts.iter().find(|part| part.name == "recordings");
         part.unwrap().state
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     // The directory is missing, as a disk that is not plugged in.
     rig.events(human("Start"));
     rig.until("the trouble", |rig| state(rig) == PartState::Down)
         .await;
-    assert!(rig.note().await.picture_data.is_some());
+    rig.note().await;
     rig.events(human("Stop"));
 
     std::fs::create_dir(shelf.dir()).unwrap();
@@ -709,19 +754,16 @@ async fn trouble_with_recording_is_reported_and_nothing_else_suffers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_long_visit_or_a_break_goes_on_in_a_new_file() {
-    let (dir, ffmpeg) = recording_ffmpeg("long");
-    let shelf = Recordings::new(&dir, Duration::from_secs(3600), 1 << 30);
+    let (dir, shelf) = shelf("long");
     let mut rig = Rig::connected(Fake {
-        ffmpeg: Some(ffmpeg),
         lenses: 1,
         recordings: Some(shelf.clone()),
         ..Fake::default()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     rig.events(human("Start"));
     let first = rig.note().await.recording.unwrap();
     // 2 seconds are the most here.
@@ -729,7 +771,7 @@ async fn a_long_visit_or_a_break_goes_on_in_a_new_file() {
         .await;
     assert_eq!(shelf.list().unwrap()[0].id, first);
     // The camera's video breaks off and comes back.
-    std::fs::write(dir.join("break"), "").unwrap();
+    rig.video.hang_up();
     rig.until("the part before the break", |_| {
         shelf.list().unwrap().len() == 2
     })
@@ -743,21 +785,19 @@ async fn a_long_visit_or_a_break_goes_on_in_a_new_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn the_small_picture_runs_only_for_viewers() {
-    let (dir, ffmpeg) = pretend_ffmpeg("small", &mp4());
     let rig = Rig::connected(Fake {
-        ffmpeg: Some(ffmpeg),
         lenses: 1,
         ..Fake::default()
     })
     .await;
-    let calls = || std::fs::read_to_string(dir.join("called")).unwrap_or_default();
-    rig.until("the large picture", |_| calls().contains("subtype=0"))
-        .await;
+    rig.until("the large picture", |rig| {
+        rig.video.asked("channel=1&subtype=0") == 1
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!calls().contains("subtype=1"));
+    assert_eq!(rig.video.asked("channel=1&subtype=1"), 0);
     assert_eq!((rig.feeds.len(), rig.feeds[0].id.as_str()), (1, "door"));
 
     let mut viewer = rig.feeds[0].lenses[0].small.watch();
@@ -769,46 +809,22 @@ async fn the_small_picture_runs_only_for_viewers() {
     let Watched::Start { codec, init } = next().await else {
         panic!("a packet before the start");
     };
-    assert_eq!(&*codec, "avc1.4d001e");
+    assert_eq!(&*codec, "avc1.64001e");
+    assert_eq!(count(&init, b"moov"), 1);
     let Watched::Packet(piece) = next().await else {
         panic!("no packet");
     };
-    assert_eq!([init, piece].concat(), mp4());
-    assert!(calls().contains("subtype=1"));
+    assert_eq!(count(&piece, b"moof"), 1);
+    assert_eq!(rig.video.asked("channel=1&subtype=1"), 1);
     rig.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn without_running_video_the_camera_is_asked_for_a_picture() {
-    let (dir, ffmpeg) = pretend_ffmpeg("away", b"");
-    let mut rig = Rig::connected(Fake {
-        ffmpeg: Some(ffmpeg),
-        lenses: 1,
-        ..Fake::default()
-    })
-    .await;
-    rig.events(human("Start"));
-    let picture = rig.note().await.picture_data;
-    assert_eq!(picture.as_deref(), Some(&b"\xff\xd8\xffasked"[..]));
-    // Video that never begins is given up and tried again.
-    let calls = || std::fs::read_to_string(dir.join("called")).unwrap_or_default();
-    rig.until("a second attempt", |_| calls().matches("live").count() >= 2)
-        .await;
-    rig.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn video_does_not_use_a_password_the_camera_refuses() {
-    let (dir, ffmpeg) = pretend_ffmpeg("refused", &mp4());
+async fn video_waits_until_the_camera_has_taken_the_password() {
     let rig = Rig::start(
         "wrong",
         Fake {
             dvrip: true,
-            ffmpeg: Some(ffmpeg),
             lenses: 2,
             ..Fake::default()
         },
@@ -817,9 +833,8 @@ async fn video_does_not_use_a_password_the_camera_refuses() {
     rig.until("a refusal", |rig| rig.fake.lock().unwrap().refused >= 1)
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!dir.join("called").exists());
+    assert!(rig.video.seen.lock().unwrap().logins.is_empty());
     rig.stop().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -980,38 +995,16 @@ async fn a_wrong_password_over_dvrip_is_not_tried_over_and_over() {
     rig.stop().await;
 }
 
-/// Runs `--check-camera` with a shell script in place of ffmpeg. The
-/// script finds the stream's address in `$url`.
-#[cfg(unix)]
-async fn run_check(name: &str, password: &str, script: &str) -> (Verdict, Vec<String>, u32) {
-    let dir = std::env::temp_dir().join(format!("casita-check-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let program = dir.join("ffmpeg");
-    // Written by another process: were this one to hold the file open while
-    // a test next to it starts a program, running it would fail as "busy".
-    let written = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            "printf '%s\\n' \"$1\" > \"$2\" && chmod +x \"$2\"",
-            "sh",
-        ])
-        .arg(format!(
-            "#!/bin/sh\nfor a in \"$@\"; do case $a in rtsp:*) url=$a;; esac; done\n\
-             echo \"$url\" >> '{}'\n{script}",
-            dir.join("called").display()
-        ))
-        .arg(&program)
-        .status()
-        .unwrap();
-    assert!(written.success());
-
+/// Runs `--check-camera`. Also returns how often video was asked for.
+async fn run_check(password: &str, manner: Manner) -> (Verdict, Vec<String>, usize) {
     let rig = Rig::connected(Fake {
         dvrip: true,
+        video: manner,
         ..Fake::default()
     })
     .await;
     let host = rig.host.clone();
-    let video = VideoStream::new(program.to_str().unwrap(), &host, USER, password);
+    let video = VideoStream::new(&host, USER, password).with_port(rig.video.port);
     let plan = Plan {
         watch: Duration::from_millis(1200),
         glance: Duration::from_millis(300),
@@ -1038,33 +1031,23 @@ async fn run_check(name: &str, password: &str, script: &str) -> (Verdict, Vec<St
             run.await
         }
     };
+    let asked = rig.video.seen.lock().unwrap().asked.len();
     rig.stop().await;
-    let calls = std::fs::read_to_string(dir.join("called")).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
     let said = said.into_inner().unwrap();
     assert!(
         !said.iter().any(|line| line.contains("correct")),
         "the password was printed: {said:#?}"
     );
-    (verdict, said, calls.lines().count() as u32)
+    (verdict, said, asked)
 }
 
-/// Prints frames as ffmpeg's framecrc does, 20 a second.
-#[cfg(unix)]
-const FRAMES: &str = "echo '#tb 0: 1/20'; echo '#codec_id 0: hevc'; echo '#dimensions 0: 64x48'
-i=0; while [ $i -lt ${count:-1000} ]; do
-if [ $((i % 10)) = 0 ]; then echo \"0, $i, $i, 1, 900, 0x1\"; else echo \"0, $i, $i, 1, 90, 0x1, F=0x0\"; fi
-i=$((i + 1)); sleep 0.05; done";
-
-#[cfg(unix)]
 fn has(said: &[String], text: &str) -> bool {
     said.iter().any(|line| line.contains(text))
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn the_check_reports_a_person_and_steady_video() {
-    let (verdict, said, calls) = run_check("good", PASSWORD, FRAMES).await;
+    let (verdict, said, asked) = run_check(PASSWORD, Manner::default()).await;
     assert_eq!(
         verdict,
         Verdict {
@@ -1075,22 +1058,29 @@ async fn the_check_reports_a_person_and_steady_video() {
     );
     assert!(has(&said, "a person was reported 1 times"), "{said:#?}");
     assert!(
-        has(&said, "Video 2 (main): H.265 64x48, sound: none"),
+        has(&said, "Video 2 (main): H.264 704x480, sound: pcma"),
         "{said:#?}"
     );
-    assert!(has(&said, "key frame every 0.5 s"), "{said:#?}");
+    // 20, give or take the last one.
+    assert!(
+        ["20", "21", "22"]
+            .iter()
+            .any(|n| has(&said, &format!("{n} pictures/s"))),
+        "{said:#?}"
+    );
+    assert!(has(&said, "key frame every 0.2 s"), "{said:#?}");
     // Both main and both sub streams, each once.
-    assert_eq!(calls, 4, "{said:#?}");
+    assert_eq!(asked, 4, "{said:#?}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn the_check_notices_a_stream_that_breaks_and_a_lens_that_is_missing() {
-    let script = format!(
-        "case $url in *channel=2*) echo \"[rtsp @ 0x1] [error] method DESCRIBE failed: 404 Not Found\" >&2; \
-         echo \"[error] Error opening input file $url.\" >&2; exit 1;; esac\ncount=8\n{FRAMES}"
-    );
-    let (verdict, said, _) = run_check("broken", PASSWORD, &script).await;
+    let manner = Manner {
+        lenses: 1,
+        frames: 8,
+        ..Manner::default()
+    };
+    let (verdict, said, _) = run_check(PASSWORD, manner).await;
     assert_eq!((verdict.events, verdict.video), (true, false), "{said:#?}");
     assert!(
         has(&said, "Video 1 (main): the camera ended the video"),
@@ -1099,30 +1089,56 @@ async fn the_check_notices_a_stream_that_breaks_and_a_lens_that_is_missing() {
     assert!(has(&said, "INTERRUPTED"), "{said:#?}");
     assert!(has(&said, "away for up to"), "{said:#?}");
     assert!(
+        has(&said, "Video 2 (main): the camera answers 404"),
+        "{said:#?}"
+    );
+    assert!(
         has(&said, "Video 2 (main): given up after 3 attempts"),
         "{said:#?}"
     );
     assert!(!has(&said, "Video 2 (sub)"), "{said:#?}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn the_check_notices_silence() {
-    let (verdict, said, _) = run_check("silent", PASSWORD, "exec sleep 5").await;
+    let manner = Manner {
+        silent: true,
+        ..Manner::default()
+    };
+    let (verdict, said, _) = run_check(PASSWORD, manner).await;
     assert_eq!((verdict.events, verdict.video), (true, false), "{said:#?}");
     assert!(has(&said, "never began"), "{said:#?}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_wrong_password_is_tried_once_and_never_on_the_video() {
-    let (verdict, said, calls) = run_check("wrong", "incorrect", FRAMES).await;
+    let (verdict, said, asked) = run_check("incorrect", Manner::default()).await;
     assert_eq!(verdict, Verdict::default());
-    assert_eq!(calls, 0, "{said:#?}");
+    assert_eq!(asked, 0, "{said:#?}");
+}
 
-    // Right for the app protocol but refused for video: no second try.
-    let refuse = "echo '[in#0 @ 0x1] [error] Server returned 401 Unauthorized' >&2; exit 1";
-    let (verdict, said, calls) = run_check("refused", PASSWORD, refuse).await;
-    assert_eq!((verdict.events, verdict.video), (true, false), "{said:#?}");
-    assert!(calls <= 2, "{said:#?}");
+/// Right for the app protocol but refused for video: no second try.
+#[tokio::test]
+async fn the_check_stops_when_video_refuses_the_password() {
+    let rig = Rig::connected(Fake {
+        dvrip: true,
+        ..Fake::default()
+    })
+    .await;
+    rig.video.manner.lock().unwrap().password = "another".into();
+    let video = VideoStream::new(&rig.host, USER, PASSWORD).with_port(rig.video.port);
+    let plan = Plan {
+        watch: Duration::from_millis(600),
+        glance: Duration::from_millis(100),
+        stall: Duration::from_millis(400),
+        pause: Duration::from_millis(20),
+        stagger: Duration::from_millis(200),
+    };
+    let said = Mutex::new(Vec::new());
+    let say = |line: String| said.lock().unwrap().push(line);
+    let verdict = check(&rig.host, &video, USER, PASSWORD, plan, say).await;
+    assert_eq!((verdict.events, verdict.video), (true, false));
+    assert_eq!(rig.video.seen.lock().unwrap().logins.len(), 1);
+    assert!(has(&said.into_inner().unwrap(), "refuses the user name"));
+    rig.stop().await;
 }

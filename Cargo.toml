@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.96"
 publish = false
 
 [workspace.dependencies]
@@ -32,6 +32,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 mdns-sd = "0.23"
 # HTTPS to the push services and the weather service.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# Speaks RTSP to cameras.
+retina = "0.4.23"
 # TLS to cameras' video port; what reqwest uses anyway.
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # Pinned to 0.25.x on purpose; no TLS because the broker is local.
