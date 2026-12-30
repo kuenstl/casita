@@ -371,9 +371,9 @@ Short notes on design choices, newest last.
     after 12 seconds at the latest. No Rust dependency is added (tokio's
     `process` feature only). Without `ffmpeg` the text still goes.
 107. **The Docker image takes a static `ffmpeg` from
-    `mwader/static-ffmpeg:7.1.1`.** The runtime image is distroless, so
+    `mwader/static-ffmpeg`.** The runtime image is distroless, so
     there is no package manager to install one with. This is a third
-    party's build, pinned by version; it makes the image larger.
+    party's build, pinned by digest (162); it makes the image larger.
 108. **The RTSP password is in `ffmpeg`'s command line.** `ffmpeg` takes
     the login only as part of the address. Inside the container nobody
     else can list processes; on a shared machine it could be read while
@@ -442,7 +442,7 @@ Short notes on design choices, newest last.
     When the camera does not speak TLS, the relay goes on in plain RTSP.
 122. **The camera's certificate is not checked.** It is signed by the camera
     itself. Someone in the home network could pose as the camera, as with
-    plain RTSP; the password is sent only as a digest.
+    plain RTSP; the password is sent only as a digest (161).
 123. **Each lens's video runs all the time**, in pieces of half a second that
     `ffmpeg` copies without decoding. The picture for a notification then
     shows the moment of the event and does not wait for a connection. Live
@@ -578,3 +578,25 @@ Short notes on design choices, newest last.
     audit log and error messages stay the same and the API needs no second
     way to reach a device. Groups are separate from rooms because a floor
     spans several rooms, and a cover may be in more than one group.
+159. **A listed Shelly owns its id.** An announcement can carry any id, so an
+    impostor could take the place of a real device and get its commands. A
+    listed device now takes its id from an announced one, also while that is
+    connected, and keeps it while it is away. The price: one whose address
+    changes is no longer found by its announcement. Ids are compared as they
+    stand in entity ids; before, another spelling passed for another device.
+    Devices that are not listed can still be impersonated.
+160. **At most 128 announced Shellys are followed.** Announcing costs nothing
+    and each one costs the hub a task. When there are more, one that has
+    never answered makes room; those that have answered stay. Announced
+    names are not shown in `/status` until a device answers.
+161. **The relay refuses readable logins.** `ffmpeg` sends the password as it
+    is to any camera that asks for HTTP "Basic", and has no option against
+    it. The relay looks at what `ffmpeg` sends, not at what the camera asks:
+    `ffmpeg` is on our side and writes it one way only.
+162. **`ffmpeg` is pinned by digest and gets no secrets.** It reads what comes
+    from the network. Its environment is empty but for `PATH`. That keeps
+    the secrets out of its hands, not out of reach of somebody who has taken
+    it over: it runs as the same user as the hub.
+163. **The casita container runs without privileges and on a read-only file
+    system**; only `/data` and `/tmp` can be written. Mosquitto and
+    Zigbee2MQTT are left as their images want them.

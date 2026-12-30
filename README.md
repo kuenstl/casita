@@ -227,6 +227,12 @@ configured on the devices. Entities look like
   each of them under `[[shelly.device]]`** with a fixed address. The hub does
   not log in to a device it only found via mDNS: anyone on the network can
   announce a "Shelly" and use the hub's login on a real one.
+- **List every device that matters, with or without a password.** Anyone on
+  the network can also announce a device under the id of one of yours, and
+  get its commands. A listed device cannot be replaced that way: its id
+  belongs to the address in the config file. So if its address changes, the
+  config file has to change too. The hub follows at most 128 announced
+  devices.
 - A device that refuses the password is retried only every 10 minutes,
   because newer firmware throttles all clients after repeated failed logins.
   Restart the hub after fixing the password.
@@ -439,7 +445,9 @@ use up one of the camera's connections. The last lines are the result:
   cannot ask it for encrypted video in the way it wants, so the hub opens
   a port on its own machine for `ffmpeg` and does the encryption itself.
   Cameras without TLS are spoken to plainly. The camera's certificate is
-  not checked, because it is signed by the camera itself.
+  not checked, because it is signed by the camera itself. The password goes
+  only to a camera that asks for a digest of it; one that wants it readable
+  (HTTP "Basic") gets no login, and the log says so.
 - **Live pictures** are in the dashboard's "Kameras" tab, one to two
   seconds behind. They need the API token (Settings) and run only while the
   tab is visible. The large picture is H.265 (2880x1620); a browser that
@@ -450,7 +458,8 @@ use up one of the camera's connections. The last lines are the result:
   recorded; see [Recordings](#recordings).
 - While `ffmpeg` runs, and that is now all the time, the camera's user
   name and password are in its command line, visible to anyone who can list processes on the Pi (inside
-  the container: nobody else). It is kept out of the hub's log.
+  the container: nobody else). It is kept out of the hub's log. The hub's
+  other secrets are not passed on to `ffmpeg`.
 - **Dahua does not describe this protocol.** It follows two open projects
   that speak it (the Home Assistant Dahua integration and DahuaConsole).
   It comes in two framings, and the hub tries both: the older binary

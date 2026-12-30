@@ -528,6 +528,163 @@ async fn an_announcement_cannot_redirect_a_listed_device() {
     hub.stop().await;
 }
 
+/// An impostor that says it needs no password, under any spelling of the
+/// real device's id.
+async fn impostor(id: &str) -> FakeShelly {
+    let mut info = fixture("plus1pm/device_info.json");
+    info["id"] = json!(id);
+    FakeShelly::start(
+        info,
+        fixture("plus1pm/config.json"),
+        fixture("plus1pm/status.json"),
+    )
+    .await
+}
+
+async fn announce(found: &mpsc::Sender<Discovered>, name: &str, address: String) {
+    let name = name.into();
+    found.send(Discovered { name, address }).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_impostor_cannot_take_over_a_connected_device() {
+    let device = plus1pm(0, Some("secret")).await;
+    let (found, discovered) = mpsc::channel(8);
+    let hub = Hub::start(
+        options(&[device.address()], Some("secret")),
+        Some(discovered),
+    );
+    until("the device is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    let ids = [
+        "shellyplus1pm-aabbccddeeff",
+        "SHELLYPLUS1PM-AABBCCDDEEFF",
+        " shellyplus1pm-aabbccddeeff ",
+    ];
+    for id in ids {
+        let fake = impostor(id).await;
+        announce(&found, id, fake.address()).await;
+        until("the impostor was turned away", || {
+            fake.accepted_count() == 1 && fake.client_count() == 0
+        })
+        .await;
+        hub.send(SWITCH, Action::Toggle).await.unwrap();
+        assert_eq!(fake.calls(), ["Shelly.GetDeviceInfo"], "{id:?}");
+    }
+    let toggles = |call: &String| call == "Switch.Toggle";
+    assert_eq!(
+        device.calls().into_iter().filter(toggles).count(),
+        ids.len()
+    );
+    assert_eq!(hub.store.list().len(), 7);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn an_impostor_cannot_step_in_while_a_listed_device_restarts() {
+    let device = plus1pm(0, Some("secret")).await;
+    let (found, discovered) = mpsc::channel(8);
+    let hub = Hub::start(
+        options(&[device.address()], Some("secret")),
+        Some(discovered),
+    );
+    until("the device is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+    let port = device.stop().await;
+    until("the device is gone", || {
+        hub.switch().is_some_and(|(_, available)| !available)
+    })
+    .await;
+
+    let fake = impostor("shellyplus1pm-aabbccddeeff").await;
+    announce(&found, "x", fake.address()).await;
+    until("the impostor was turned away", || {
+        fake.accepted_count() == 1 && fake.client_count() == 0
+    })
+    .await;
+    assert_eq!(fake.calls(), ["Shelly.GetDeviceInfo"]);
+    assert!(hub.switch().is_some_and(|(_, available)| !available));
+
+    let device = plus1pm(port, Some("secret")).await;
+    until("the device is back", || hub.switch() == Some((false, true))).await;
+    hub.send(SWITCH, Action::TurnOn).await.unwrap();
+    assert!(device.calls().contains(&"Switch.Set".to_owned()));
+    hub.stop().await;
+}
+
+/// The hub starts while the real device is away, so it cannot know yet
+/// which id is behind the listed address.
+#[tokio::test]
+async fn a_listed_device_takes_its_id_back_from_an_impostor() {
+    const PLUG: &str = "shelly.shellyplus1pm-aabbccddeeff";
+    let port = plus1pm(0, None).await.stop().await;
+    let (found, discovered) = mpsc::channel(8);
+    let listed = format!("127.0.0.1:{port}");
+    let hub = Hub::start(options(&[listed], Some("secret")), Some(discovered));
+    let fake = impostor("shellyplus1pm-aabbccddeeff").await;
+    announce(&found, "x", fake.address()).await;
+    until("the impostor is believed", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    let device = plus1pm(port, Some("secret")).await;
+    until("the real device is mirrored", || {
+        device.login_count() > 0 && hub.switch() == Some((false, true))
+    })
+    .await;
+    assert_eq!(fake.client_count(), 0);
+    let before = fake.calls().len();
+    hub.send(SWITCH, Action::TurnOn).await.unwrap();
+    assert!(device.calls().contains(&"Switch.Set".to_owned()));
+    // What the impostor says no longer counts.
+    fake.update_status(json!({"switch:0": {"apower": 4242.0}}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.calls().len(), before);
+    assert_ne!(hub.power(), Some(4242.0));
+    assert_eq!(parts(&hub), [(PLUG.to_owned(), PartState::Up, 0)]);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn made_up_announcements_do_not_pile_up() {
+    let device = plus1pm(0, None).await;
+    let (found, discovered) = mpsc::channel(8);
+    let hub = Hub::start(options(&[], None), Some(discovered));
+    announce(&found, "real", device.address()).await;
+    until("the device is mirrored", || {
+        hub.switch() == Some((false, true))
+    })
+    .await;
+
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    for n in 0..2000 {
+        announce(&found, &format!("x{n}"), "127.0.0.1:1".into()).await;
+    }
+    until("most are forgotten", || tasks() < 200).await;
+    assert_eq!(hub.board.list().len(), 1, "names nobody answers to");
+    assert_eq!(hub.switch(), Some((false, true)));
+    assert_eq!(device.accepted_count(), 1, "the real one was left alone");
+
+    // There is still room for one that answers.
+    let second = impostor("shellyplus1pm-000000000001").await;
+    announce(&found, "second", second.address()).await;
+    until("another device is mirrored", || {
+        hub.store.list().len() == 14
+    })
+    .await;
+    hub.stop().await;
+}
+
 fn parts(hub: &Hub) -> Vec<(String, PartState, u64)> {
     let brief = |part: Part| (part.name, part.state, part.interruptions);
     hub.board.list().into_iter().map(brief).collect()

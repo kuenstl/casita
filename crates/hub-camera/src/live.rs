@@ -12,13 +12,12 @@ use hub_core::shutdown::Shutdown;
 use hub_core::status::Reporter;
 use hub_core::video::{Feed, Packet};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::mp4::{Cutter, Init, NotMp4, Part, Piece};
-use crate::still::{StillError, VideoStream};
+use crate::still::{StillError, VideoStream, ffmpeg};
 
 /// How much video is kept, at least, once that much has arrived.
 const KEEP: Duration = Duration::from_secs(10);
@@ -334,7 +333,7 @@ impl Lens {
             Err(err) => return Broken::Start(err.kind()),
         };
         let url = self.video.url(relay.port(), self.channel, self.subtype);
-        let child = Command::new(self.video.program())
+        let child = ffmpeg(self.video.program())
             .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
             .args(["-rtsp_transport", "tcp", "-i", &url])
             .args(["-map", "0:v:0", "-c", "copy", "-f", "mp4"])

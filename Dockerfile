@@ -11,7 +11,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # One statically linked ffmpeg, to cut a still picture from a camera's video
 # stream (only used with `protocol = "app"` cameras).
-FROM mwader/static-ffmpeg:7.1.1 AS ffmpeg
+# The digest is what counts: a tag can be pointed at something else later.
+FROM mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 AS ffmpeg
 
 # glibc, ffmpeg and nothing else; runs as uid 65532.
 FROM gcr.io/distroless/cc-debian12:nonroot

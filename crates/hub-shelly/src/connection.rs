@@ -87,6 +87,8 @@ pub enum SessionError {
     BadReply(&'static str),
     #[error("device {0} is already connected through another address")]
     Duplicate(String),
+    #[error("device {0} is being taken over from another address")]
+    TakingOver(String),
 }
 
 impl SessionError {
