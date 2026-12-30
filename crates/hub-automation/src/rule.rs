@@ -505,7 +505,7 @@ fn step(raw: RawStep, has_entity: bool) -> Result<Step, String> {
                 || raw.brightness.is_some()
                 || raw.temperature.is_some()
             {
-                return Err("a notify action has only notify, title and delay".into());
+                return Err("a notify action has notify, title and delay, but no position, volume and so on".into());
             }
             let title = raw.title.unwrap_or_else(|| DEFAULT_TITLE.to_owned());
             if message.trim().is_empty() || title.trim().is_empty() {
