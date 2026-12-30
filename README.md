@@ -55,13 +55,22 @@ impossible to send a command to any device.
 
 ## Install
 
-For Debian, Raspberry Pi OS (64 bit) and Ubuntu, for example on the Raspberry
-Pi that also runs Home Assistant. Rust comes from [rustup.rs](https://rustup.rs);
-building needs a C compiler (`sudo apt install build-essential git`).
+For Debian 12 or newer, Raspberry Pi OS (64 bit) and Ubuntu, for example on the
+Raspberry Pi that also runs Home Assistant:
+
+```sh
+curl -fL https://github.com/kuenstl/casita/releases/latest/download/casita-linux-arm64.tar.gz | tar xz
+cd casita
+sudo ./deploy/install.sh
+```
+
+On a PC it is `casita-linux-amd64.tar.gz`. To build it yourself instead, with
+Rust from [rustup.rs](https://rustup.rs) and a C compiler (`sudo apt install
+build-essential git`), which takes a while on a Pi:
 
 ```sh
 git clone https://github.com/kuenstl/casita && cd casita
-cargo build --release --locked       # takes a while on a Pi
+cargo build --release --locked
 sudo ./deploy/install.sh
 ```
 
@@ -82,7 +91,7 @@ After a change: `sudo systemctl restart casita` (or `zigbee2mqtt`,
 `mosquitto`). The log: `journalctl -u casita -f`. History and recordings are
 in `/var/lib/casita`.
 
-**Updating:** `git pull`, build and run `sudo ./deploy/install.sh` again. It
+**Updating:** the same steps again (`git pull` instead of `git clone`). It
 renews programs and services and leaves settings, passwords and data alone.
 Mosquitto and `ffmpeg` are the system's own packages and get their updates
 with `apt`. Zigbee2MQTT and, if the system has no Node.js 22 or 24, the
@@ -134,13 +143,14 @@ the dashboard names it under the hub's problems.
 
 ### Coming from Docker
 
-Earlier versions ran in Docker. In the folder you started them from, before
-the steps above:
+Earlier versions ran in Docker. Stay in the folder you started them from:
 
 ```sh
 docker stop casita-casita-1 casita-zigbee2mqtt-1 casita-mosquitto-1
 docker cp casita-casita-1:/data ./casita-data
 git pull
+cargo build --release --locked       # or put the `casita` of a download here
+sudo ./deploy/install.sh             # with --zigbee, if you use it
 ```
 
 `install.sh` then takes over what it finds there: the passwords and keys in
@@ -188,17 +198,10 @@ before the next; the bold line is what you should see.
 Zigbee is offline from step 2 until the sensors are paired again in step 5,
 and Home Assistant automations that use the two sensors stop until step 6.
 
-1. **Get it and build it.** The first build on a Pi takes a while.
-
-   ```sh
-   sudo apt install build-essential git    # and Rust from https://rustup.rs
-   git clone https://github.com/kuenstl/casita && cd casita
-   cargo build --release --locked
-   ls /dev/serial/by-id/
-   ```
-
-   **`target/release/casita --version` answers, and the list shows the
-   dongle.**
+1. **Get it**, as described under [Install](#install), but do not run
+   `install.sh` yet. Look for the dongle: `ls /dev/serial/by-id/`.
+   **`./casita --version` answers (`target/release/casita --version` if you
+   built it), and the list shows the dongle.**
 
 2. **Free the dongle.** In Home Assistant remove the ZHA integration.
 

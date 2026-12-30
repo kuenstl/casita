@@ -1,10 +1,12 @@
 #!/bin/sh
 # Installs or updates casita on Debian, Raspberry Pi OS or Ubuntu:
 #
-#   cargo build --release --locked
 #   sudo ./deploy/install.sh
 #   sudo ./deploy/install.sh --zigbee /dev/serial/by-id/...   # with Zigbee
 #   sudo ./deploy/install.sh --restore casita-2026-12-31.tar.gz
+#
+# In a download from the releases page the program is included; in a copy of
+# the repository, run `cargo build --release --locked` first.
 #
 # Safe to run again: programs and services are renewed; configuration,
 # passwords and data are only created where they are missing. What an earlier
@@ -44,7 +46,11 @@ done
 
 [ "$(id -u)" = 0 ] || fail "run it with sudo"
 [ -d /run/systemd/system ] || fail "this system does not use systemd"
-[ -f target/release/casita ] || fail "build it first, without sudo: cargo build --release --locked"
+program=casita
+[ -f "$program" ] || program=target/release/casita
+[ -f "$program" ] || fail "build it first, without sudo: cargo build --release --locked"
+"./$program" --version > /dev/null ||
+    fail "$program does not run on this system ($(uname -m)); it needs 64 bit and Debian 12 or newer"
 if [ -n "$backup" ]; then
     # It holds passwords and is unpacked by root: only a backup of ours.
     tar -tzf "$backup" 2> /dev/null | grep -qx 'etc/casita/casita.toml' ||
@@ -104,7 +110,7 @@ if [ -n "$backup" ]; then
 fi
 install -d -m 755 "$ETC"
 install -d -m 700 -o casita -g casita "$DATA"
-install -m 755 target/release/casita /usr/local/bin/casita.new
+install -m 755 "$program" /usr/local/bin/casita.new
 mv /usr/local/bin/casita.new /usr/local/bin/casita
 if [ ! -f "$ETC/casita.toml" ]; then
     # Without Zigbee nothing needs the MQTT broker.

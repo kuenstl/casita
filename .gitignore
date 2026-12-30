@@ -1,4 +1,6 @@
 /target
+# A built program next to deploy/, as in a release.
+/casita
 /casita.toml
 .env
 *.db

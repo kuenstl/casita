@@ -666,3 +666,11 @@ Short notes on design choices, newest last.
 178. **A backup on the same card is refused if another place was named.** An
     empty mount point looks like any folder, and the mistake would only be
     noticed on the day the card breaks.
+179. **Releases are built by GitHub, for a tag, in Debian 12.** Building on a Pi
+    takes long. A release is a folder with the program and `deploy/`, so
+    `install.sh` works the same as in the repository. Nothing on the Pi
+    updates itself.
+180. **CI installs casita on its own machine**, makes a backup, and once a week
+    also builds Zigbee2MQTT, restores the backup and asks for known
+    vulnerabilities: those can break without a change here. GitHub mails when
+    they do.

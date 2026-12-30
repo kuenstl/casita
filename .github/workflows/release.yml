@@ -1,0 +1,73 @@
+# Builds casita for the Raspberry Pi and for PCs. A tag such as v0.2.0
+# publishes it; a change to how it is built or installed only tries it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "deploy/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { arch: amd64, runner: ubuntu-latest }
+    runs-on: ${{ matrix.runner }}
+    # Debian 12, the oldest system it is to run on: a program needs at least
+    # the C library it was built with.
+    container: rust:1-bookworm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag and version agree
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      - name: Build
+        run: cargo build --release --locked --bin casita
+
+      # Laid out so that deploy/install.sh finds the program next to it.
+      - name: Pack
+        run: |
+          mkdir casita
+          cp -r target/release/casita deploy README.md casita.example.toml casita/
+          ./casita/casita --version
+          tar -czf "casita-linux-${{ matrix.arch }}.tar.gz" casita
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: casita-linux-${{ matrix.arch }}
+          path: casita-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum casita-linux-*.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes casita-linux-*.tar.gz SHA256SUMS
