@@ -219,10 +219,12 @@ PASSWORDS
         # shellcheck disable=SC2016 # for the inner shell
         runuser -u zigbee2mqtt -- env HOME="$Z2M.new/.home" PATH="$(dirname "$node"):$PATH" \
             COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=1 sh -euc '
+                # This account may not enter the folder the script was started in.
+                cd "$1"
                 mkdir "$HOME"
                 git clone -q --depth 1 -c advice.detachedHead=false --branch "$2" \
-                    https://github.com/Koenkk/zigbee2mqtt.git "$1/app"
-                cd "$1/app"
+                    https://github.com/Koenkk/zigbee2mqtt.git app
+                cd app
                 corepack pnpm install --frozen-lockfile
                 corepack pnpm run build
             ' sh "$Z2M.new" "$Z2M_VERSION"
